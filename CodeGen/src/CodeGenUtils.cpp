@@ -277,7 +277,7 @@ Udata* newUserdata(lua_State* L, size_t s, int tag)
 #if LUA_VECTOR_SIZE == 4
 LuauVector* newVector(lua_State* L, double x, double y, double z, double w)
 {
-    return luaVec_newvector(L, x, y, z, w);
+    return luaM_newvector(L, x, y, z, w);
 }
 #else
 LuauVector* newVector(lua_State* L, double x, double y, double z)
