@@ -77,6 +77,18 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 #define VM_PROTECT_PC() L->ci->savedpc = pc
 #define VM_ASSERT_PC(pc) LUAU_ASSERT(unsigned(pc - L->ci->p->code) < unsigned(L->ci->p->sizecode));
 
+// Case-insensitive vector component lookup ("x"/"y"/"z"[/ "w"]) returning 0..LUA_VECTOR_SIZE-1 or -1.
+static LUAU_FORCEINLINE int veccomponent(const char* name)
+{
+    int ic = (name[0] | ' ') - 'x';
+#if LUA_VECTOR_SIZE == 4
+    // 'w' is before 'x' in ascii, so ic is -1 when indexing with 'w'
+    if (ic == -1)
+        ic = 3;
+#endif
+    return (unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0') ? ic : -1;
+}
+
 #define VM_REG(i) (LUAU_ASSERT(unsigned(i) < unsigned(L->top - base)), &base[i])
 #define VM_KV(i) (LUAU_ASSERT(unsigned(i) < unsigned(L->ci->p->sizek)), &k[i])
 #define VM_UV(i) (LUAU_ASSERT(unsigned(i) < unsigned(cl->nupvalues)), &cl->l.uprefs[i])
@@ -564,6 +576,35 @@ reentry:
                 }
                 else
                 {
+#if LUA_NANTAG_INLINE_VEC
+                    // fast-path: inline vector component access (avoids userdata checks)
+                    if (ttisvector(rb))
+                    {
+                        int ic = veccomponent(getstr(tsvalue(kv)));
+                        if (ic >= 0)
+                        {
+                            const LUA_VECTOR_TYPE* v = vvalue(rb);
+                            setnvalue(ra, v[ic]);
+                            VM_NEXT();
+                        }
+
+                        const TValue* fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
+                        if (fn && ttisfunction(fn) && clvalue(fn)->isC)
+                        {
+                            LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
+                            StkId top = L->top;
+                            setobj2s(L, top + 0, fn);
+                            setobj2s(L, top + 1, rb);
+                            setobj2s(L, top + 2, kv);
+                            L->top = top + 3;
+
+                            L->cachedslot = LUAU_INSN_C(insn);
+                            VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                            VM_PATCH_C(pc - 2, L->cachedslot);
+                            VM_NEXT();
+                        }
+                    }
+#endif
                     // fast-path: registered direct field handler
                     if (ttisuserdata(rb))
                     {
@@ -602,7 +643,7 @@ reentry:
                     }
 
                     // fast-path: user data with C __index TM
-                    const TValue* fn = 0;
+                    const TValue* fn;
                     if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
@@ -619,19 +660,11 @@ reentry:
                         VM_PATCH_C(pc - 2, L->cachedslot);
                         VM_NEXT();
                     }
+#if !LUA_NANTAG_INLINE_VEC
                     else if (ttisvector(rb))
                     {
-                        // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
-                        const char* name = getstr(tsvalue(kv));
-                        int ic = (name[0] | ' ') - 'x';
-
-#if LUA_VECTOR_SIZE == 4
-                        // 'w' is before 'x' in ascii, so ic is -1 when indexing with 'w'
-                        if (ic == -1)
-                            ic = 3;
-#endif
-
-                        if (unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0')
+                        int ic = veccomponent(getstr(tsvalue(kv)));
+                        if (ic >= 0)
                         {
                             const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
                             setnvalue(ra, v[ic]);
@@ -659,6 +692,7 @@ reentry:
 
                         // fall through to slow path
                     }
+#endif
                     else if (LUAU_UNLIKELY(FFlag::DebugLuauUserDefinedClassesRuntime && ttisobject(rb)))
                     {
                         // fast-path: the "hash line" is an offset that points
@@ -3400,9 +3434,13 @@ reentry:
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
+#if LUA_NANTAG
+                pc += int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
+#else
                 static_assert(LUA_TNIL == 0, "we expect type-1 to be negative iff type is nil");
                 // condition is equivalent to: int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux)
                 pc += int((ttype(ra) - 1) ^ aux) < 0 ? LUAU_INSN_D(insn) : 1;
+#endif
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }

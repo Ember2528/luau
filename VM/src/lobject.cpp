@@ -12,8 +12,40 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if LUA_NANTAG
+#include <type_traits>
+#endif
 
+#if LUA_NANTAG
+static_assert(std::is_trivially_copyable<TValue>::value, "NaN-tagged TValue must remain trivially copyable");
+static_assert(std::is_standard_layout<TValue>::value, "NaN-tagged TValue must remain standard layout");
+static_assert(TValue{}.tt.bits == luai_encodenantag(LUA_TNIL), "Default-initialized TValue must be nil");
+static_assert(luai_encodenantag(LUA_TNUMBER) < LUA_NANTAG_COLLECTABLE_MIN, "Non-collectable tags must sit below LUA_NANTAG_COLLECTABLE_MIN");
+static_assert(luai_encodenantag(LUA_TSTRING) >= LUA_NANTAG_COLLECTABLE_MIN, "Collectable tags must sit at or above LUA_NANTAG_COLLECTABLE_MIN");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TNUMBER)) == LUA_TNUMBER, "Non-collectable NaNTag must round-trip");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TSTRING)) == LUA_TSTRING, "Collectable NaNTag must round-trip");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TUPVAL)) == LUA_TUPVAL, "Internal GC NaNTag must round-trip");
+#if LUA_VECTOR_DOUBLE == 1
+static_assert(
+    luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
+    "Double vector NaNTag must use LUA_NANTAG_GC_BASE | LUA_TVECTOR"
+);
+static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Double vector NaNTag must satisfy iscollectable");
+#endif
+const TValue luaO_nilobject_ = {};
+
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
+{
+    float lanes[4] = {x, y, z, 0.0f};
+    uint32_t canon = LUA_NANTAG_MAX_INLINE_W;
+    memcpy(&lanes[3], &canon, sizeof(canon));
+    memcpy(dest, lanes, sizeof(lanes));
+}
+#endif
+#else
 const TValue luaO_nilobject_ = {{NULL}, {0}, LUA_TNIL};
+#endif
 
 int luaO_log2(unsigned int x)
 {

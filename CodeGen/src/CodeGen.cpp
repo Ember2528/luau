@@ -193,6 +193,10 @@ unsigned int getCpuFeaturesX64()
 
 bool isSupported()
 {
+#if LUA_NANTAG
+    return false;
+#endif
+
     if (LUA_EXTRA_SIZE != 1)
         return false;
 
