@@ -438,6 +438,16 @@ size_t IrRegAllocA64::spill(uint32_t index, std::initializer_list<RegisterA64> l
 
     size_t start = spills.size();
 
+    uint32_t liveGpr = 0;
+    for (RegisterA64 reg : live)
+    {
+        if (reg == noreg)
+            continue;
+
+        if (reg.kind == KindA64::x || reg.kind == KindA64::w)
+            liveGpr |= 1u << reg.index;
+    }
+
     uint32_t poisongpr = 0;
     uint32_t poisonsimd = 0;
 
@@ -481,7 +491,7 @@ size_t IrRegAllocA64::spill(uint32_t index, std::initializer_list<RegisterA64> l
             CODEGEN_ASSERT(targetInstIdx != kInvalidInstIdx);
             CODEGEN_ASSERT(function.instructions[targetInstIdx].regA64.index == reg);
 
-            spill(set, index, targetInstIdx, keepLazyLocations);
+            spill(set, index, targetInstIdx, keepLazyLocations, liveGpr);
 
             regs &= ~(1u << reg);
         }
@@ -632,10 +642,13 @@ void IrRegAllocA64::restore(const IrRegAllocA64::Spill& s, RegisterA64 reg)
     inst.regA64 = reg;
 }
 
-void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool keepLazyLocations)
+void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool keepLazyLocations, uint32_t liveGpr)
 {
     IrInst& def = function.instructions[targetInstIdx];
     int reg = def.regA64.index;
+#if !LUA_NANTAG
+    (void)liveGpr;
+#endif
 
     CODEGEN_ASSERT(!def.reusedReg);
     CODEGEN_ASSERT(!def.spilled);
@@ -662,7 +675,30 @@ void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool
 
             // Partial value store should not have an interpretation in VM/GC and is protected by 'nil' tag
             if (loc.kind != IrValueKind::Tvalue)
+            {
+#if LUA_NANTAG
+                AddressA64 nilAddr = mem(rBase, storeReg * sizeof(TValue) + kTagLoadOffset);
+                uint32_t availGpr = gpr.free & ~liveGpr;
+                if ((def.regA64.kind == KindA64::x || def.regA64.kind == KindA64::w) && (liveGpr & (1u << def.regA64.index)) == 0)
+                {
+                    RegisterA64 nilReg = def.regA64.kind == KindA64::x ? def.regA64 : castReg(KindA64::x, def.regA64);
+                    emitStoreTagImmA64(build, nilReg, nilAddr, LUA_TNIL);
+                }
+                else if (availGpr != 0)
+                {
+                    RegisterA64 nilReg = RegisterA64{KindA64::x, uint8_t(countrz(availGpr))};
+                    emitStoreTagImmA64(build, nilReg, nilAddr, LUA_TNIL);
+                }
+                else
+                {
+                    build.str(x16, sTemporary);
+                    emitStoreTagImmA64(build, x16, nilAddr, LUA_TNIL);
+                    build.ldr(x16, sTemporary);
+                }
+#else
                 build.str(wzr, mem(rBase, storeReg * sizeof(TValue) + offsetof(TValue, tt)));
+#endif
+            }
 
             if (!keepLazyLocations)
                 function.materializeRestoreLocation(targetInstIdx);

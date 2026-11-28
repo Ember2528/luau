@@ -8,6 +8,7 @@
 
 #include "IrRegAllocA64.h"
 #include "IrValueLocationTracking.h"
+#include "luaconf.h"
 
 #include <vector>
 
@@ -104,6 +105,9 @@ struct IrLoweringA64
 
     uint32_t exitSyncAllocToken = 0;
     uint32_t exitSyncInstIdx = kInvalidInstIdx;
+#if LUA_NANTAG_INLINE_VEC
+    uint32_t vectorClampMaskOffset = 0;
+#endif
 
     bool error = false;
 };
