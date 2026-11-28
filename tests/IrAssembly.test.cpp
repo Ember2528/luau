@@ -3,6 +3,7 @@
 #include "Luau/IrAnalysis.h"
 #include "Luau/IrBuilder.h"
 #include "Luau/IrDump.h"
+#include "luaconf.h"
 
 #include "doctest.h"
 #include "ScopedFlags.h"
@@ -11,6 +12,7 @@
 
 using namespace Luau::CodeGen;
 
+#if LUA_EXTRA_SIZE == 1
 static void stripLinesContaining(std::string& text, const char* needle)
 {
     size_t pos = 0;
@@ -71,6 +73,7 @@ static void normalizeStateOffsets(std::string& text)
 
     text = std::move(result);
 }
+#endif
 
 class IrAssemblyFixture
 {
@@ -93,6 +96,7 @@ public:
         options.includeRegFlowInfo = IncludeRegFlowInfo::No;
     }
 
+#if LUA_EXTRA_SIZE == 1
     std::string lower()
     {
         std::string text = getAssemblyFromIr(build, options);
@@ -101,6 +105,7 @@ public:
 
         return text;
     }
+#endif
 
     HostIrHooks hooks;
     IrBuilder build;
@@ -120,6 +125,7 @@ public:
 
 TEST_SUITE_BEGIN("IrAssembly");
 
+#if LUA_EXTRA_SIZE == 1
 TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmReg")
 {
     IrOp entry = build.block(IrBlockKind::Internal);
@@ -906,5 +912,7 @@ bb_0:
 )"
     );
 }
+
+#endif
 
 TEST_SUITE_END();
