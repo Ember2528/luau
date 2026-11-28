@@ -1074,6 +1074,88 @@ void AssemblyBuilderA64::umov_4s(RegisterA64 dst, RegisterA64 src, uint8_t index
     commit();
 }
 
+uint32_t AssemblyBuilderA64::allocateConst16(const void* ptr)
+{
+    size_t pos = allocateData(16, 16);
+    memcpy(&data[pos], ptr, 16);
+    return uint32_t(data.size() - pos);
+}
+
+bool AssemblyBuilderA64::canLoadDataLiteral(uint32_t dataOffsetFromEnd) const
+{
+    CODEGEN_ASSERT(dataOffsetFromEnd > 0 && (dataOffsetFromEnd % 16) == 0);
+    int offset = -int(getCodeSize()) - int(dataOffsetFromEnd / 4);
+    return offset > -(1 << 18) && offset < (1 << 18);
+}
+
+void AssemblyBuilderA64::ldrData16(RegisterA64 dst, uint32_t dataOffsetFromEnd, RegisterA64 fallbackAddr)
+{
+    CODEGEN_ASSERT(dst.kind == KindA64::q);
+    CODEGEN_ASSERT(dataOffsetFromEnd > 0 && (dataOffsetFromEnd % 16) == 0);
+
+    uint32_t location = getCodeSize();
+    int offset = -int(location) - int(dataOffsetFromEnd / 4);
+
+    if (offset > -(1 << 18) && offset < (1 << 18))
+    {
+        if (logText)
+            logAppend(" %-12sq%d,[pc,#%d]\n", "ldr", dst.index, offset * 4);
+
+        // LDR (literal, SIMD&FP 128-bit): 10 011100 imm19 Rt
+        place(0x9c000000u | ((uint32_t(offset) & 0x7ffffu) << 5) | dst.index);
+        commit();
+    }
+    else
+    {
+        CODEGEN_ASSERT(fallbackAddr.kind == KindA64::x);
+        size_t pos = data.size() - dataOffsetFromEnd;
+        patchDataRef(fallbackAddr, location, pos);
+        ldr(dst, fallbackAddr);
+    }
+}
+
+void AssemblyBuilderA64::zip1_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2)
+{
+    CODEGEN_ASSERT(dst.kind == KindA64::q && src1.kind == KindA64::q && src2.kind == KindA64::q);
+
+    if (logText)
+        logAppend(" %-12sv%d.4s,v%d.4s,v%d.4s\n", "zip1", dst.index, src1.index, src2.index);
+
+    //                Q     A-SIMD Sz   Rm    Opcode Rn    Rd
+    uint32_t op = 0b0'1'0'01110'10'0'00000'001110'00000'00000;
+
+    place(dst.index | (src1.index << 5) | (src2.index << 16) | op);
+    commit();
+}
+
+void AssemblyBuilderA64::zip1_2d(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2)
+{
+    CODEGEN_ASSERT(dst.kind == KindA64::q && src1.kind == KindA64::q && src2.kind == KindA64::q);
+
+    if (logText)
+        logAppend(" %-12sv%d.2d,v%d.2d,v%d.2d\n", "zip1", dst.index, src1.index, src2.index);
+
+    //                Q     A-SIMD Sz   Rm    Opcode Rn    Rd
+    uint32_t op = 0b0'1'0'01110'11'0'00000'001110'00000'00000;
+
+    place(dst.index | (src1.index << 5) | (src2.index << 16) | op);
+    commit();
+}
+
+void AssemblyBuilderA64::umin_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2)
+{
+    CODEGEN_ASSERT(dst.kind == KindA64::q && src1.kind == KindA64::q && src2.kind == KindA64::q);
+
+    if (logText)
+        logAppend(" %-12sv%d.4s,v%d.4s,v%d.4s\n", "umin", dst.index, src1.index, src2.index);
+
+    //                Q U A-SIMD Sz   Rm    Opcode Rn    Rd
+    uint32_t op = 0b0'1'1'01110'10'1'00000'011011'00000'00000;
+
+    place(dst.index | (src1.index << 5) | (src2.index << 16) | op);
+    commit();
+}
+
 void AssemblyBuilderA64::fcmeq_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2)
 {
     if (logText)

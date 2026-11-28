@@ -184,6 +184,14 @@ public:
     void ins_4s(RegisterA64 dst, uint8_t dstIndex, RegisterA64 src, uint8_t srcIndex);
     void dup_4s(RegisterA64 dst, RegisterA64 src, uint8_t index);
     void umov_4s(RegisterA64 dst, RegisterA64 src, uint8_t index);
+    void zip1_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
+    void zip1_2d(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
+    void umin_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
+
+    // Reusable 16-byte aligned data pool constant and PC-relative Q-register literal load (with far-offset fallback)
+    uint32_t allocateConst16(const void* ptr);
+    bool canLoadDataLiteral(uint32_t dataOffsetFromEnd) const;
+    void ldrData16(RegisterA64 dst, uint32_t dataOffsetFromEnd, RegisterA64 fallbackAddr = noreg);
 
     void fcmeq_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
     void fcmgt_4s(RegisterA64 dst, RegisterA64 src1, RegisterA64 src2);
