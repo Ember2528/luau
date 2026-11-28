@@ -8,6 +8,7 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "lmem.h"
+#include "lvecsimd.h"
 #include "lgc.h"
 #include "ldo.h"
 #include "lnumutils.h"
@@ -548,29 +549,22 @@ void luaV_doarithimpl(lua_State* L, StkId ra, const TValue* rb, const TValue* rc
         switch (op)
         {
         case TM_ADD:
-            setvvalue(L, ra, vb[0] + vc[0], vb[1] + vc[1], vb[2] + vc[2], vb[3] + vc[3]);
+            luai_vecadd(L, ra, vb, vc);
             return;
         case TM_SUB:
-            setvvalue(L, ra, vb[0] - vc[0], vb[1] - vc[1], vb[2] - vc[2], vb[3] - vc[3]);
+            luai_vecsub(L, ra, vb, vc);
             return;
         case TM_MUL:
-            setvvalue(L, ra, vb[0] * vc[0], vb[1] * vc[1], vb[2] * vc[2], vb[3] * vc[3]);
+            luai_vecmul(L, ra, vb, vc);
             return;
         case TM_DIV:
-            setvvalue(L, ra, vb[0] / vc[0], vb[1] / vc[1], vb[2] / vc[2], vb[3] / vc[3]);
+            luai_vecdiv(L, ra, vb, vc);
             return;
         case TM_IDIV:
-            setvvalue(
-                L,
-                ra,
-                LUA_VECTOR_TYPE(luai_numidiv(vb[0], vc[0])),
-                LUA_VECTOR_TYPE(luai_numidiv(vb[1], vc[1])),
-                LUA_VECTOR_TYPE(luai_numidiv(vb[2], vc[2])),
-                LUA_VECTOR_TYPE(luai_numidiv(vb[3], vc[3]))
-            );
+            luai_vecidiv(L, ra, vb, vc);
             return;
         case TM_UNM:
-            setvvalue(L, ra, -vb[0], -vb[1], -vb[2], -vb[3]);
+            luai_vecneg(L, ra, vb);
             return;
         default:
             break;
@@ -587,20 +581,13 @@ void luaV_doarithimpl(lua_State* L, StkId ra, const TValue* rb, const TValue* rc
             switch (op)
             {
             case TM_MUL:
-                setvvalue(L, ra, vb[0] * nc, vb[1] * nc, vb[2] * nc, vb[3] * nc);
+                luai_vecmuls(L, ra, vb, nc);
                 return;
             case TM_DIV:
-                setvvalue(L, ra, vb[0] / nc, vb[1] / nc, vb[2] / nc, vb[3] / nc);
+                luai_vecdivs(L, ra, vb, nc);
                 return;
             case TM_IDIV:
-                setvvalue(
-                    L,
-                    ra,
-                    LUA_VECTOR_TYPE(luai_numidiv(vb[0], nc)),
-                    LUA_VECTOR_TYPE(luai_numidiv(vb[1], nc)),
-                    LUA_VECTOR_TYPE(luai_numidiv(vb[2], nc)),
-                    LUA_VECTOR_TYPE(luai_numidiv(vb[3], nc))
-                );
+                luai_vecidivs(L, ra, vb, nc);
                 return;
             default:
                 break;
@@ -618,20 +605,13 @@ void luaV_doarithimpl(lua_State* L, StkId ra, const TValue* rb, const TValue* rc
             switch (op)
             {
             case TM_MUL:
-                setvvalue(L, ra, nb * vc[0], nb * vc[1], nb * vc[2], nb * vc[3]);
+                luai_vecsmul(L, ra, nb, vc);
                 return;
             case TM_DIV:
-                setvvalue(L, ra, nb / vc[0], nb / vc[1], nb / vc[2], nb / vc[3]);
+                luai_vecsdiv(L, ra, nb, vc);
                 return;
             case TM_IDIV:
-                setvvalue(
-                    L,
-                    ra,
-                    LUA_VECTOR_TYPE(luai_numidiv(nb, vc[0])),
-                    LUA_VECTOR_TYPE(luai_numidiv(nb, vc[1])),
-                    LUA_VECTOR_TYPE(luai_numidiv(nb, vc[2])),
-                    LUA_VECTOR_TYPE(luai_numidiv(nb, vc[3]))
-                );
+                luai_vecsidiv(L, ra, nb, vc);
                 return;
             default:
                 break;
