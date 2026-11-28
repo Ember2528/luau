@@ -7,6 +7,7 @@
 #include "Luau/IrRegAllocX64.h"
 
 #include "IrValueLocationTracking.h"
+#include "luaconf.h"
 
 #include <vector>
 
