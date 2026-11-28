@@ -438,6 +438,7 @@ target_sources(Luau.VM PRIVATE
     VM/src/ltable.h
     VM/src/ltm.h
     VM/src/ludata.h
+    VM/src/lvecsimd.h
     VM/src/lvector.h
     VM/src/lvm.h
 )

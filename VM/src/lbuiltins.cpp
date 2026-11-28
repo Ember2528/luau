@@ -9,6 +9,7 @@
 #include "lnumutils.h"
 #include "ldo.h"
 #include "lbuffer.h"
+#include "lvecsimd.h"
 #include "lvector.h"
 
 #include <math.h>
@@ -1058,6 +1059,57 @@ static int luauF_vector(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 {
     if (nparams >= 2 && nresults <= 1 && ttisnumber(arg0) && ttisnumber(args))
     {
+#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_SIZE == 4
+        if (LUAU_LIKELY(nparams == 3))
+#else
+        if (LUAU_LIKELY(nparams >= 3))
+#endif
+        {
+            if (!ttisnumber(args + 1))
+                return -1;
+#if LUAU_VEC_SIMD_SSE2
+            __m128 xy = luai_vecpackxy(arg0, args);
+            __m128 zw = _mm_cvtsd_ss(_mm_setzero_ps(), _mm_load_sd(&nvalue(args + 1)));
+            _mm_storeu_ps(reinterpret_cast<float*>(res), _mm_movelh_ps(xy, zw));
+#elif LUAU_VEC_SIMD_NEON
+            float32x2_t xy = luai_vecpackxy(arg0, args);
+            float32x4_t v = vcvt_high_f32_f64(xy, vcombine_f64(vdup_n_f64(nvalue(args + 1)), vdup_n_f64(0.0)));
+            vst1q_f32(reinterpret_cast<float*>(res), v);
+#else
+            float lanes[4] = {float(nvalue(arg0)), float(nvalue(args)), float(nvalue(args + 1)), 0.0f};
+            memcpy(res, lanes, sizeof(lanes));
+#endif
+            return 1;
+        }
+        if (nparams == 2)
+        {
+#if LUAU_VEC_SIMD_SSE2
+            _mm_storeu_ps(reinterpret_cast<float*>(res), luai_vecpackxy(arg0, args));
+#elif LUAU_VEC_SIMD_NEON
+            vst1q_f32(reinterpret_cast<float*>(res), vcombine_f32(luai_vecpackxy(arg0, args), vdup_n_f32(0.0f)));
+#else
+            float lanes[4] = {float(nvalue(arg0)), float(nvalue(args)), 0.0f, 0.0f};
+            memcpy(res, lanes, sizeof(lanes));
+#endif
+            return 1;
+        }
+#if LUA_VECTOR_SIZE == 4
+        if (!ttisnumber(args + 1) || !ttisnumber(args + 2))
+            return -1;
+#if LUAU_VEC_SIMD_SSE2
+        __m128 xy = luai_vecpackxy(arg0, args);
+        __m128 zw = luai_vecpackxy(args + 1, args + 2);
+        luai_vecstore(res, _mm_movelh_ps(xy, zw));
+#elif LUAU_VEC_SIMD_NEON
+        float32x2_t xy = luai_vecpackxy(arg0, args);
+        float32x4_t v = vcvt_high_f32_f64(xy, vcombine_f64(vdup_n_f64(nvalue(args + 1)), vdup_n_f64(nvalue(args + 2))));
+        luai_vecstore(res, v);
+#else
+        setvvalue(L, res, nvalue(arg0), nvalue(args), nvalue(args + 1), nvalue(args + 2));
+#endif
+#endif
+#else
         LUA_VECTOR_TYPE x = LUA_VECTOR_TYPE(nvalue(arg0));
         LUA_VECTOR_TYPE y = LUA_VECTOR_TYPE(nvalue(args));
         LUA_VECTOR_TYPE z = LUA_VECTOR_TYPE(0.0);
@@ -1080,6 +1132,7 @@ static int luauF_vector(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
         setvvalue(L, res, x, y, z, w);
 #else
         setvvalue(L, res, x, y, z, 0.0);
+#endif
 #endif
 
         return 1;
