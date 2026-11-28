@@ -1953,6 +1953,11 @@ std::optional<uint8_t> tryGetOperandTag(IrFunction& function, IrOp op)
         if (arg->cmd == IrCmd::TAG_VECTOR)
             return LUA_TVECTOR;
 
+#if LUA_NANTAG_INLINE_VEC
+        if (arg->cmd == IrCmd::ABS_VEC || arg->cmd == IrCmd::BUFFER_READVECTOR)
+            return LUA_TVECTOR;
+#endif
+
         if (arg->cmd == IrCmd::LOAD_TVALUE && HAS_OP_C(*arg))
             return function.tagOp(OP_C(*arg));
     }
