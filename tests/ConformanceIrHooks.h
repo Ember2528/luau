@@ -114,6 +114,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_FLOAT, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_FLOAT, build.inst(IrCmd::ADD_FLOAT, x2, y2), z2);
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(sourceReg), build.constInt(12));
+            sum = build.inst(IrCmd::ADD_FLOAT, sum, build.inst(IrCmd::MUL_FLOAT, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_FLOAT, sum);
 
@@ -172,6 +176,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_FLOAT, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_FLOAT, build.inst(IrCmd::ADD_FLOAT, x2, y2), z2);
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(sourceReg), build.constInt(12));
+            sum = build.inst(IrCmd::ADD_FLOAT, sum, build.inst(IrCmd::MUL_FLOAT, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_FLOAT, sum);
             IrOp inv = build.inst(IrCmd::DIV_FLOAT, build.constDouble(1.0f), mag);
@@ -180,7 +188,13 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp yr = build.inst(IrCmd::MUL_FLOAT, y, inv);
             IrOp zr = build.inst(IrCmd::MUL_FLOAT, z, inv);
 
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+            IrOp wr = build.inst(IrCmd::MUL_FLOAT, w, inv);
+            IrOp vec = build.inst(IrCmd::TAG_VECTOR, build.inst(IrCmd::BUILD_VEC, xr, yr, zr, wr));
+            build.inst(IrCmd::STORE_TVALUE, build.vmReg(resultReg), vec);
+#else
             storeVecResult3(build, resultReg, xr, yr, zr);
+#endif
         }
 
         return true;
