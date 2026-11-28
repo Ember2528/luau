@@ -6191,17 +6191,17 @@ TEST_CASE("JitInlinerLongJump")
     jitInliner = wasEnabled;
 }
 
-#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
-TEST_CASE("Vector4Double")
+#if LUA_NANTAG || (LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1)
+static void runVectorConformance(const char* name, const char* source, bool enableBufferVec, bool withGcStep = false, bool requireCodegen = false)
 {
-    CHECK_EQ(LUA_EXTRA_SIZE, 1);
-
-    ScopedFastFlag bufferVec{FFlag::DebugLuauBufferVectorLibrary, true};
-    ScopedFastFlag bufferVecFast{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVec{FFlag::DebugLuauBufferVectorLibrary, enableBufferVec};
+    ScopedFastFlag bufferVecFast{FFlag::DebugLuauBufferVectorFastcalls, enableBufferVec};
 
     StateRef globalState(luaL_newstate(), lua_close);
     lua_State* L = globalState.get();
     luaL_openlibs(L);
+    lua_pushinteger(L, LUA_VECTOR_SIZE);
+    lua_setglobal(L, "vector_size");
     lua_pushcfunction(
         L,
         [](lua_State* L) -> int
@@ -6213,24 +6213,386 @@ TEST_CASE("Vector4Double")
         "collectgarbage"
     );
     lua_setglobal(L, "collectgarbage");
+    if (withGcStep)
+    {
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_gc(L, LUA_GCSTEP, 4);
+                luaC_validate(L);
+                return 0;
+            },
+            "gcstep"
+        );
+        lua_setglobal(L, "gcstep");
+    }
+    lua_setlightuserdataname(L, 7, "TagSeven");
+    lua_setlightuserdataname(L, 127, "TagMax");
     lua_pushcfunction(
         L,
         [](lua_State* L) -> int
         {
-            lua_gc(L, LUA_GCSTEP, 4);
-            luaC_validate(L);
-            return 0;
+            uintptr_t id = uintptr_t(luaL_checkinteger(L, 1));
+            int tag = luaL_checkinteger(L, 2);
+            lua_pushlightuserdatatagged(L, reinterpret_cast<void*>(id * 16), tag);
+            return 1;
         },
-        "gcstep"
+        "makeLightUserdata"
     );
-    lua_setglobal(L, "gcstep");
+    lua_setglobal(L, "makeLightUserdata");
     setupNativeHelpers(L);
     luaL_sandbox(L);
     luaL_sandboxthread(L);
 
-    const char* source = R"(
-local big = 2 ^ 40 -- exceeds float32 mantissa; distinct lanes require float64
+    lua_CompileOptions copts = defaultOptions();
+    copts.optimizationLevel = 2;
+    size_t bytecodeSize = 0;
+    char* bytecode = luau_compile(source, strlen(source), &copts, &bytecodeSize);
+    int result = luau_load(L, name, bytecode, bytecodeSize, 0);
+    free(bytecode);
+    REQUIRE(result == 0);
 
+    if (codegen)
+    {
+        if (requireCodegen)
+            REQUIRE(Luau::CodeGen::isSupported());
+        Luau::CodeGen::create(L);
+        Luau::CodeGen::CompilationResult compileResult = Luau::CodeGen::compile(L, -1, Luau::CodeGen::CodeGen_ColdFunctions);
+        CHECK(compileResult.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        CHECK(!compileResult.hasErrors());
+    }
+
+    int status = lua_resume(L, nullptr, 0);
+    std::string err = status != 0 && lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    REQUIRE_MESSAGE(status == 0, err);
+    CHECK(lua_tonumber(L, -1) == 1);
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+TEST_CASE("NaNTagVector")
+{
+    const char* source =
+        R"(
+local scratch = buffer.create(16)
+local function makeDoubleFromF32Bits(bits: number): number
+    buffer.writeu32(scratch, 0, bits)
+    return buffer.readf32(scratch, 0)
+end
+local function guardAfterType(v: any): number return if type(v) == "vector" then v.x else -1 end
+local function checkTruthy(v: any): number return (v and 1 or 2) + ((not v) and 10 or 0) end
+local function eqAny(a: any, b: any): boolean return a == b end
+
+-- Signed zero equality/hash and truthiness
+local vpos0 = if vector_size == 4 then vector.create(1, 2, 3, 0) else vector.create(1, 2, 0)
+local vneg0 = if vector_size == 4 then vector.create(1, 2, 3, -0.0) else vector.create(1, 2, -0.0)
+assert(vpos0 == vneg0 and eqAny(vpos0, vneg0) and checkTruthy(vector.create(0, 0, 0)) == 1)
+
+-- Crafted colliding negative quiet-NaN scalars splatted into lane w via FLOAT_TO_VEC (*, /, //, lerp, min, max)
+local function mulScalar(v: vector, s: number): vector return v * s end
+local function divScalar(v: vector, s: number): vector return v / s end
+local function idivScalar(v: vector, s: number): vector return v // s end
+local function lerpScalar(a: vector, b: vector, t: number): vector return vector.lerp(a, b, t) end
+local function minVec(a: vector, b: vector): vector return vector.min(a, b) end
+local function maxVec(a: vector, b: vector): vector return vector.max(a, b) end
+
+local base = vector.create(1, 2, 3)
+local canonical = {}
+for i = 0, 127 do
+    local s = makeDoubleFromF32Bits(0xffffff80 + i)
+    local vm = mulScalar(base, s)
+    for _, v in { vm, divScalar(base, s), idivScalar(base, s), lerpScalar(base, vector.create(4, 5, 6), s), minVec(vm, base), maxVec(vm, base) } do
+        assert(type(v) == "vector" and typeof(v) == "vector")
+        assert(checkTruthy(v) == 1 and (guardAfterType(v) == v.x or v.x ~= v.x))
+    end
+    canonical[i + 1] = vm
+end
+collectgarbage()
+
+-- Sidecar-only vector keys: -0.0/NaN lookup+reject, rehash, mixed/presized upgrade, clone/clear, weak tables
+local h = { [vpos0] = 123 }
+assert(h[vneg0] == 123 and h[canonical[1]] == nil and not pcall(function() h[canonical[1]] = 1 end))
+for i = 1, 500 do h[vector.create(i, i * 2, i * 3, i * 4)] = i end
+for i = 1, 500 do assert(h[vector.create(i, i * 2, i * 3, i * 4)] == i) end
+
+local mixed = { a = 1, b = 2, [1] = 10, [2] = 20 }
+for i = 1, 64 do mixed[vector.create(i, -i, i * 0.5, i * 0.25)] = i + 100 end
+assert(mixed.a == 1 and mixed.b == 2 and mixed[1] == 10 and mixed[2] == 20)
+local mixedClone = table.clone(mixed)
+table.clear(mixed)
+assert(mixed.a == nil and mixed[vector.create(1, -1, 0.5, 0.25)] == nil)
+for i = 1, 64 do assert(mixedClone[vector.create(i, -i, i * 0.5, i * 0.25)] == i + 100) end
+local presized = table.create(0)
+presized["seed"] = 9; presized[vector.create(9, 8, 7, 6)] = 42
+assert(presized["seed"] == 9 and presized[vector.create(9, 8, 7, 6)] == 42)
+
+local wk, wv = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "v" })
+wk[vector.create(7, 8, 9, 10)] = 777
+wv["e1"], wv["i1"] = canonical[70], vector.create(3, 4, 5, 6)
+for _ = 1, 20 do
+    local tmp = {}
+    for j = 1, 128 do tmp[j] = canonical[j] end
+    canonical[1] = tmp[1]
+end
+collectgarbage()
+assert(wk[vector.create(7, 8, 9, 10)] == 777 and type(wv["e1"]) == "vector" and wv["i1"] == vector.create(3, 4, 5, 6))
+)"
+#if LUA_VECTOR_SIZE == 3
+        R"(
+-- Hidden lane w becoming NaN (0/0 from 4-lane SIMD divps/fdiv) must not break table keys or pairs()
+local function divVec(a: vector, b: vector): vector return a / b end
+local hiddenNanW = divVec(vector.create(1, 2, 3), vector.create(1, 1, 1))
+assert(type(hiddenNanW) == "vector" and hiddenNanW == vector.create(1, 2, 3))
+local hHidden = { [hiddenNanW] = 42 }
+assert(hHidden[vector.create(1, 2, 3)] == 42 and hHidden[hiddenNanW] == 42)
+local seen = 0
+for k, v in pairs(hHidden) do
+    seen += 1
+    assert(type(k) == "vector" and k == vector.create(1, 2, 3) and v == 42)
+end
+assert(seen == 1)
+
+-- 3-wide vector.create ignores extra 4th+ args without throwing or polluting hidden lane w
+local extraArg: any = vector.create
+assert(extraArg(1, 2, 3, "ignored") == vector.create(1, 2, 3))
+assert(extraArg(4, 5, 6, makeDoubleFromF32Bits(0xffffffc5)) == vector.create(4, 5, 6))
+
+-- Closed 3-wide loop with BUILD_VEC fusion
+local function vecLoop(n: number): vector
+    local x, v = vector.create(0, 0, 0), vector.create(1, 2, 3)
+    for _ = 1, n do x = vector.create(x.y, x.z, x.x) + v end
+    return x
+end
+assert(vecLoop(30) == vector.create(60, 60, 60))
+
+-- Vector floor division (vv, vs dynamic/const, sv) edge cases
+local function checkIdiv(a: vector, b: vector, s: number)
+    assert(a // b == vector.create(-4, 2, 4194304))
+    assert(a // s == vector.create(-4, 2, 8388608) and a // 2 == vector.create(-4, 2, 8388608))
+    assert(s // b == vector.create(1, 0, 0))
+    local z = vector.create(0, -0, 1) // vector.create(1, 1, 0)
+    assert(z.x == 0 and 1 / z.x > 0 and z.y == 0 and 1 / z.y < 0 and z.z == math.huge)
+    local nanDiv = vector.create(0, 1, 2) // vector.create(0, 1, 1)
+    assert(type(nanDiv) == "vector" and nanDiv.x ~= nanDiv.x and nanDiv.y == 1 and nanDiv.z == 2)
+end
+checkIdiv(vector.create(-7, 5, 16777216), vector.create(2, 2.5, 4), 2)
+)"
+#else
+        R"(
+local function makeVecBits(x: number, y: number, z: number, wbits: number): vector
+    buffer.writef32(scratch, 0, x); buffer.writef32(scratch, 4, y); buffer.writef32(scratch, 8, z); buffer.writeu32(scratch, 12, wbits)
+    return buffer.readvectorf32x4(scratch, 0)
+end
+local function readWBits(v: vector): number
+    buffer.writevectorf32x4(scratch, 0, v)
+    return buffer.readu32(scratch, 12)
+end
+local function addSelfAlias(a: vector, b: vector): vector a = a + b; return a end
+
+-- All 128 colliding quiet-NaN w patterns (0xffffff80..0xffffffff) canonicalize to 0xffffff7f
+local boundary = makeVecBits(7, 8, 9, 0xffffff7f)
+assert(type(boundary) == "vector" and boundary.w ~= boundary.w and readWBits(boundary) == 0xffffff7f)
+local canonical4 = {}
+for i = 0, 127 do
+    local ev = makeVecBits(i + 1, i + 2, i + 3, 0xffffff80 + i)
+    assert(type(ev) == "vector" and typeof(ev) == "vector")
+    assert(ev.x == i + 1 and ev.y == i + 2 and ev.z == i + 3 and ev.w ~= ev.w and readWBits(ev) == 0xffffff7f)
+    assert(guardAfterType(ev) == i + 1 and checkTruthy(ev) == 1 and not eqAny(ev, ev) and not eqAny(ev, vpos0))
+    local aliased = addSelfAlias(ev, vector.create(10, 20, 30, 0))
+    assert(type(aliased) == "vector" and aliased.x == i + 11 and aliased.y == i + 22 and aliased.z == i + 33 and aliased.w ~= aliased.w)
+    assert(readWBits(aliased) == 0xffffff7f)
+    canonical4[i + 1] = ev
+end
+wv["e4"] = canonical4[70]
+for _ = 1, 20 do
+    local tmp = {}
+    for j = 1, 128 do tmp[j] = canonical4[j] end
+    canonical4[1] = tmp[1]
+end
+collectgarbage()
+assert(readWBits(wv["e4"]) == 0xffffff7f and readWBits(canonical4[128]) == 0xffffff7f and readWBits(wv["e1"]) < 0xffffff80)
+
+-- Upvalue transitions across canonicalized NaN and finite vectors
+local upv: any = canonical4[1]
+local function readUpv(): number return upv.x end
+assert(readUpv() == 1)
+upv = canonical4[128]; assert(readUpv() == 128)
+upv = vector.create(42, 0, 0, 99); assert(readUpv() == 42)
+
+-- Closed 4-wide loop with BUILD_VEC fusion
+local function vecLoop(n: number): vector
+    local x, v = vector.create(0, 0, 0, 0), vector.create(1, 2, 3, 4)
+    for _ = 1, n do x = vector.create(x.y, x.z, x.w, x.x) + v end
+    return x
+end
+assert(vecLoop(40) == vector.create(100, 100, 100, 100))
+
+-- vector.create(x, y, z, w) with colliding NaN w across both non-GC (0xffffff80) and GC (0xffffffc5/c6/ff) halves
+local function createVec4Loop(w: number, n: number): vector
+    local acc: vector = vector.create(0, 0, 0, 0)
+    for i = 1, n do acc = vector.create(i, 2, 3, w) end
+    return acc
+end
+for _, tagBits in { 0xffffff80, 0xffffff83, 0xffffffc0, 0xffffffc5, 0xffffffc6, 0xffffffff } do
+    local cv = createVec4Loop(makeDoubleFromF32Bits(tagBits), 200)
+    assert(type(cv) == "vector" and cv.x == 200 and cv.y == 2 and cv.z == 3 and cv.w ~= cv.w and readWBits(cv) == 0xffffff7f)
+end
+collectgarbage()
+
+-- SELECT_VEC (vector.lerp) with signaling NaN w (0xffbfff80), vector.abs vs -vector.abs, forgeTag, sign, SELECT_IF_TRUTHY
+local function lerpVec(a: vector, b: vector, t: number): vector return vector.lerp(a, b, t) end
+local snanVec = makeVecBits(1, 2, 3, 0xffbfff80)
+local lres = lerpVec(snanVec, vector.create(5, 6, 7, 8), 0.5)
+assert(type(lres) == "vector" and lres.x == 3 and lres.y == 4 and lres.z == 5 and lres.w ~= lres.w)
+
+local function absVec(v: vector): vector return vector.abs(v) end
+local function negAbsVec(v: vector): vector return -vector.abs(v) end
+local posQnan = makeVecBits(-1, 2, -3, 0x7fffff80)
+local av, nav = absVec(posQnan), negAbsVec(posQnan)
+assert(type(av) == "vector" and av.x == 1 and av.y == 2 and av.z == 3 and av.w ~= av.w and readWBits(av) == 0x7fffff80)
+assert(type(nav) == "vector" and nav.x == -1 and nav.y == -2 and nav.z == -3 and nav.w ~= nav.w and readWBits(nav) == 0xffffff7f)
+
+local function forgeTag(a: vector): any
+    local v1 = -a
+    return vector.create(123456, 789012, 0, v1.w)
+end
+for _, posBits in { 0x7fffff80, 0x7fffffc5, 0x7fffffc6, 0x7fffffff } do
+    local f = forgeTag(makeVecBits(4, 5, 6, posBits))
+    assert(type(f) == "vector" and typeof(f) == "vector" and f.x == 123456 and f.w ~= f.w and readWBits(f) == 0xffffff7f)
+end
+
+local function signVec(v: vector): vector return vector.sign(v) end
+assert(signVec(canonical4[1]) == vector.create(1, 1, 1, 0) and signVec(snanVec) == vector.create(1, 1, 1, 0))
+
+local function orFallback(w: number, fb: any): any return vector.create(9, 8, 7, w) or fb end
+local orv = orFallback(makeDoubleFromF32Bits(0xffffff80), "bad")
+assert(type(orv) == "vector" and orv.x == 9 and orv.w ~= orv.w and readWBits(orv) == 0xffffff7f)
+
+-- Vector floor division (vv, vs dynamic/const, sv) edge cases
+local function checkIdiv(a: vector, b: vector, s: number)
+    assert(a // b == vector.create(-4, 2, 4194304, 0))
+    assert(a // s == vector.create(-4, 2, 8388608, -1) and a // 2 == vector.create(-4, 2, 8388608, -1))
+    assert(s // b == vector.create(1, 0, 0, -2))
+    local z = vector.create(0, -0, 1, -1) // vector.create(1, 1, 0, 0)
+    assert(z.x == 0 and 1 / z.x > 0 and z.y == 0 and 1 / z.y < 0 and z.z == math.huge and z.w == -math.huge)
+    local nanDiv = vector.create(0, 1, 2, 0) // vector.create(0, 1, 1, 0)
+    assert(type(nanDiv) == "vector" and nanDiv.x ~= nanDiv.x and nanDiv.w ~= nanDiv.w and readWBits(nanDiv) < 0xffffff80)
+    local colIdiv, colSdiv = canonical4[1] // 2, 2 // canonical4[1]
+    assert(type(colIdiv) == "vector" and colIdiv.w ~= colIdiv.w and readWBits(colIdiv) < 0xffffff80)
+    assert(type(colSdiv) == "vector" and colSdiv.w ~= colSdiv.w and readWBits(colSdiv) < 0xffffff80)
+end
+checkIdiv(vector.create(-7, 5, 16777216, -0.5), vector.create(2, 2.5, 4, -1.5), 2)
+)"
+#endif
+        R"(
+-- Float32 floor-division boundary consistency across interpreter (SIMD & scalar) and native (33554432 / 3 rounds to 11184811 in float32)
+local function checkIdivRounding(v: vector, d: vector, s: number)
+    assert((v // d).x == 11184811 and (v // s).x == 11184811 and (v // 3).x == 11184811)
+    assert((33554432 // d).x == 11184811)
+end
+checkIdivRounding(vector.create(33554432, 0, 0), vector.create(3, 1, 1), 3)
+
+-- ARM64 lazy partial-spill regression: nil-tag materialization must preserve live helper call argument
+local function checkLazySpillLen()
+    local keep = {}
+    local t = {}
+    return #t, t, keep
+end
+for _ = 1, 2 do
+    local len, t1, t2 = checkLazySpillLen()
+    assert(len == 0 and type(t1) == "table" and type(t2) == "table" and t1 ~= t2)
+end
+
+-- Cold-compiled vector chunk regression: TAG_VECTOR elision must run before DSE ExitSync block generation
+local function coldVecArith(a: vector, b: vector)
+    return a + b, a - b, a * b, a / b, vector.dot(a, b), vector.normalize(a)
+end
+)"
+#if LUA_VECTOR_SIZE == 4
+        R"(
+local function coldVecMaps(v: vector)
+    return vector.floor(v), vector.ceil(v), vector.abs(v), vector.sign(v),
+        vector.min(v, vector.create(0, 0, 0, 0)), vector.max(v, vector.create(0, 0, 0, 0)),
+        vector.clamp(v, vector.create(-1, -1, -1, -1), vector.create(1, 1, 1, 1)),
+        vector.lerp(v, -v, 0.25), vector.cross(v, vector.create(1, 0, 0, 99))
+end
+do
+    local s, d, p, q, dot, u = coldVecArith(vector.create(0, 0, 0, 6), vector.create(1, 2, 3, 2))
+    assert(s == vector.create(1, 2, 3, 8) and d == vector.create(-1, -2, -3, 4) and p == vector.create(0, 0, 0, 12))
+    assert(q == vector.create(0, 0, 0, 3) and dot == 12 and u == vector.create(0, 0, 0, 1))
+    local vf, vc, vabs, vsign, vlo, vhi, vcl, vlerp, vcr = coldVecMaps(vector.create(0, 0, 0, -2.5))
+    assert(vf.w == -3 and vc.w == -2 and vabs.w == 2.5 and vsign.w == -1)
+    assert(vlo.w == -2.5 and vhi.w == 0 and vcl.w == -1 and vlerp.w == -1.25 and vcr.w == 0)
+end
+)"
+#else
+        R"(
+local function coldVecMaps(v: vector)
+    return vector.floor(v), vector.ceil(v), vector.abs(v), vector.sign(v),
+        vector.min(v, vector.create(0, 0, 0)), vector.max(v, vector.create(0, 0, 0)),
+        vector.clamp(v, vector.create(-1, -1, -1), vector.create(1, 1, 1)),
+        vector.lerp(v, -v, 0.25), vector.cross(v, vector.create(1, 0, 0))
+end
+do
+    local s, d, p, q, dot, u = coldVecArith(vector.create(0, 0, 6), vector.create(1, 2, 2))
+    assert(s == vector.create(1, 2, 8) and d == vector.create(-1, -2, 4) and p == vector.create(0, 0, 12))
+    assert(q.x == 0 and q.y == 0 and q.z == 3 and dot == 12 and u == vector.create(0, 0, 1))
+    local vf, vc, vabs, vsign, vlo, vhi, vcl, vlerp, vcr = coldVecMaps(vector.create(0, 0, -2.5))
+    assert(vf.z == -3 and vc.z == -2 and vabs.z == 2.5 and vsign.z == -1)
+    assert(vlo.z == -2.5 and vhi.z == 0 and vcl.z == -1 and vlerp.z == -1.25 and vcr.z == 0)
+end
+)"
+#endif
+        R"(
+-- Tagged lightuserdata: extra tag preservation across NaNTag equality, table keys, and FORGLOOP/pairs
+do
+    local u0 = makeLightUserdata(1, 0)
+    local u7a = makeLightUserdata(1, 7)
+    local u7b = makeLightUserdata(1, 7)
+    local u7other = makeLightUserdata(2, 7)
+    local u127 = makeLightUserdata(1, 127)
+    assert(type(u0) == "userdata" and typeof(u0) == "userdata")
+    assert(type(u7a) == "userdata" and typeof(u7a) == "TagSeven")
+    assert(type(u127) == "userdata" and typeof(u127) == "TagMax")
+    assert(checkTruthy(u0) == 1 and checkTruthy(u7a) == 1 and checkTruthy(u127) == 1)
+    assert(u7a == u7b and eqAny(u7a, u7b))
+    assert(u0 ~= u7a and not eqAny(u0, u7a))
+    assert(u7a ~= u127 and not eqAny(u7a, u127))
+    assert(u7a ~= u7other and not eqAny(u7a, u7other))
+    local lt = { [u0] = 10, [u7a] = 20, [u7other] = 30, [u127] = 40, [vector.create(1, 2, 3)] = 50, str = 60 }
+    assert(lt[u0] == 10 and lt[u7b] == 20 and lt[u7other] == 30 and lt[u127] == 40 and lt[vector.create(1, 2, 3)] == 50 and lt.str == 60)
+    local sum, count = 0, 0
+    for k, v in lt do
+        sum += v
+        count += 1
+        if k == u7b then
+            assert(typeof(k) == "TagSeven" and v == 20)
+        elseif k == u127 then
+            assert(typeof(k) == "TagMax" and v == 40)
+        end
+    end
+    assert(count == 6 and sum == 210)
+end
+
+return 1
+)";
+
+    runVectorConformance("=NaNTagVector", source, /* enableBufferVec= */ true);
+}
+#endif
+
+#if LUA_VECTOR_DOUBLE == 1 && (LUA_VECTOR_SIZE == 4 || LUA_NANTAG)
+TEST_CASE("VectorDouble")
+{
+    CHECK_EQ(LUA_EXTRA_SIZE, 1);
+
+    const char* source =
+        R"(
+local big = 2 ^ 40 -- exceeds float32 mantissa; distinct lanes require float64
+)"
+#if LUA_VECTOR_SIZE == 4
+        R"(
 local function make2(x: number, y: number): vector assert(is_native_if_supported()) return vector.create(x, y) end
 local function make3(x: number, y: number, z: number): vector assert(is_native_if_supported()) return vector.create(x, y, z) end
 local function make4(x: number, y: number, z: number, w: number): vector assert(is_native_if_supported()) return vector.create(x, y, z, w) end
@@ -6244,8 +6606,8 @@ local v2 = make2(big + 1, big + 2)
 assert(v2.x == big + 1 and v2.y == big + 2 and v2.z == 0 and v2.w == 0)
 local v3 = make3(big + 1, big + 2, big + 3)
 assert(v3.x == big + 1 and v3.y == big + 2 and v3.z == big + 3 and v3.w == 0)
-local v4 = make4(big + 1, big + 2, big + 3, big + 4)
-assert(v4.x == big + 1 and v4.y == big + 2 and v4.z == big + 3 and v4.w == big + 4)
+local vSample = make4(big + 1, big + 2, big + 3, big + 4)
+assert(vSample.x == big + 1 and vSample.y == big + 2 and vSample.z == big + 3 and vSample.w == big + 4)
 local vr = rotate4(big + 1, big + 2, big + 3, big + 4)
 assert(vr.x == big + 1 and vr.y == big + 4 and vr.z == big + 3 and vr.w == big + 2)
 
@@ -6326,28 +6688,35 @@ local cseTbl = {}
 assert(checkBufAndCse(cseTbl, buf, vector.create(1, 2, 3, big + 11)) == 2 * (big + 11) + (big + 7) + 6)
 assert(cseTbl[1] == 1 and buffer.readf32(buf, 0) == 2)
 assert(not pcall(function() return buffer.readvectorf32x4(buf, 5) end))
-assert(not pcall(function() buffer.writevectorf32x4(buf, 5, v4) end))
-
--- Truthiness, table keys with -0.0/float64 w, incremental GC barriers, and weak tables
+assert(not pcall(function() buffer.writevectorf32x4(buf, 5, vSample) end))
+)"
+#else
+        R"(
+local vSample = vector.create(big + 1, big + 2, big + 3)
+assert(vSample.x == big + 1 and vSample.y == big + 2 and vSample.z == big + 3 and type(vSample) == "vector")
+)"
+#endif
+        R"(
+-- Truthiness, table keys with -0.0/float64 precision, incremental GC barriers, and weak tables
 local function truthyCheck(x: any, fallback: vector): (boolean, vector, string)
     assert(is_native_if_supported())
     return not x, if x then vector.create(1, 2, 3, 4) else fallback, type(x)
 end
 local fb = vector.create(9, 8, 7, 6)
-for _, case in { {nil, true, fb, "nil"}, {false, true, fb, "boolean"}, {true, false, vector.create(1, 2, 3, 4), "boolean"}, {v4, false, vector.create(1, 2, 3, 4), "vector"}, {0, false, vector.create(1, 2, 3, 4), "number"} } do
+for _, case in { {nil, true, fb, "nil"}, {false, true, fb, "boolean"}, {true, false, vector.create(1, 2, 3, 4), "boolean"}, {vSample, false, vector.create(1, 2, 3, 4), "vector"}, {0, false, vector.create(1, 2, 3, 4), "number"} } do
     local inv, sel, ty = truthyCheck(case[1], fb)
     assert(inv == case[2] and sel == case[3] and ty == case[4])
 end
 
-local t = { [vector.create(1, 2, 3, 0)] = "zero" }
-assert(t[vector.create(1, 2, 3, -0.0)] == "zero")
-for i = 1, 200 do t[vector.create(1, 2, 3, big + i)] = i end
+local t = { [vector.create(1, 2, 0, 0)] = "zero" }
+assert(t[vector.create(1, 2, -0.0, -0.0)] == "zero")
+for i = 1, 200 do t[vector.create(1, 2, big + i, big + i)] = i end
 collectgarbage()
-for i = 1, 200 do assert(t[vector.create(1, 2, 3, big + i)] == i) end
+for i = 1, 200 do assert(t[vector.create(1, 2, big + i, big + i)] == i) end
 
 local barrierTbl, upvalVec = {}, vector.create(0, 0, 0, 0)
 local function storeIntoBarrier(i: number)
-    local v = vector.create(i, i + 1, i + 2, big + i)
+    local v = vector.create(i, i + 1, big + i, big + i)
     barrierTbl[i] = v
     upvalVec = v
 end
@@ -6357,45 +6726,35 @@ for i = 1, 150 do
     storeIntoBarrier(i)
 end
 collectgarbage()
-for i = 1, 150 do assert(barrierTbl[i] == vector.create(i, i + 1, i + 2, big + i)) end
-assert(upvalVec == vector.create(150, 151, 152, big + 150))
+for i = 1, 150 do assert(barrierTbl[i] == vector.create(i, i + 1, big + i, big + i)) end
+assert(upvalVec == vector.create(150, 151, big + 150, big + 150))
 
-local liveK, liveV = vector.create(7, 8, 9, big + 42), vector.create(11, 12, 13, big + 99)
+local liveK, liveV = vector.create(7, 8, big + 42, big + 42), vector.create(11, 12, big + 99, big + 99)
 local wk, wv, wkv = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "v" }), setmetatable({}, { __mode = "kv" })
 wk[liveK], wv["keepV"], wkv[liveK] = "keepK", liveV, liveV
 for i = 1, 64 do
-    wk[vector.create(1, 2, 3, big + 1000 + i)] = i
-    wv[i] = vector.create(4, 5, 6, big + 2000 + i)
-    wkv[vector.create(7, 8, 9, big + 3000 + i)] = vector.create(10, 11, 12, big + 4000 + i)
+    wk[vector.create(1, 2, big + 1000 + i, big + 1000 + i)] = i
+    wv[i] = vector.create(4, 5, big + 2000 + i, big + 2000 + i)
+    wkv[vector.create(7, 8, big + 3000 + i, big + 3000 + i)] = vector.create(10, 11, big + 4000 + i, big + 4000 + i)
 end
 collectgarbage()
 assert(wk[liveK] == "keepK" and wv["keepV"] == liveV and wkv[liveK] == liveV)
 local function countKeys(tbl) local n = 0; for _ in pairs(tbl) do n += 1 end; return n end
 assert(countKeys(wk) == 1 and countKeys(wv) == 1 and countKeys(wkv) == 1)
+
+local function checkLazySpillLen()
+    local keep = {}
+    local t = {}
+    return #t, t, keep
+end
+for _ = 1, 2 do
+    local len, t1, t2 = checkLazySpillLen()
+    assert(len == 0 and type(t1) == "table" and type(t2) == "table" and t1 ~= t2)
+end
 return 1
 )";
 
-    lua_CompileOptions copts = defaultOptions();
-    copts.optimizationLevel = 2;
-    size_t bytecodeSize = 0;
-    char* bytecode = luau_compile(source, strlen(source), &copts, &bytecodeSize);
-    int result = luau_load(L, "=Vector4Double", bytecode, bytecodeSize, 0);
-    free(bytecode);
-    REQUIRE(result == 0);
-
-    if (codegen)
-    {
-        REQUIRE(Luau::CodeGen::isSupported());
-        Luau::CodeGen::create(L);
-        Luau::CodeGen::CompilationResult compileResult = Luau::CodeGen::compile(L, -1, Luau::CodeGen::CodeGen_ColdFunctions);
-        CHECK(compileResult.result == Luau::CodeGen::CodeGenCompilationResult::Success);
-        CHECK(!compileResult.hasErrors());
-    }
-
-    int status = lua_resume(L, nullptr, 0);
-    std::string err = status != 0 && lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
-    REQUIRE_MESSAGE(status == 0, err);
-    CHECK(lua_tonumber(L, -1) == 1);
+    runVectorConformance("=VectorDouble", source, /* enableBufferVec= */ true, /* withGcStep= */ true, /* requireCodegen= */ true);
 }
 #endif
 
