@@ -738,6 +738,26 @@ inline bool luai_iscollectable(const TKey* k)
 #endif
 
 #if LUA_NANTAG_INLINE_VEC
+struct LuauVectorKeySlot
+{
+    float v[4];
+};
+static_assert(sizeof(LuauVectorKeySlot) == 16, "LuauVectorKeySlot must be 16 bytes");
+
+// Table-only metadata bit stored in the upper unused bits of LuaTable::marked
+// (GC only uses bits 0..3: WHITE0BIT, WHITE1BIT, BLACKBIT, FIXEDBIT).
+#define VECKEYSIDECARBIT 4
+#define VECKEYSIDECARMASK (1u << VECKEYSIDECARBIT)
+
+inline LuauVectorKeySlot* luai_veckeysidecar(LuaNode* node, size_t count)
+{
+    return reinterpret_cast<LuauVectorKeySlot*>(node + count);
+}
+inline const LuauVectorKeySlot* luai_veckeysidecar(const LuaNode* node, size_t count)
+{
+    return reinterpret_cast<const LuauVectorKeySlot*>(node + count);
+}
+
 inline float* luai_vectorptr(TValue* o)
 {
     return reinterpret_cast<float*>(o);
@@ -752,8 +772,50 @@ inline const float* luai_vectorptr(const TKey* k)
 }
 #endif
 
+inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
+{
+#if LUA_NANTAG_INLINE_VEC
+    return count * (sizeof(LuaNode) + (sidecar ? sizeof(LuauVectorKeySlot) : 0));
+#else
+    (void)sidecar;
+    return count * sizeof(LuaNode);
+#endif
+}
+
 // copy a value into a key
-#if LUA_NANTAG
+#if LUA_NANTAG_INLINE_VEC
+// Under LUA_NANTAG_INLINE_VEC, vector keys live exclusively in the table's lazy inline sidecar
+// (value.p -> float[4], extra[0] = cached 32-bit hash, non-collectable), keeping
+// sizeof(TKey) == 16 and sizeof(LuaNode) == 32. Vector key insertions are handled directly
+// in ltable.cpp; non-vector keys copy value, extra, and decoded 4-bit tag.
+#define setnodekey(L, node, obj) \
+    { \
+        LuaNode* n_ = (node); \
+        const TValue* i_o = (obj); \
+        LUAU_ASSERT(!ttisvector(i_o)); \
+        n_->key.value = i_o->value; \
+        memcpy(n_->key.extra, i_o->extra, sizeof(n_->key.extra)); \
+        n_->key.tt = unsigned(int(i_o->tt)); \
+        checkliveness(L->global, i_o); \
+    }
+
+// copy a value from a key (never allocates: inline vector keys live in the table sidecar)
+#define getnodekey(L, obj, node) \
+    { \
+        TValue* i_o = (obj); \
+        const LuaNode* n_ = (node); \
+        uint32_t i_tt = n_->key.tt; \
+        if (LUAU_UNLIKELY(i_tt == LUA_TVECTOR)) \
+            memcpy(i_o, n_->key.value.p, 4 * sizeof(float)); \
+        else \
+        { \
+            i_o->value = n_->key.value; \
+            i_o->extra[0] = n_->key.extra[0]; \
+            i_o->tt.bits = (i_tt >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | i_tt; \
+        } \
+        checkliveness(L->global, i_o); \
+    }
+#elif LUA_NANTAG
 #define setnodekey(L, node, obj) \
     { \
         LuaNode* n_ = (node); \
@@ -821,6 +883,26 @@ typedef struct LuaTable
     GCObject* gclist;
 } LuaTable;
 // clang-format on
+
+inline bool luai_hasveckeysidecar(const LuaTable* t)
+{
+#if LUA_NANTAG_INLINE_VEC
+    return (t->marked & VECKEYSIDECARMASK) != 0;
+#else
+    (void)t;
+    return false;
+#endif
+}
+
+inline void luai_setveckeysidecar(LuaTable* t, bool owned)
+{
+#if LUA_NANTAG_INLINE_VEC
+    t->marked = uint8_t((t->marked & ~VECKEYSIDECARMASK) | (owned ? VECKEYSIDECARMASK : 0));
+#else
+    (void)t;
+    (void)owned;
+#endif
+}
 
 typedef struct LuauClass
 {

@@ -808,20 +808,31 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 VM_CASE_STKID rc = VM_REG(LUAU_INSN_C(insn));
 
-                // fast-path: array lookup
-                if (ttistable(rb) && ttisnumber(rc))
+                // fast-path: array lookup (and inline vector hash lookup under NaN-tag)
+                if (ttistable(rb))
                 {
                     LuaTable* h = hvalue(rb);
 
-                    double indexd = nvalue(rc);
-                    int index = int(indexd);
-
-                    // index has to be an exact integer and in-bounds for the array portion
-                    if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && double(index) == indexd))
+                    if (ttisnumber(rc))
                     {
-                        setobj2s(L, ra, &h->array[unsigned(index - 1)]);
+                        double indexd = nvalue(rc);
+                        int index = int(indexd);
+
+                        // index has to be an exact integer and in-bounds for the array portion
+                        if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && double(index) == indexd))
+                        {
+                            setobj2s(L, ra, &h->array[unsigned(index - 1)]);
+                            VM_NEXT();
+                        }
+                    }
+#if LUA_NANTAG_INLINE_VEC
+                    else if (ttisvector(rc) && !h->metatable)
+                    {
+                        const TValue* res = luaH_getvectorinline(h, vvalue(rc));
+                        setobj2s(L, ra, res);
                         VM_NEXT();
                     }
+#endif
 
                     // fall through to slow path
                 }
