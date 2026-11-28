@@ -6,6 +6,8 @@
 #include "Luau/IrBuilder.h"
 #include "Luau/IrUtils.h"
 
+#include "EmitCommon.h"
+
 #include "lua.h"
 #include "lobject.h"
 #include "lstate.h"
@@ -1793,6 +1795,14 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                         break;
                     }
                 }
+                else if (value.cmd == IrCmd::BUILD_VEC)
+                {
+                    IrOp op = value.ops[component];
+                    if (op.kind == IrOpKind::Constant)
+                        op = build.constDouble(float(function.doubleOp(op)));
+                    substitute(function, inst, op);
+                    break;
+                }
                 else if (value.cmd == IrCmd::LOAD_TVALUE && OP_A(value).kind == IrOpKind::VmReg)
                 {
                     // We were able to match "LOAD_FLOAT Rx" to a previous "STORE_TVALUE Rx, %n" where "%n = LOAD_TVALUE Ry"
@@ -2148,8 +2158,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             if (tag == LUA_TBOOLEAN &&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Int)))
                 canSplitTvalueStore = true;
-            else if (tag == LUA_TNUMBER &&
-                     (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double)))
+            else if (
+                tag == LUA_TNUMBER &&
+                (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
+            )
                 canSplitTvalueStore = true;
             else if (tag != 0xff && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
@@ -2616,7 +2628,8 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::BUFFER_WRITEVECTOR:
         CODEGEN_ASSERT(OP_E(inst).kind == IrOpKind::Constant);
         state.invalidateBufferRange(
-            inst, uint8_t(function.intOp(OP_E(inst)) * sizeof(float)), function.tagOp(OP_D(inst)), function.asIntOp(OP_B(inst)));
+            inst, uint8_t(function.intOp(OP_E(inst)) * sizeof(float)), function.tagOp(OP_D(inst)), function.asIntOp(OP_B(inst))
+        );
         break;
     case IrCmd::BUFFER_READF32X4:
         state.substituteOrRecordBufferLoad(block, index, inst, 16);
@@ -2824,18 +2837,9 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         state.substituteOrRecord(inst, index);
         break;
     case IrCmd::SELECT_VEC:
-#if LUA_NANTAG_INLINE_VEC
-        for (int i = 0; i < 4; i++)
-        {
-            if (IrInst* op = function.asInstOp(inst.ops[i]); op && op->cmd == IrCmd::TAG_VECTOR)
-                replace(function, inst.ops[i], OP_A(op));
-        }
-#endif
-        state.substituteOrRecord(inst, index);
-        break;
     case IrCmd::MULADD_VEC:
 #if LUA_NANTAG_INLINE_VEC
-        for (int i = 0; i < 3; i++)
+        for (int i = 0, count = inst.cmd == IrCmd::SELECT_VEC ? 4 : 3; i < count; i++)
         {
             if (IrInst* op = function.asInstOp(inst.ops[i]); op && op->cmd == IrCmd::TAG_VECTOR)
                 replace(function, inst.ops[i], OP_A(op));
@@ -2845,12 +2849,23 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::EXTRACT_VEC:
     {
-#if LUA_NANTAG_INLINE_VEC
         unsigned component = unsigned(function.intOp(OP_B(inst)));
         IrInst* src = function.asInstOp(OP_A(inst));
+#if LUA_NANTAG_INLINE_VEC
         if (src && src->cmd == IrCmd::TAG_VECTOR && component < 3)
+        {
             replace(function, OP_A(inst), OP_A(src));
+            src = function.asInstOp(OP_A(inst));
+        }
 #endif
+        if (src && src->cmd == IrCmd::BUILD_VEC && component < 4)
+        {
+            IrOp op = src->ops[component];
+            if (op.kind == IrOpKind::Constant)
+                op = build.constDouble(float(function.doubleOp(op)));
+            substitute(function, inst, op);
+            break;
+        }
         state.substituteOrRecord(inst, index);
         break;
     }
@@ -3349,7 +3364,35 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
 
     case IrCmd::FLOAT_TO_VEC:
+        state.substituteOrRecord(inst, index);
+        break;
+
+    case IrCmd::BUILD_VEC:
+        for (int i = 0; i < 4; i++)
+        {
+            if (inst.ops[i].kind == IrOpKind::Constant)
+                replace(function, inst.ops[i], build.constDouble(float(function.doubleOp(inst.ops[i]))));
+        }
+        state.substituteOrRecord(inst, index);
+        break;
+
     case IrCmd::TAG_VECTOR:
+#if LUA_NANTAG_INLINE_VEC
+        if (IrInst* a = function.asInstOp(OP_A(inst)))
+        {
+            // Fast local fold for immediately safe producers; whole-function loop/CFG safety
+            // analysis in optimizeInlineVectorTags handles all remaining constant-w and non-NaN cases.
+            bool alreadySafe = a->cmd == IrCmd::TAG_VECTOR || a->cmd == IrCmd::ABS_VEC ||
+                               (a->cmd == IrCmd::BUFFER_READVECTOR && OP_D(a).kind == IrOpKind::Constant && function.intOp(OP_D(a)) < 4);
+            if (!alreadySafe && a->cmd == IrCmd::BUILD_VEC && OP_D(a).kind == IrOpKind::Constant)
+                alreadySafe = isSafeInlineVectorW(float(function.doubleOp(OP_D(a))));
+            if (alreadySafe)
+            {
+                substitute(function, inst, OP_A(inst));
+                break;
+            }
+        }
+#endif
         state.substituteOrRecord(inst, index);
         break;
 

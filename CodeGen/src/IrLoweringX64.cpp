@@ -2194,6 +2194,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.vpshufps(inst.regX64, regOp(OP_A(inst)), regOp(OP_A(inst)), 0b00'00'00'00);
         }
         break;
+    case IrCmd::BUILD_VEC:
+#if LUA_NANTAG_INLINE_VEC
+        // Keep every scalar input intact, including repeated inputs and inputs restored below.
+        inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
+        packFloat4(inst.regX64, OP_A(inst), OP_B(inst), OP_C(inst), OP_D(inst));
+#else
+        CODEGEN_ASSERT(!"BUILD_VEC is only used under LUA_NANTAG_INLINE_VEC");
+#endif
+        break;
     case IrCmd::TAG_VECTOR:
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
 #if LUA_NANTAG_INLINE_VEC
@@ -4324,6 +4333,79 @@ void IrLoweringX64::storeFloat(OperandX64 dst, IrOp src)
         CODEGEN_ASSERT(!"Unsupported instruction form");
     }
 }
+
+#if LUA_NANTAG_INLINE_VEC
+void IrLoweringX64::packFloat4(RegisterX64 dst, IrOp x, IrOp y, IrOp z, IrOp w)
+{
+    auto getConstBits = [&](IrOp op, uint32_t& bits) -> bool
+    {
+        if (op.kind != IrOpKind::Constant)
+            return false;
+        float value = float(doubleOp(op));
+        memcpy(&bits, &value, sizeof(bits));
+        return true;
+    };
+
+    uint32_t bx = 0, by = 0, bz = 0, bw = 0;
+    if (getConstBits(x, bx) && getConstBits(y, by) && getConstBits(z, bz) && getConstBits(w, bw))
+    {
+        if (bx == 0 && by == 0 && bz == 0 && bw == 0)
+            build.vxorps(dst, dst, dst);
+        else
+            build.vmovaps(dst, build.u32x4(bx, by, bz, bw));
+        return;
+    }
+
+    auto isPositiveZeroConst = [&](IrOp op) -> bool
+    {
+        uint32_t bits = 0;
+        return getConstBits(op, bits) && bits == 0;
+    };
+    auto insertComponent = [&](IrOp op, uint8_t lane)
+    {
+        if (isPositiveZeroConst(op))
+            return;
+        build.vinsertps(dst, dst, memRegFloatOp(op), uint8_t(lane << 4));
+    };
+
+    // Never read dst as a source of the first instruction so loops cannot inherit a false dependency.
+    if (x.kind == IrOpKind::Inst && z.kind == IrOpKind::Inst)
+    {
+        // Parallel 2-level SIMD tree (2-cycle depth vs 4 serial vinsertps):
+        //   dst = [x, y, ?, ?], hi = [z, w, ?, ?], dst = [x, y, z, w].
+        ScopedRegX64 hi{regs, SizeX64::xmmword};
+        RegisterX64 regX = regOp(x);
+        if (isPositiveZeroConst(y))
+            build.vinsertps(dst, regX, regX, 0x0e);
+        else
+            build.vinsertps(dst, regX, memRegFloatOp(y), 0x10);
+        RegisterX64 regZ = regOp(z);
+        if (isPositiveZeroConst(w))
+            build.vinsertps(hi.reg, regZ, regZ, 0x0e);
+        else
+            build.vinsertps(hi.reg, regZ, memRegFloatOp(w), 0x10);
+        build.vpshufps(dst, dst, hi.reg, 0x44);
+    }
+    else if (x.kind == IrOpKind::Inst)
+    {
+        RegisterX64 regX = regOp(x);
+        if (isPositiveZeroConst(y))
+            build.vinsertps(dst, regX, regX, 0x0e);
+        else
+            build.vinsertps(dst, regX, memRegFloatOp(y), 0x1c);
+        insertComponent(z, 2);
+        insertComponent(w, 3);
+    }
+    else
+    {
+        build.vxorps(dst, dst, dst);
+        insertComponent(x, 0);
+        insertComponent(y, 1);
+        insertComponent(z, 2);
+        insertComponent(w, 3);
+    }
+}
+#endif
 
 void IrLoweringX64::storeDoubleAsFloat(OperandX64 dst, IrOp src)
 {
