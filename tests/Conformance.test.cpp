@@ -5369,6 +5369,10 @@ TEST_CASE("Promotion")
 
         for (int frame = 0; frame < frameCount; frame++)
         {
+            // Prevent mid-frame incremental GC (e.g. from heap-allocated double vectors) from
+            // committing promotions before counters are sampled below.
+            lua_gc(L, LUA_GCSTOP, 0);
+
             lua_getglobal(L, test.test);
             lua_pushinteger(L, frame);
 
