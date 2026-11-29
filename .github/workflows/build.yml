@@ -109,22 +109,14 @@ jobs:
             unittest: false
           - name: Vector4
             flags: "-DLUA_VECTOR_SIZE=4"
-            codegen: false
-            unittest: false
+            codegen: true
+            unittest: true
           - name: VectorDouble
             flags: "-DLUA_VECTOR_DOUBLE=1"
             codegen: true
             unittest: true
-          - name: Vector3DoubleNaNTag
-            flags: "-DLUA_VECTOR_DOUBLE=1 -DLUA_NANTAG=1"
-            codegen: true
-            unittest: true
           - name: Vector4Double
             flags: "-DLUA_VECTOR_SIZE=4 -DLUA_VECTOR_DOUBLE=1"
-            codegen: true
-            unittest: true
-          - name: Vector4DoubleNaNTag
-            flags: "-DLUA_VECTOR_SIZE=4 -DLUA_VECTOR_DOUBLE=1 -DLUA_NANTAG=1"
             codegen: true
             unittest: true
     name: run extra configuration (${{matrix.config.name}})
@@ -152,51 +144,34 @@ jobs:
         cmake --build build --target Luau.UnitTest --config Debug -j2
         build/Luau.UnitTest
 
-  nantag:
+  nantag-vec4:
     strategy:
       matrix:
         include:
-          - name: ubuntu-vec3
+          - name: ubuntu
             os: ubuntu-latest
             cmake_args: "-DCMAKE_BUILD_TYPE=Debug"
-            vector_args: ""
             build_args: "-j2"
             bin_dir: "build"
             extra_flags: "DebugCodegenChaosA64=true"
-          - name: ubuntu-vec4
-            os: ubuntu-latest
-            cmake_args: "-DCMAKE_BUILD_TYPE=Debug"
-            vector_args: "-DLUAU_VECTOR_FOUR_WIDE=ON"
-            build_args: "-j2"
-            bin_dir: "build"
-            extra_flags: "DebugCodegenChaosA64=true"
-          - name: macos-arm-vec3
+          - name: macos-arm
             os: macos-15
             cmake_args: "-DCMAKE_BUILD_TYPE=Debug"
-            vector_args: ""
             build_args: "-j2"
             bin_dir: "build"
             extra_flags: "DebugCodegenChaosA64=true"
-          - name: macos-arm-vec4
-            os: macos-15
-            cmake_args: "-DCMAKE_BUILD_TYPE=Debug"
-            vector_args: "-DLUAU_VECTOR_FOUR_WIDE=ON"
-            build_args: "-j2"
-            bin_dir: "build"
-            extra_flags: "DebugCodegenChaosA64=true"
-          - name: windows-x64-vec4
+          - name: windows-x64
             os: windows-latest
             cmake_args: "-A x64"
-            vector_args: "-DLUAU_VECTOR_FOUR_WIDE=ON"
             build_args: "--config Debug"
             bin_dir: "build/Debug"
             extra_flags: ""
-    name: 16-byte NaN-tagged runtime (${{matrix.name}})
+    name: four-wide 16-byte NaN-tagged runtime (${{matrix.name}})
     runs-on: ${{matrix.os}}
     steps:
     - uses: actions/checkout@v4
     - name: configure
-      run: cmake . -B build ${{matrix.cmake_args}} -DLUAU_WERROR=ON -DLUAU_NANTAG=ON ${{matrix.vector_args}}
+      run: cmake . -B build ${{matrix.cmake_args}} -DLUAU_WERROR=ON -DLUAU_VECTOR_FOUR_WIDE=ON
     - name: build runtime and tests
       run: cmake --build build --target Luau.Repl.CLI Luau.Conformance Luau.UnitTest ${{matrix.build_args}}
     - name: conformance and unit tests

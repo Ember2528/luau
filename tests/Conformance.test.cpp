@@ -6191,7 +6191,6 @@ TEST_CASE("JitInlinerLongJump")
     jitInliner = wasEnabled;
 }
 
-#if LUA_NANTAG || (LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1)
 static void runVectorConformance(const char* name, const char* source, bool enableBufferVec, bool withGcStep = false, bool requireCodegen = false)
 {
     ScopedFastFlag bufferVec{FFlag::DebugLuauBufferVectorLibrary, enableBufferVec};
@@ -6268,9 +6267,8 @@ static void runVectorConformance(const char* name, const char* source, bool enab
     REQUIRE_MESSAGE(status == 0, err);
     CHECK(lua_tonumber(L, -1) == 1);
 }
-#endif
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 TEST_CASE("NaNTagVector")
 {
     const char* source =
@@ -6582,7 +6580,7 @@ return 1
 }
 #endif
 
-#if LUA_VECTOR_DOUBLE == 1 && (LUA_VECTOR_SIZE == 4 || LUA_NANTAG)
+#if LUA_VECTOR_DOUBLE == 1
 TEST_CASE("VectorDouble")
 {
     const char* source =
