@@ -177,7 +177,7 @@ inline void jumpIfTagIsNot(AssemblyBuilderX64& build, int ri, lua_Type tag, Labe
     build.jcc(ConditionX64::NotEqual, label);
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 // Sets Below iff src represents LUA_TVECTOR (raw w bits < LUA_NANTAG_BASE).
 inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 {
@@ -185,12 +185,11 @@ inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 }
 #endif
 
-#if LUA_NANTAG
 // Decodes an encoded NaN-tag word in dst in-place to a 0..63 lua_Type value, clobbering tmp.
 inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp)
 {
     CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp.size == SizeX64::dword && dst != tmp);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     build.mov(tmp, dst);
     build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
     build.cmp(tmp, int32_t(LUA_NANTAG_BASE));
@@ -201,14 +200,11 @@ inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, Registe
     build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
 #endif
 }
-#else
-inline void emitDecodeTagX64(AssemblyBuilderX64&, RegisterX64, RegisterX64) {}
-#endif
 
 // Note: fallthrough label should be placed after this condition
 inline void jumpIfFalsy(AssemblyBuilderX64& build, int ri, Label& target, Label& fallthrough)
 {
-#if LUA_NANTAG && !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
     // All NaNTag values lie in [LUA_NANTAG_BASE..0xffffffff], so LUA_TNIL is the only value unsigned < LUA_TBOOLEAN
     build.cmp(luauRegTag(ri), encodeTagImm(LUA_TBOOLEAN));
     build.jcc(ConditionX64::Below, target);      // false if nil
@@ -225,7 +221,7 @@ inline void jumpIfFalsy(AssemblyBuilderX64& build, int ri, Label& target, Label&
 // Note: fallthrough label should be placed after this condition
 inline void jumpIfTruthy(AssemblyBuilderX64& build, int ri, Label& target, Label& fallthrough)
 {
-#if LUA_NANTAG && !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
     build.cmp(luauRegTag(ri), encodeTagImm(LUA_TBOOLEAN));
     build.jcc(ConditionX64::Below, fallthrough); // false if nil
     build.jcc(ConditionX64::Above, target);      // true if not nil or boolean

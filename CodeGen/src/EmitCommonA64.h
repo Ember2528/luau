@@ -53,13 +53,12 @@ inline void emitUpdateBase(AssemblyBuilderA64& build)
     build.ldr(rBase, mem(rState, offsetof(lua_State, base)));
 }
 
-#if LUA_NANTAG
 inline constexpr int kTagLoadOffset = int(offsetof(TValue, tt)) - 4;
 inline constexpr uint16_t kNaNTagNegBaseA64 = uint16_t(0u - LUA_NANTAG_BASE); // 128
 
 inline void emitCompareTagA64(AssemblyBuilderA64& build, RegisterA64 reg, uint8_t tag)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     CODEGEN_ASSERT(tag != LUA_TVECTOR);
 #endif
     uint32_t neg = uint32_t(0u - uint32_t(encodeTagImm(tag)));
@@ -69,7 +68,7 @@ inline void emitCompareTagA64(AssemblyBuilderA64& build, RegisterA64 reg, uint8_
 
 inline void emitLoadTagImmA64(AssemblyBuilderA64& build, RegisterA64 reg, uint8_t tag)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     build.mov(reg, tag == LUA_TVECTOR ? 0 : encodeTagImm(tag));
 #else
     build.mov(reg, encodeTagImm(tag));
@@ -105,7 +104,7 @@ inline void emitCheckCollectableA64(AssemblyBuilderA64& build, RegisterA64 regW,
     build.b(ConditionA64::CarryClear, skip);
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 // Sets CarryClear iff rawW represents LUA_TVECTOR (raw w bits < LUA_NANTAG_BASE), CarrySet iff non-vector.
 inline void emitTestVectorTagA64(AssemblyBuilderA64& build, RegisterA64 rawW)
 {
@@ -120,7 +119,7 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
 {
     CODEGEN_ASSERT(dstW.kind == KindA64::w && tmpW.kind == KindA64::w && rawW.kind == KindA64::w);
     CODEGEN_ASSERT(tmpW != dstW && tmpW != rawW);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     emitTestVectorTagA64(build, rawW);
     build.ubfx(dstW, rawW, 0, LUA_NANTAG_DECODE_BITS);
     build.mov(tmpW, LUA_TVECTOR);
@@ -139,7 +138,7 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
 inline void emitLoadTagImm64A64(AssemblyBuilderA64& build, RegisterA64 regX, uint8_t tag)
 {
     CODEGEN_ASSERT(regX.kind == KindA64::x);
-    CODEGEN_ASSERT((!LUA_NANTAG_INLINE_VEC || tag != LUA_TVECTOR) && tag != LUA_TLIGHTUSERDATA && tag < 64);
+    CODEGEN_ASSERT((LUA_VECTOR_DOUBLE == 1 || tag != LUA_TVECTOR) && tag != LUA_TLIGHTUSERDATA && tag < 64);
     build.movn(regX, uint16_t(~uint32_t(encodeTagImm(tag))), 32);
 }
 
@@ -154,71 +153,6 @@ inline void emitStoreTagImmA64(AssemblyBuilderA64& build, RegisterA64 regX, Addr
     emitLoadTagImm64A64(build, regX, tag);
     build.str(regX, addr);
 }
-#else
-inline constexpr int kTagLoadOffset = int(offsetof(TValue, tt));
-
-inline void emitCompareTagA64(AssemblyBuilderA64& build, RegisterA64 reg, uint8_t tag)
-{
-    build.cmp(reg, uint16_t(tag));
-}
-
-inline void emitLoadTagImmA64(AssemblyBuilderA64& build, RegisterA64 reg, uint8_t tag)
-{
-    build.mov(reg, tag);
-}
-
-inline void emitLoadTagA64(AssemblyBuilderA64& build, RegisterA64 dstX, AddressA64 addr)
-{
-    CODEGEN_ASSERT(dstX.kind == KindA64::x);
-    build.ldr(castReg(KindA64::w, dstX), addr);
-}
-
-inline void emitJumpIfNilA64(AssemblyBuilderA64& build, RegisterA64 regW, Label& target)
-{
-    CODEGEN_ASSERT(regW.kind == KindA64::w && LUA_TNIL == 0);
-    build.cbz(regW, target);
-}
-
-inline void emitJumpIfNotNilA64(AssemblyBuilderA64& build, RegisterA64 regW, Label& target)
-{
-    CODEGEN_ASSERT(regW.kind == KindA64::w && LUA_TNIL == 0);
-    build.cbnz(regW, target);
-}
-
-inline void emitCheckCollectableA64(AssemblyBuilderA64& build, RegisterA64 regW, Label& skip)
-{
-    CODEGEN_ASSERT(regW.kind == KindA64::w);
-    build.cmp(regW, uint16_t(LUA_TSTRING));
-    build.b(ConditionA64::Less, skip);
-}
-
-inline void emitDecodeTagA64(AssemblyBuilderA64&, RegisterA64, RegisterA64, RegisterA64) {}
-
-inline void emitLoadTagImm64A64(AssemblyBuilderA64& build, RegisterA64 regX, uint8_t tag)
-{
-    CODEGEN_ASSERT(regX.kind == KindA64::x);
-    build.mov(castReg(KindA64::w, regX), tag);
-}
-
-inline void emitStoreTagRegA64(AssemblyBuilderA64& build, RegisterA64 regX, AddressA64 addr)
-{
-    CODEGEN_ASSERT(regX.kind == KindA64::x);
-    build.str(castReg(KindA64::w, regX), addr);
-}
-
-inline void emitStoreTagImmA64(AssemblyBuilderA64& build, RegisterA64 regX, AddressA64 addr, uint8_t tag)
-{
-    CODEGEN_ASSERT(regX.kind == KindA64::x);
-    if (tag == 0)
-        build.str(wzr, addr);
-    else
-    {
-        RegisterA64 regW = castReg(KindA64::w, regX);
-        build.mov(regW, tag);
-        build.str(regW, addr);
-    }
-}
-#endif
 
 } // namespace A64
 } // namespace CodeGen

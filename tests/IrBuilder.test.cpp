@@ -8229,10 +8229,8 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferVectorLanes")
 
     IrOp vector = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(0));
     IrOp tagged = build.inst(IrCmd::TAG_VECTOR, vector);
-    IrOp untagged = build.inst(IrCmd::UNTAG_VECTOR, tagged);
-    IrOp duplicate = build.inst(IrCmd::UNTAG_VECTOR, untagged);
-    IrOp three = build.inst(IrCmd::DOT_VEC, tagged, duplicate, build.constInt(3));
-    IrOp four = build.inst(IrCmd::DOT_VEC, tagged, duplicate, build.constInt(4));
+    IrOp three = build.inst(IrCmd::DOT_VEC, tagged, vector, build.constInt(3));
+    IrOp four = build.inst(IrCmd::DOT_VEC, tagged, vector, build.constInt(4));
 
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), build.inst(IrCmd::FLOAT_TO_NUM, three));
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(2), build.inst(IrCmd::FLOAT_TO_NUM, four));
@@ -8241,19 +8239,17 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferVectorLanes")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     // Under inline float NaN-tagging, TAG_VECTOR only canonicalizes colliding NaN payloads in lane 3, so 4-lane DOT_VEC strips it too
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
    %0 = LOAD_TVALUE R0
-   %1 = TAG_VECTOR %0
-   %2 = UNTAG_VECTOR %1
-   %4 = DOT_VEC %0, %2, 3i
-   %5 = DOT_VEC %0, %2, 4i
-   %6 = FLOAT_TO_NUM %4
-   STORE_DOUBLE R1, %6
-   %8 = FLOAT_TO_NUM %5
-   STORE_DOUBLE R2, %8
+   %2 = DOT_VEC %0, %0, 3i
+   %3 = DOT_VEC %0, %0, 4i
+   %4 = FLOAT_TO_NUM %2
+   STORE_DOUBLE R1, %4
+   %6 = FLOAT_TO_NUM %3
+   STORE_DOUBLE R2, %6
    RETURN R1, 2i
 
 )");
@@ -8262,13 +8258,12 @@ bb_0:
 bb_0:
    %0 = LOAD_TVALUE R0
    %1 = TAG_VECTOR %0
-   %2 = UNTAG_VECTOR %1
-   %4 = DOT_VEC %0, %2, 3i
-   %5 = DOT_VEC %1, %2, 4i
-   %6 = FLOAT_TO_NUM %4
-   STORE_DOUBLE R1, %6
-   %8 = FLOAT_TO_NUM %5
-   STORE_DOUBLE R2, %8
+   %2 = DOT_VEC %0, %0, 3i
+   %3 = DOT_VEC %1, %0, 4i
+   %4 = FLOAT_TO_NUM %2
+   STORE_DOUBLE R1, %4
+   %6 = FLOAT_TO_NUM %3
+   STORE_DOUBLE R2, %6
    RETURN R1, 2i
 
 )");

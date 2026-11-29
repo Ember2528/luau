@@ -83,12 +83,10 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
     ));
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function);
 #endif
-#if LUA_NANTAG
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
-#endif
 
 template<typename AssemblyBuilder, typename IrLowering>
 inline bool lowerImpl(
@@ -101,14 +99,12 @@ inline bool lowerImpl(
     AssemblyOptions options
 )
 {
-#if LUA_NANTAG
     if (!verifyTValueSafety(function, sortedBlocks))
     {
         if (function.stats)
             ++function.stats->loweringErrors;
         return false;
     }
-#endif
 
     // For each IR instruction that begins a bytecode instruction, which bytecode instruction is it?
     std::vector<uint32_t> bcLocations(function.instructions.size() + 1, ~0u);
@@ -446,7 +442,7 @@ inline bool lowerFunction(
         }
     }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     optimizeInlineVectorTags(ir.function);
 #endif
 

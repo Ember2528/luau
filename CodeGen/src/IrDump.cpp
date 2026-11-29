@@ -334,8 +334,6 @@ const char* getCmdName(IrCmd cmd)
         return "BUILD_VEC";
     case IrCmd::TAG_VECTOR:
         return "TAG_VECTOR";
-    case IrCmd::UNTAG_VECTOR:
-        return "UNTAG_VECTOR";
     case IrCmd::TRUNCATE_UINT:
         return "TRUNCATE_UINT";
     case IrCmd::ADJUST_STACK_TO_REG:

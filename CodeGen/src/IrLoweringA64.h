@@ -49,7 +49,7 @@ struct IrLoweringA64
     void incrementCounterAt(size_t offset);
 
     void checkObjectBarrierConditions(RegisterA64 object, RegisterA64 temp, RegisterA64 ra, IrOp raOp, int ratag, Label& skip);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     void packFloat4(RegisterA64 dst, IrOp x, IrOp y, IrOp z, IrOp w);
 #endif
 
@@ -108,7 +108,7 @@ struct IrLoweringA64
 
     uint32_t exitSyncAllocToken = 0;
     uint32_t exitSyncInstIdx = kInvalidInstIdx;
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     uint32_t vectorClampMaskOffset = 0;
 #endif
 

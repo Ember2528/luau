@@ -646,9 +646,6 @@ void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool
 {
     IrInst& def = function.instructions[targetInstIdx];
     int reg = def.regA64.index;
-#if !LUA_NANTAG
-    (void)liveGpr;
-#endif
 
     CODEGEN_ASSERT(!def.reusedReg);
     CODEGEN_ASSERT(!def.spilled);
@@ -676,7 +673,6 @@ void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool
             // Partial value store should not have an interpretation in VM/GC and is protected by 'nil' tag
             if (loc.kind != IrValueKind::Tvalue)
             {
-#if LUA_NANTAG
                 AddressA64 nilAddr = mem(rBase, storeReg * sizeof(TValue) + kTagLoadOffset);
                 uint32_t availGpr = gpr.free & ~liveGpr;
                 if ((def.regA64.kind == KindA64::x || def.regA64.kind == KindA64::w) && (liveGpr & (1u << def.regA64.index)) == 0)
@@ -695,9 +691,6 @@ void IrRegAllocA64::spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool
                     emitStoreTagImmA64(build, x16, nilAddr, LUA_TNIL);
                     build.ldr(x16, sTemporary);
                 }
-#else
-                build.str(wzr, mem(rBase, storeReg * sizeof(TValue) + offsetof(TValue, tt)));
-#endif
             }
 
             if (!keepLazyLocations)

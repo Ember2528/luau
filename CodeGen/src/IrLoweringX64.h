@@ -49,7 +49,7 @@ struct IrLoweringX64
 
     void storeFloat(OperandX64 dst, IrOp src);
     void storeDoubleAsFloat(OperandX64 dst, IrOp src);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     void packFloat4(RegisterX64 dst, IrOp x, IrOp y, IrOp z, IrOp w);
 #endif
     void checkSafeEnv(IrOp target, uint32_t index, const IrBlock& next);
@@ -66,7 +66,6 @@ struct IrLoweringX64
     OperandX64 memRegTagOp(IrOp op);
     RegisterX64 regOp(IrOp op);
     OperandX64 bufferAddrOp(IrOp bufferOp, IrOp indexOp, uint8_t tag);
-    RegisterX64 vecOp(IrOp op, ScopedRegX64& tmp);
 
     IrConst constOp(IrOp op) const;
     uint8_t tagOp(IrOp op) const;
@@ -79,7 +78,9 @@ struct IrLoweringX64
     IrBlock& blockOp(IrOp op) const;
     Label& labelOp(IrOp op) const;
 
-    OperandX64 vectorAndMaskOp();
+#if LUA_VECTOR_DOUBLE == 0
+    OperandX64 vectorClampMaskOp();
+#endif
 
     struct InterruptHandler
     {
@@ -109,8 +110,9 @@ struct IrLoweringX64
     std::vector<ExitHandler> exitHandlers;
     DenseHashMap<uint32_t, uint32_t> exitHandlerMap;
 
-    OperandX64 vectorAndMask = noreg;
-    OperandX64 vectorOrMask = noreg;
+#if LUA_VECTOR_DOUBLE == 0
+    OperandX64 vectorClampMask = noreg;
+#endif
 
     uint32_t exitSyncAllocToken = 0;
     uint32_t exitSyncInstIdx = kInvalidInstIdx;

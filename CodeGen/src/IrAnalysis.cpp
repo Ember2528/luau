@@ -924,7 +924,6 @@ BlockIteratorWrapper domChildren(const CfgInfo& cfg, uint32_t blockIdx)
     return BlockIteratorWrapper{cfg.domChildren.data() + start, cfg.domChildren.data() + end};
 }
 
-#if LUA_NANTAG
 namespace
 {
 
@@ -939,7 +938,7 @@ bool getConstTag(IrFunction& function, IrOp op, uint8_t& tag)
     return true;
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 bool isNormalFiniteFloat32(float f)
 {
     // Excludes +/-0.0, subnormals (which hardware FTZ/DAZ modes could flush to zero), +/-Inf, and NaN.
@@ -1705,7 +1704,7 @@ InlineVectorSafetyInfo analyzeInlineVectorSafety(IrFunction& function, const std
 
 } // namespace
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function)
 {
     bool hasCandidate = false;
@@ -1842,7 +1841,7 @@ void optimizeInlineVectorTags(IrFunction& function)
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks)
 {
     const size_t numInsts = function.instructions.size();
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     InlineVectorSafetyInfo info = analyzeInlineVectorSafety(function, sortedBlocks, /* recordCheckTag= */ false);
     const std::vector<uint8_t>& safeTValue = info.safeTValue;
 #else
@@ -1863,7 +1862,7 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
         for (uint32_t index = block.start; index <= block.finish; ++index)
         {
             IrInst& inst = function.instructions[index];
-#if !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
             if (inst.cmd == IrCmd::SUBSTITUTE)
             {
                 if (OP_A(inst).kind == IrOpKind::Inst && OP_A(inst).index < numInsts)
@@ -1876,7 +1875,7 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
 
             switch (inst.cmd)
             {
-#if !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
             case IrCmd::LOAD_TVALUE:
             case IrCmd::GET_UPVALUE:
                 safeTValue[index] = 1;
@@ -1885,7 +1884,7 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
             case IrCmd::SELECT_IF_TRUTHY:
                 if (!isSafeOp(OP_A(inst)) || !isSafeOp(OP_B(inst)) || !isSafeOp(OP_C(inst)))
                     return false;
-#if !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
                 safeTValue[index] = 1;
 #endif
                 break;
@@ -1900,14 +1899,14 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 uint8_t tag = 0;
                 if (!getConstTag(function, OP_B(inst), tag))
                     return false;
-                if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && LUA_NANTAG_INLINE_VEC && tag == LUA_TVECTOR)
+                if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && LUA_VECTOR_DOUBLE == 0 && tag == LUA_TVECTOR)
                     return false;
                 if (tag >= LUA_T_COUNT && !(tag == LUA_TUPVAL && OP_A(inst).kind == IrOpKind::Inst))
                     return false;
                 break;
             }
             case IrCmd::STORE_VECTOR:
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             {
                 uint8_t tag = 0;
                 if (HAS_OP_E(inst) && (!getConstTag(function, OP_E(inst), tag) || tag != LUA_TVECTOR))
@@ -1926,8 +1925,6 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
 
     return true;
 }
-
-#endif
 
 } // namespace CodeGen
 } // namespace Luau
