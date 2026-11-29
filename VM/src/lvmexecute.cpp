@@ -577,7 +577,7 @@ reentry:
                 }
                 else
                 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
                     // fast-path: inline vector component access (avoids userdata checks)
                     if (ttisvector(rb))
                     {
@@ -661,7 +661,7 @@ reentry:
                         VM_PATCH_C(pc - 2, L->cachedslot);
                         VM_NEXT();
                     }
-#if !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
                     else if (ttisvector(rb))
                     {
                         int ic = veccomponent(getstr(tsvalue(kv)));
@@ -826,7 +826,7 @@ reentry:
                             VM_NEXT();
                         }
                     }
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
                     else if (ttisvector(rc) && !h->metatable)
                     {
                         const TValue* res = luaH_getvectorinline(h, vvalue(rc));
@@ -3432,13 +3432,7 @@ reentry:
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-#if LUA_NANTAG
                 pc += int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
-#else
-                static_assert(LUA_TNIL == 0, "we expect type-1 to be negative iff type is nil");
-                // condition is equivalent to: int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux)
-                pc += int((ttype(ra) - 1) ^ aux) < 0 ? LUAU_INSN_D(insn) : 1;
-#endif
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }

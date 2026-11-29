@@ -12,11 +12,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#if LUA_NANTAG
 #include <type_traits>
-#endif
 
-#if LUA_NANTAG
 static_assert(std::is_trivially_copyable<TValue>::value, "NaN-tagged TValue must remain trivially copyable");
 static_assert(std::is_standard_layout<TValue>::value, "NaN-tagged TValue must remain standard layout");
 static_assert(TValue{}.tt.bits == luai_encodenantag(LUA_TNIL), "Default-initialized TValue must be nil");
@@ -34,7 +31,7 @@ static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Dou
 #endif
 const TValue luaO_nilobject_ = {};
 
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 4
 LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
 {
     float lanes[4] = {x, y, z, 0.0f};
@@ -42,9 +39,6 @@ LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
     memcpy(&lanes[3], &canon, sizeof(canon));
     memcpy(dest, lanes, sizeof(lanes));
 }
-#endif
-#else
-const TValue luaO_nilobject_ = {{NULL}, {0}, LUA_TNIL};
 #endif
 
 int luaO_log2(unsigned int x)

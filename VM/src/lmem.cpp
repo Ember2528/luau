@@ -115,13 +115,8 @@ LUAU_FASTFLAGVARIABLE(LuauCageSplitData)
 #define ABISWITCH(x64, ms32, gcc32) (sizeof(void*) == 8 ? x64 : ms32)
 #endif
 
-#if LUA_VECTOR_SIZE == 4 && !LUA_NANTAG && LUA_VECTOR_DOUBLE == 0
-static_assert(sizeof(TValue) == ABISWITCH(24, 24, 24), "size mismatch for value");
-static_assert(sizeof(LuaNode) == ABISWITCH(48, 48, 48), "size mismatch for table entry");
-#else
 static_assert(sizeof(TValue) == ABISWITCH(16, 16, 16), "size mismatch for value");
 static_assert(sizeof(LuaNode) == ABISWITCH(32, 32, 32), "size mismatch for table entry");
-#endif
 
 static_assert(offsetof(TString, data) == ABISWITCH(24, 20, 20), "size mismatch for string header");
 static_assert(sizeof(LuaTable) == ABISWITCH(48, 32, 32), "size mismatch for table header");

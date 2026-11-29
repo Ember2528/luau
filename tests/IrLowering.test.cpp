@@ -23,9 +23,6 @@ LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 
-#define ensureTValue16() \
-    if constexpr (LUA_EXTRA_SIZE != 1) \
-    return
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
     return
@@ -317,7 +314,6 @@ TEST_SUITE_BEGIN("IrLowering");
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorReciprocal")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -380,7 +376,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorAdd")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -411,7 +406,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMinus")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -440,7 +434,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorSubMulDiv")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -477,7 +470,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorSubMulDiv2")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -510,7 +502,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMulDivMixed")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -555,7 +546,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLerp")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -594,7 +584,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMinMax")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1242,7 +1231,6 @@ bb_7:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorConstantTag")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1272,7 +1260,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorNamecall")
 {
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function abs(a: vector)
@@ -1299,7 +1286,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorRandomProp")
 {
-    ensureVectorSize3();
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: vector)
@@ -1746,7 +1732,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorIdiv")
 {
     ensureVectorFloat();
-    ensureVectorSize3();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -1785,7 +1770,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorNumberMixed1")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1840,7 +1824,6 @@ bb_linear_11:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorNumberMixed2")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     assemblyOptions.includeOutlinedCode = true;
@@ -1894,7 +1877,6 @@ bb_fallback_5:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorReverseOps")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1984,7 +1966,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UserDataNamecall")
 {
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function getxy(a: Point)
@@ -2401,8 +2382,6 @@ bb_linear_25:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads3")
 {
-    ensureTValue16();
-
     // TODO: opportunity - only one array size check should be enough here
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2543,8 +2522,6 @@ bb_linear_23:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads5")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2591,8 +2568,6 @@ bb_linear_15:
 // This test checks that writing to constant index after an unknown one invalidates it
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads6")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3217,8 +3192,6 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableEliminationOnSsaValues")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3272,8 +3245,6 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableSsaElim")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3373,8 +3344,6 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableArrayStoreForwardUnknownTag")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3957,7 +3926,6 @@ bb_6:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ImmediateTypeAnnotationHelp")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -4000,8 +3968,6 @@ bb_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UnaryTypeResolve")
 {
-    ensureTValue16();
-
     CHECK_EQ(
         "\n" + getCodegenHeader(R"(
 local function foo(a, b: vector, c)
@@ -4122,7 +4088,6 @@ bb_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ForInAutoAnnotationIpairs")
 {
-
     CHECK_EQ(
         "\n" + getCodegenHeader(R"(
 type Vertex = {pos: vector, normal: vector}
@@ -4150,7 +4115,6 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "ForInAutoAnnotationPairs")
 {
-
     CHECK_EQ(
         "\n" + getCodegenHeader(R"(
 type Vertex = {pos: vector, normal: vector}
@@ -4264,7 +4228,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CustomUserdataPropertyAccess2")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     // This test requires runtime component to be present
@@ -4574,7 +4537,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CustomUserdataMapping")
 {
-
     // This test requires runtime component to be present
     if (!Luau::CodeGen::isSupported())
         return;
@@ -4620,7 +4582,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "LibraryFieldTypesAndConstants")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -4659,7 +4620,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "LibraryFieldTypesAndConstants")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -5288,7 +5248,6 @@ bb_bytecode_2:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLoadStoreOnlySamePrecision")
 {
     ensureVectorFloat();
-    ensureVectorSize3();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -5534,7 +5493,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "BufferRelatedIndicesPositiveLoopRangeBase")
 {
-
     // TODO: opportunity 1 - buffer.len is not a fastcall, but under safe env we can treat it like one and read buffer len field
     // TODO: opportunity 2 - range of 'i' is known, we can check it in loop header
     CHECK_EQ(
@@ -6874,8 +6832,6 @@ l0 -= _(0,_(# _,_(_),_(_(_),_(_),_,_()),`{nil}`))
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest5")
 {
-    ensureTValue16();
-
     // Check that this compiles with no assertions
     CHECK(
         getCodegenAssembly(R"(
@@ -6914,8 +6870,6 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest7")
 {
-    ensureTValue16();
-
     // Check that this compiles with no assertions
     CHECK(
         getCodegenAssembly(R"(
@@ -7132,8 +7086,6 @@ _ = 28672,false,_ ~= _ - _ - _ / _ >= _ - _ - _ / _ - _ - _ - "" - _ - _ - _,not
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest19")
 {
-    ensureTValue16();
-
     assemblyOptions.compilationOptions.flags = Luau::CodeGen::CodeGen_ColdFunctions;
     compilationOptions.typeInfoLevel = 0;
 
@@ -7166,8 +7118,6 @@ do end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest20")
 {
-    ensureTValue16();
-
     // Check that this compiles with no assertions
     CHECK(
         getCodegenAssembly(R"(
@@ -8221,7 +8171,6 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VecOpReuse2")
 {
-    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -8317,7 +8266,6 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableOperationTagSuggestion2")
 {
-
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(

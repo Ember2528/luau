@@ -6585,8 +6585,6 @@ return 1
 #if LUA_VECTOR_DOUBLE == 1 && (LUA_VECTOR_SIZE == 4 || LUA_NANTAG)
 TEST_CASE("VectorDouble")
 {
-    CHECK_EQ(LUA_EXTRA_SIZE, 1);
-
     const char* source =
         R"(
 local big = 2 ^ 40 -- exceeds float32 mantissa; distinct lanes require float64

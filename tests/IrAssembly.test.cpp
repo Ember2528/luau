@@ -12,7 +12,7 @@
 
 using namespace Luau::CodeGen;
 
-#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
+#if !LUA_NANTAG
 static void stripLinesContaining(std::string& text, const char* needle)
 {
     size_t pos = 0;
@@ -96,7 +96,7 @@ public:
         options.includeRegFlowInfo = IncludeRegFlowInfo::No;
     }
 
-#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
+#if !LUA_NANTAG
     std::string lower()
     {
         std::string text = getAssemblyFromIr(build, options);
@@ -180,7 +180,7 @@ public:
 
 TEST_SUITE_BEGIN("IrAssembly");
 
-#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
+#if !LUA_NANTAG
 TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmReg")
 {
     IrOp entry = build.block(IrBlockKind::Internal);
