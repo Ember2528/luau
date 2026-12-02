@@ -5220,10 +5220,7 @@ TEST_CASE("Promotion")
         nativeOpts.runtimeBuildResult =
             [](void* context, const Luau::CodeGen::CompilationResult& result, const struct Luau::CodeGen::CompilationStats& stats)
         {
-            printf("rebuild: status %s, %d proto(s) failed\n",
-                Luau::CodeGen::toString(result.result).c_str(),
-                int(result.protoFailures.size())
-            );
+            printf("rebuild: status %s, %d proto(s) failed\n", Luau::CodeGen::toString(result.result).c_str(), int(result.protoFailures.size()));
 
             printf(
                 "rebuild: bc %d bytes, native %d + %d bytes, meta %d bytes\n",
@@ -6193,5 +6190,213 @@ TEST_CASE("JitInlinerLongJump")
 
     jitInliner = wasEnabled;
 }
+
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE("Vector4Double")
+{
+    CHECK_EQ(LUA_EXTRA_SIZE, 1);
+
+    ScopedFastFlag bufferVec{FFlag::DebugLuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVecFast{FFlag::DebugLuauBufferVectorFastcalls, true};
+
+    StateRef globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+    luaL_openlibs(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            luaC_validate(L);
+            return 0;
+        },
+        "collectgarbage"
+    );
+    lua_setglobal(L, "collectgarbage");
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCSTEP, 4);
+            luaC_validate(L);
+            return 0;
+        },
+        "gcstep"
+    );
+    lua_setglobal(L, "gcstep");
+    setupNativeHelpers(L);
+    luaL_sandbox(L);
+    luaL_sandboxthread(L);
+
+    const char* source = R"(
+local big = 2 ^ 40 -- exceeds float32 mantissa; distinct lanes require float64
+
+local function make2(x: number, y: number): vector assert(is_native_if_supported()) return vector.create(x, y) end
+local function make3(x: number, y: number, z: number): vector assert(is_native_if_supported()) return vector.create(x, y, z) end
+local function make4(x: number, y: number, z: number, w: number): vector assert(is_native_if_supported()) return vector.create(x, y, z, w) end
+local function rotate4(x: number, y: number, z: number, w: number): vector
+    assert(is_native_if_supported())
+    local a = vector.create(y, z, w, x)
+    return vector.create(a.w, a.z, a.y, a.x)
+end
+
+local v2 = make2(big + 1, big + 2)
+assert(v2.x == big + 1 and v2.y == big + 2 and v2.z == 0 and v2.w == 0)
+local v3 = make3(big + 1, big + 2, big + 3)
+assert(v3.x == big + 1 and v3.y == big + 2 and v3.z == big + 3 and v3.w == 0)
+local v4 = make4(big + 1, big + 2, big + 3, big + 4)
+assert(v4.x == big + 1 and v4.y == big + 2 and v4.z == big + 3 and v4.w == big + 4)
+local vr = rotate4(big + 1, big + 2, big + 3, big + 4)
+assert(vr.x == big + 1 and vr.y == big + 4 and vr.z == big + 3 and vr.w == big + 2)
+
+-- Type error on 4th lane exits cleanly to VM
+local okBad4 = pcall(function() return vector.create(1, 2, 3, "bad" :: any) end)
+assert(not okBad4)
+
+-- Lane-w float64 precision in arithmetic, builtins, clamp/min/max edge cases, and VmConst folding
+local function checkW(a: vector, b: vector, s: number)
+    assert(is_native_if_supported())
+    assert(a.w + 1 == big + 11 and a.W - 1 == big + 9)
+    assert((a + b).w == big + 15 and (a - b).w == big + 5 and (a * b).w == (big + 10) * 5)
+    assert((a / b).w == (big + 10) / 5 and (a // b).w == math.floor((big + 10) / 5) and (-a).w == -(big + 10))
+    assert((s * a).w == 2 * (big + 10) and (a * s).w == (big + 10) * 2 and (s / b).w == 0.4 and (a // s).w == math.floor((big + 10) / 2))
+    assert(vector.dot(a, b) == 140 + (big + 10) * 5)
+    assert(vector.dot(a, vector.create(1, 2, 3, 1099511627781)) == 140 + (big + 10) * 1099511627781)
+    assert(vector.magnitude(vector.create(0, 0, 0, big + 3)) == big + 3)
+    assert(vector.normalize(vector.create(0, 0, 0, big + 3)) == vector.create(0, 0, 0, 1))
+    assert(vector.cross(vector.create(1, 0, 0, 99), vector.create(0, 1, 0, 88)) == vector.create(0, 0, 1, 0))
+    assert(vector.floor(vector.create(1.25, -1.25, 2.5, big + 0.75)).w == big)
+    assert(vector.ceil(vector.create(1.25, -1.25, 2.5, big + 0.25)).w == big + 1)
+    assert(vector.abs(vector.create(-1, -2, -3, -(big + 9))).w == big + 9)
+    assert(vector.sign(vector.create(0, -5, 5, -(big + 1))).w == -1)
+    assert(vector.lerp(vector.create(0, 0, 0, big + 2), vector.create(0, 0, 0, big + 6), 0.5).w == big + 4)
+    assert(vector.min(a, b).w == 5 and vector.max(a, b).w == big + 10)
+    assert(vector.min(a, b, vector.create(0, 0, 0, 2)).w == 2 and vector.max(a, b, vector.create(0, 0, 0, big + 20)).w == big + 20)
+    assert(vector.clamp(vector.create(5, 5, 5, 5), vector.create(0, 0, 0, 10), vector.create(10, 10, 10, 0)) == vector.create(5, 5, 5, 0))
+    local nan = 0 / 0
+    local clNan = vector.clamp(vector.create(5, 5, 5, nan), vector.create(0, 0, 0, 1), vector.create(10, 10, 10, 10))
+    assert(clNan.x == 5 and clNan.w ~= clNan.w)
+    assert(vector.clamp(vector.create(5, 5, 5, 5), vector.create(0, 0, 0, nan), vector.create(10, 10, 10, 10)) == vector.create(5, 5, 5, 5))
+    assert(vector.clamp(vector.create(5, 5, 5, 5), vector.create(0, 0, 0, 1), vector.create(10, 10, 10, nan)) == vector.create(5, 5, 5, 5))
+    local ca = a + vector.create(1, 2, 3, 1099511627781)
+    assert(ca.w == big + 10 + 1099511627781 and (s * vector.create(1, 2, 3, 1099511627781)).w == 2199023255562)
+end
+checkW(vector.create(10, 20, 30, big + 10), vector.create(1, 2, 3, 5), 2)
+
+-- Repeated args, non-fmov constants, and -0.0 lane preservation
+local function makeRep(x: number): vector assert(is_native_if_supported()) return vector.create(x, x, x, x) end
+local function makeConsts(): (vector, vector) assert(is_native_if_supported()) return vector.create(0.1, 0.2, 0.3, 0.4), vector.create(0.1, 0.1, 0.1, 0.1) end
+local function makeSignedZeros(x: number, y: number, z: number): (vector, vector)
+    assert(is_native_if_supported())
+    return vector.create(0.0, -0.0, 0.0, -0.0), vector.create(x, y, z, -0.0)
+end
+assert(makeRep(big + 17) == vector.create(big + 17, big + 17, big + 17, big + 17))
+local vc, vrc = makeConsts()
+assert(vc == vector.create(0.1, 0.2, 0.3, 0.4) and vrc == vector.create(0.1, 0.1, 0.1, 0.1))
+local vsz, vnz = makeSignedZeros(1, 2, 3)
+assert(1 / vsz.x == math.huge and 1 / vsz.y == -math.huge and 1 / vsz.z == math.huge and 1 / vsz.w == -math.huge and 1 / vnz.w == -math.huge)
+
+-- NEW_VECTOR sunk into ExitSync: fast path avoids allocation, side-exit materializes exact 4-wide vector
+local sinkToExit
+sinkToExit = function(a: number, b: number, c: number, d: number, x: any): number
+    assert(is_native_if_supported())
+    local v = vector.create(a, b, c, d)
+    local k = math.abs(x)
+    return v.x + v.y + v.z + v.w + k
+end
+assert(sinkToExit(1, 2, 3, big + 5, -10) == 16 + big + 5)
+assert(sinkToExit(1, 2, 3, big + 5, "-20") == 26 + big + 5)
+
+-- Buffer vector f32x2/x3/x4 (offsets, signed zero, bounds), NEW_VECTOR forwarding, and immutable vector CSE across writes
+local buf = buffer.create(20)
+local function checkBufAndCse(dstTbl: {number}, dstBuf: buffer, v: vector): number
+    assert(is_native_if_supported())
+    buffer.writevectorf32x4(dstBuf, 4, vector.create(1.5, -2.25, 3.75, -0.0))
+    local r4 = buffer.readvectorf32x4(dstBuf, 4)
+    assert(r4 == vector.create(1.5, -2.25, 3.75, 0) and 1 / r4.w == -math.huge)
+    assert(buffer.readvectorf32x3(dstBuf, 4) == vector.create(1.5, -2.25, 3.75, 0))
+    assert(buffer.readvectorf32x2(dstBuf, 4) == vector.create(1.5, -2.25, 0, 0))
+    local before = v.w
+    table.insert(dstTbl, v.x)
+    buffer.writef32(dstBuf, 0, v.y)
+    local tmp = vector.create(v.x, v.y, v.z, big + 7)
+    return before + v.w + tmp.x + tmp.y + tmp.z + tmp.w
+end
+local cseTbl = {}
+assert(checkBufAndCse(cseTbl, buf, vector.create(1, 2, 3, big + 11)) == 2 * (big + 11) + (big + 7) + 6)
+assert(cseTbl[1] == 1 and buffer.readf32(buf, 0) == 2)
+assert(not pcall(function() return buffer.readvectorf32x4(buf, 5) end))
+assert(not pcall(function() buffer.writevectorf32x4(buf, 5, v4) end))
+
+-- Truthiness, table keys with -0.0/float64 w, incremental GC barriers, and weak tables
+local function truthyCheck(x: any, fallback: vector): (boolean, vector, string)
+    assert(is_native_if_supported())
+    return not x, if x then vector.create(1, 2, 3, 4) else fallback, type(x)
+end
+local fb = vector.create(9, 8, 7, 6)
+for _, case in { {nil, true, fb, "nil"}, {false, true, fb, "boolean"}, {true, false, vector.create(1, 2, 3, 4), "boolean"}, {v4, false, vector.create(1, 2, 3, 4), "vector"}, {0, false, vector.create(1, 2, 3, 4), "number"} } do
+    local inv, sel, ty = truthyCheck(case[1], fb)
+    assert(inv == case[2] and sel == case[3] and ty == case[4])
+end
+
+local t = { [vector.create(1, 2, 3, 0)] = "zero" }
+assert(t[vector.create(1, 2, 3, -0.0)] == "zero")
+for i = 1, 200 do t[vector.create(1, 2, 3, big + i)] = i end
+collectgarbage()
+for i = 1, 200 do assert(t[vector.create(1, 2, 3, big + i)] == i) end
+
+local barrierTbl, upvalVec = {}, vector.create(0, 0, 0, 0)
+local function storeIntoBarrier(i: number)
+    local v = vector.create(i, i + 1, i + 2, big + i)
+    barrierTbl[i] = v
+    upvalVec = v
+end
+collectgarbage()
+for i = 1, 150 do
+    if i % 10 == 0 then gcstep() end
+    storeIntoBarrier(i)
+end
+collectgarbage()
+for i = 1, 150 do assert(barrierTbl[i] == vector.create(i, i + 1, i + 2, big + i)) end
+assert(upvalVec == vector.create(150, 151, 152, big + 150))
+
+local liveK, liveV = vector.create(7, 8, 9, big + 42), vector.create(11, 12, 13, big + 99)
+local wk, wv, wkv = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "v" }), setmetatable({}, { __mode = "kv" })
+wk[liveK], wv["keepV"], wkv[liveK] = "keepK", liveV, liveV
+for i = 1, 64 do
+    wk[vector.create(1, 2, 3, big + 1000 + i)] = i
+    wv[i] = vector.create(4, 5, 6, big + 2000 + i)
+    wkv[vector.create(7, 8, 9, big + 3000 + i)] = vector.create(10, 11, 12, big + 4000 + i)
+end
+collectgarbage()
+assert(wk[liveK] == "keepK" and wv["keepV"] == liveV and wkv[liveK] == liveV)
+local function countKeys(tbl) local n = 0; for _ in pairs(tbl) do n += 1 end; return n end
+assert(countKeys(wk) == 1 and countKeys(wv) == 1 and countKeys(wkv) == 1)
+return 1
+)";
+
+    lua_CompileOptions copts = defaultOptions();
+    copts.optimizationLevel = 2;
+    size_t bytecodeSize = 0;
+    char* bytecode = luau_compile(source, strlen(source), &copts, &bytecodeSize);
+    int result = luau_load(L, "=Vector4Double", bytecode, bytecodeSize, 0);
+    free(bytecode);
+    REQUIRE(result == 0);
+
+    if (codegen)
+    {
+        REQUIRE(Luau::CodeGen::isSupported());
+        Luau::CodeGen::create(L);
+        Luau::CodeGen::CompilationResult compileResult = Luau::CodeGen::compile(L, -1, Luau::CodeGen::CodeGen_ColdFunctions);
+        CHECK(compileResult.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        CHECK(!compileResult.hasErrors());
+    }
+
+    int status = lua_resume(L, nullptr, 0);
+    std::string err = status != 0 && lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    REQUIRE_MESSAGE(status == 0, err);
+    CHECK(lua_tonumber(L, -1) == 1);
+}
+#endif
 
 TEST_SUITE_END();

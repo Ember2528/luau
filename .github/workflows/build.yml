@@ -106,12 +106,19 @@ jobs:
           - name: LongJmp
             flags: "-DLUA_USE_LONGJMP=1"
             codegen: true
+            unittest: false
           - name: Vector4
             flags: "-DLUA_VECTOR_SIZE=4"
             codegen: false
+            unittest: false
           - name: VectorDouble
             flags: "-DLUA_VECTOR_DOUBLE=1"
-            codegen: false
+            codegen: true
+            unittest: true
+          - name: Vector4Double
+            flags: "-DLUA_VECTOR_SIZE=4 -DLUA_VECTOR_DOUBLE=1"
+            codegen: true
+            unittest: true
     name: run extra configuration (${{matrix.config.name}})
     runs-on: ubuntu-latest
     steps:
@@ -131,6 +138,11 @@ jobs:
       run: |
         build/Luau.Conformance --codegen --fflags=true
         build/Luau.Conformance --codegen -O2 --fflags=true
+    - name: run unit tests
+      if: matrix.config.unittest
+      run: |
+        cmake --build build --target Luau.UnitTest --config Debug -j2
+        build/Luau.UnitTest
 
   coverage:
     runs-on: ubuntu-22.04

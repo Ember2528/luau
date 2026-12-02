@@ -23,6 +23,9 @@ LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenUserdataDirect)
 LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 
+#define ensureTValue16() \
+    if constexpr (LUA_EXTRA_SIZE != 1) \
+    return
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
     return
@@ -2339,7 +2342,7 @@ bb_linear_25:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads3")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // TODO: opportunity - only one array size check should be enough here
     CHECK_EQ(
@@ -2481,7 +2484,7 @@ bb_linear_23:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads5")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2529,7 +2532,7 @@ bb_linear_15:
 // This test checks that writing to constant index after an unknown one invalidates it
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads6")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3111,7 +3114,7 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableEliminationOnSsaValues")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3166,7 +3169,7 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableSsaElim")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3267,7 +3270,7 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableArrayStoreForwardUnknownTag")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3862,7 +3865,7 @@ bb_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UnaryTypeResolve")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenHeader(R"(
@@ -6693,7 +6696,7 @@ l0 -= _(0,_(# _,_(_),_(_(_),_(_),_,_()),`{nil}`))
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest5")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
@@ -6733,7 +6736,7 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest7")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
@@ -6951,7 +6954,7 @@ _ = 28672,false,_ ~= _ - _ - _ / _ >= _ - _ - _ / _ - _ - _ - "" - _ - _ - _,not
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest19")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     assemblyOptions.compilationOptions.flags = Luau::CodeGen::CodeGen_ColdFunctions;
     compilationOptions.typeInfoLevel = 0;
@@ -6985,7 +6988,7 @@ do end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest20")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
@@ -8657,4 +8660,109 @@ bb_fallback_5:
 )"
     );
 }
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(LoweringFixture, "Vector4DoubleLowering")
+{
+    compilationOptions.vectorPrecision = 1;
+
+    // NEW_VECTOR component forwarding eliminates dead allocation across .w (offset 24)
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function forward4(a: number, b: number, c: number, d: number): number
+    local v = vector.create(a, b, c, d)
+    return v.x + v.y + v.z + v.w
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("NEW_VECTOR") == std::string::npos);
+        CHECK(ir.find("ADD_NUM") != std::string::npos);
+    }
+
+    // BytecodeAnalysis infers LBC_TYPE_NUMBER for .w/.W so downstream arithmetic needs no fallback
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function addW(v: vector): number
+    return v.w + v.W + 1
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("bb_fallback_") == std::string::npos);
+        CHECK(ir.find("24i, tvector") != std::string::npos);
+        CHECK(ir.find("ADD_NUM") != std::string::npos);
+    }
+
+    // Direct VmConst double vector constant folding preserves float64 precision in .w
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function addAndDotConst(v: vector): (vector, number)
+    local sum = v + vector.create(1, 2, 3, 1099511627781)
+    local d = vector.dot(v, vector.create(1, 2, 3, 1099511627781))
+    return sum, d
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("ADD_NUM") != std::string::npos);
+        CHECK(ir.find("MUL_NUM") != std::string::npos);
+        CHECK(ir.find(", 1099511627781\n") != std::string::npos);
+        CHECK(ir.find("NEW_VECTOR") != std::string::npos);
+    }
+
+    // Immutable LUA_TVECTOR BUFFER_READF64 survives mutable table/buffer writes, but resets across user calls
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function cseAcrossWrites(t: {number}, b: buffer, v: vector, f: () -> ()): number
+    local w0 = v.w
+    table.insert(t, v.x)
+    buffer.writef32(b, 0, v.y)
+    local mid = w0 + v.w
+    f()
+    return mid + v.w
+end
+)");
+        INFO(ir);
+        size_t firstW = ir.find("24i, tvector");
+        REQUIRE(firstW != std::string::npos);
+        size_t secondW = ir.find("24i, tvector", firstW + 1);
+        REQUIRE(secondW != std::string::npos);
+        CHECK(ir.find("24i, tvector", secondW + 1) == std::string::npos);
+    }
+
+    // buffer.{read,write}vectorf32x4 lower to 16-byte bounds check and 4 f32 lane accesses
+    {
+        ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+        std::string ir = getCodegenAssembly(R"(
+local function rw4(dst: buffer, src: buffer, v: vector): vector
+    buffer.writevectorf32x4(dst, 4, v)
+    return buffer.readvectorf32x4(src, 4)
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("CHECK_BUFFER_LEN") != std::string::npos);
+        CHECK(ir.find("16i") != std::string::npos);
+        CHECK(ir.find("BUFFER_WRITEF32") != std::string::npos);
+        CHECK(ir.find("BUFFER_READF32") != std::string::npos);
+        CHECK(ir.find("NEW_VECTOR") != std::string::npos);
+    }
+
+    // Dead-store elimination sinks NEW_VECTOR into ExitSync cleanly on both x64 and A64
+    {
+        assemblyOptions.includeOutlinedCode = true;
+        std::string ir = getCodegenAssembly(R"(
+local function sink4(a: number, b: number, c: number, d: number, x: any): number
+    local v = vector.create(a, b, c, d)
+    local k = math.abs(x)
+    return v.x + v.y + v.z + v.w + k
+end
+)");
+        assemblyOptions.includeOutlinedCode = false;
+        INFO(ir);
+        size_t exitSyncPos = ir.find("bb_exit_");
+        REQUIRE(exitSyncPos != std::string::npos);
+        size_t newVecPos = ir.find("NEW_VECTOR");
+        REQUIRE(newVecPos != std::string::npos);
+        CHECK(newVecPos > exitSyncPos);
+    }
+}
+#endif
+
 TEST_SUITE_END();

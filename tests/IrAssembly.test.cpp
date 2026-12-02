@@ -107,6 +107,43 @@ public:
     }
 #endif
 
+#if LUA_VECTOR_DOUBLE == 1
+    template<typename EmitIr>
+    std::string lowerForTarget(AssemblyOptions::Target target, EmitIr&& emitIr)
+    {
+        IrBuilder b(hooks, {});
+        b.function.proto = nullptr;
+        emitIr(b);
+        updateUseCounts(b.function);
+
+        AssemblyOptions opts = options;
+        opts.target = target;
+        LoweringStats stats;
+        std::string assembly = getAssemblyFromIr(b, opts, &stats);
+        INFO(assembly);
+        CHECK_EQ(stats.loweringErrors, 0);
+        CHECK_EQ(stats.regAllocErrors, 0);
+        return assembly;
+    }
+
+    template<typename EmitIr>
+    void checkTargets(
+        EmitIr&& emitIr,
+        std::initializer_list<const char*> sysvSubs,
+        std::initializer_list<const char*> winSubs,
+        std::initializer_list<const char*> a64Subs
+    )
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+        {
+            std::string assembly = lowerForTarget(target, emitIr);
+            const auto& subs = target == AssemblyOptions::X64_SystemV ? sysvSubs : (target == AssemblyOptions::X64_Windows ? winSubs : a64Subs);
+            for (const char* sub : subs)
+                CHECK(assembly.find(sub) != std::string::npos);
+        }
+    }
+#endif
+
     HostIrHooks hooks;
     IrBuilder build;
     AssemblyOptions options;
@@ -913,6 +950,170 @@ bb_0:
     );
 }
 
+#endif
+
+#if LUA_VECTOR_DOUBLE == 1
+LUAU_FASTFLAG(DebugCodegenLimitRegs)
+LUAU_FASTFLAG(DebugCodegenChaosA64)
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "VectorDoubleLowering")
+{
+    // 3-lane constant/zero-idiom (+0.0 -> vxorpd/movi, -0.0 preserved), repeated constant reuse on A64, and repeated regs
+    checkTargets(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+            IrOp v0 = b.inst(IrCmd::NEW_VECTOR, x, b.constDouble(0.0), b.constDouble(-0.0));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), v0);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tvector));
+            IrOp vSame = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), vSame);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
+            IrOp vRep = b.inst(IrCmd::NEW_VECTOR, x, x, x);
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), vRep);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(3));
+        },
+        {"vxorpd      xmm1,xmm1,xmm1", "vmovsd      xmm2,"},
+        {"vxorpd      xmm2,xmm2,xmm2", "vmovsd      xmm3,"},
+        {"movi        d1,", "movz        x1,", "fmov        d1,d0", "fmov        d2,d0", "blr"}
+    );
+
+#if LUA_VECTOR_SIZE == 4
+    // Rotated 4-component NEW_VECTOR (parallel moves and Windows 5th-arg stack spill)
+    checkTargets(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+            IrOp y = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+            IrOp z = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
+            IrOp w = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
+            IrOp vec = b.inst(IrCmd::NEW_VECTOR, y, z, w, x);
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(4), vec);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
+            b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+        },
+        {"xmm3"},
+        {"[rsp+020h]"},
+        {"d3", "blr"}
+    );
+
+    // Constant/omitted 4th operand (+0.0 zero-idiom and -0.0 preservation)
+    checkTargets(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+            IrOp y = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+            IrOp v1 = b.inst(IrCmd::NEW_VECTOR, x, y, b.constDouble(3.5), b.constDouble(4.25));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), v1);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
+            IrOp v2 = b.inst(IrCmd::NEW_VECTOR, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), v2);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
+            IrOp v3 = b.inst(IrCmd::NEW_VECTOR, x, y, b.constDouble(0.0), b.constDouble(-0.0));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(4), v3);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
+            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(3));
+        },
+        {"vxorpd      xmm3,xmm3,xmm3", "vxorpd      xmm2,xmm2,xmm2", "vmovsd      xmm3,"},
+        {"vmovsd", "mov         qword ptr [rsp+020h],0", "vxorpd      xmm3,xmm3,xmm3"},
+        {"movi        d3,", "movz        x1,"}
+    );
+
+    // Non-fmov constants, repeated constant reuse on A64, and repeated register operands across 4 lanes
+    checkTargets(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+            IrOp vConst = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.2), b.constDouble(0.3), b.constDouble(0.4));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), vConst);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tvector));
+            IrOp vSame = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), vSame);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
+            IrOp vRep = b.inst(IrCmd::NEW_VECTOR, x, x, x, x);
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), vRep);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(3));
+        },
+        {"xmm3"},
+        {"[rsp+020h]"},
+        {"ldr         d3,", "fmov        d1,d0", "fmov        d2,d0", "fmov        d3,d0", "blr"}
+    );
+
+    // Windows x64 5th-arg stack spill under XMM register pressure (mem and reg sources)
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        std::string assembly = lowerForTarget(
+            AssemblyOptions::X64_Windows,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+                IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
+                IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
+                IrOp g = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(4));
+                IrOp h = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(5));
+                IrOp v1 = b.inst(IrCmd::NEW_VECTOR, a, c, e, b.constDouble(4.25));
+                b.inst(IrCmd::STORE_POINTER, b.vmReg(6), v1);
+                b.inst(IrCmd::STORE_TAG, b.vmReg(6), b.constTag(tvector));
+                IrOp v2 = b.inst(IrCmd::NEW_VECTOR, f, g, h, a);
+                b.inst(IrCmd::STORE_POINTER, b.vmReg(7), v2);
+                b.inst(IrCmd::STORE_TAG, b.vmReg(7), b.constTag(tvector));
+                b.inst(IrCmd::RETURN, b.vmReg(6), b.constInt(2));
+            }
+        );
+        CHECK(assembly.find("[rsp+020h]") != std::string::npos);
+    }
+#endif
+
+    // A64 register-cycle breaking under register pressure (scratch must stay outside d0..d3)
+    for (bool chaos : {false, true})
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, chaos};
+
+        std::string assembly = lowerForTarget(
+            AssemblyOptions::A64,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+                IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
+#if LUA_VECTOR_SIZE == 4
+                IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
+                IrOp vec = b.inst(IrCmd::NEW_VECTOR, c, a, e, f);
+#else
+                IrOp vec = b.inst(IrCmd::NEW_VECTOR, c, a, e);
+#endif
+                b.inst(IrCmd::STORE_POINTER, b.vmReg(4), vec);
+                b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
+                b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+            }
+        );
+
+        size_t blrPos = assembly.find("blr");
+        REQUIRE(blrPos != std::string::npos);
+        std::string beforeBlr = assembly.substr(0, blrPos);
+        int matchedDsts = 0;
+        for (const char* dstPat : {"fmov        d0,", "fmov        d1,", "fmov        d2,", "fmov        d3,"})
+        {
+            size_t first = beforeBlr.find(dstPat);
+            if (first != std::string::npos)
+            {
+                matchedDsts++;
+                CHECK(beforeBlr.find(dstPat, first + 1) == std::string::npos);
+            }
+        }
+        CHECK(matchedDsts >= 2);
+    }
+}
 #endif
 
 TEST_SUITE_END();
