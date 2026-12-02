@@ -88,5 +88,8 @@ IrOp translateFinConstruct(IrBuilder& build, const Instruction* pc, int pcpos);
 void beforeInstForNPrep(IrBuilder& build, const Instruction* pc, int pcpos);
 void afterInstForNLoop(IrBuilder& build, const Instruction* pc);
 
+void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz);
+void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz, IrOp rw);
+
 } // namespace CodeGen
 } // namespace Luau
