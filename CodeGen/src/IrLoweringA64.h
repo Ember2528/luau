@@ -29,6 +29,7 @@ struct IrLoweringA64
     IrLoweringA64(LogBuilder* logger, AssemblyBuilderA64& build, ModuleHelpers& helpers, IrFunction& function, LoweringStats* stats);
 
     void lowerInst(IrInst& inst, uint32_t index, const IrBlock& next);
+    void lowerNewVector(IrInst& inst, uint32_t index);
     void startBlock(const IrBlock& curr);
     void finishBlock(const IrBlock& curr, const IrBlock& next);
     void finishFunction();
