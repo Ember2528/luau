@@ -858,10 +858,14 @@ void analyzeBytecodeTypes(IrFunction& function, const HostIrHooks& hostHooks)
                 {
                     if (str->len == 1)
                     {
-                        // Same handling as LOP_GETTABLEKS block in lvmexecute.cpp - case-insensitive comparison with "X" / "Y" / "Z"
+                        // Same handling as LOP_GETTABLEKS block in lvmexecute.cpp - case-insensitive comparison with vector component names
                         char ch = field[0] | ' ';
 
+#if LUA_VECTOR_SIZE == 4
+                        if (ch == 'x' || ch == 'y' || ch == 'z' || ch == 'w')
+#else
                         if (ch == 'x' || ch == 'y' || ch == 'z')
+#endif
                             regTags[ra] = LBC_TYPE_NUMBER;
                     }
 
