@@ -92,6 +92,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_NUM, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, x2, y2), z2);
+#if LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+            sum = build.inst(IrCmd::ADD_NUM, sum, build.inst(IrCmd::MUL_NUM, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
 
@@ -135,6 +139,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_NUM, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, x2, y2), z2);
+#if LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+            sum = build.inst(IrCmd::ADD_NUM, sum, build.inst(IrCmd::MUL_NUM, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
             IrOp inv = build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), mag);
@@ -143,7 +151,13 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp yr = build.inst(IrCmd::MUL_NUM, y, inv);
             IrOp zr = build.inst(IrCmd::MUL_NUM, z, inv);
 
+#if LUA_VECTOR_SIZE == 4
+            IrOp wr = build.inst(IrCmd::MUL_NUM, w, inv);
+            build.inst(IrCmd::STORE_POINTER, build.vmReg(resultReg), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr, wr));
+            build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TVECTOR));
+#else
             storeVecResult3(build, resultReg, xr, yr, zr);
+#endif
         }
         else
         {
