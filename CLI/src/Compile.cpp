@@ -71,6 +71,7 @@ static Luau::CompileOptions copts()
     result.vectorLib = globalOptions.vectorLib;
     result.vectorCtor = globalOptions.vectorCtor;
     result.vectorType = globalOptions.vectorType;
+    result.vectorPrecision = LUA_VECTOR_DOUBLE;
 
     return result;
 }
