@@ -10,6 +10,7 @@
 #include "lgc.h"
 #include "ltable.h"
 #include "lfunc.h"
+#include "lvector.h"
 #include "lvm.h"
 
 #include <math.h>
@@ -93,7 +94,11 @@ void initFunctions(NativeContext& context)
     context.callProlog = callProlog;
     context.callEpilogC = callEpilogC;
     context.newUserdata = newUserdata;
+#if LUA_VECTOR_SIZE == 4
+    context.newVector = luaVec_newvector;
+#else
     context.newVector = newVector;
+#endif
     context.getImport = getImport;
 
     context.callFallback = callFallback;
