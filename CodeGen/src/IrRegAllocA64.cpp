@@ -448,6 +448,9 @@ size_t IrRegAllocA64::spill(uint32_t index, std::initializer_list<RegisterA64> l
 
         for (RegisterA64 reg : live)
         {
+            if (reg == noreg)
+                continue;
+
             Set& set = getSet(reg.kind);
             (&set == &simd ? poisonsimd : poisongpr) &= ~(1u << reg.index);
         }
