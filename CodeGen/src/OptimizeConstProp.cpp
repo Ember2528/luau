@@ -1949,10 +1949,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TUSERDATA &&
-                    (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TUSERDATA)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA)
 #endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)

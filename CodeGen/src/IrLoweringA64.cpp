@@ -1641,6 +1641,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 emitTestFuncTagA64(build, inst.regA64, r);
                 build.cset(inst.regA64, getConditionInt(cond));
             }
+            else if (ctag == LUA_TLIGHTUSERDATA)
+            {
+                RegisterA64 tmp = regs.allocTemp(KindA64::w);
+                emitCmpLudTagA64(build, inst.regA64, tmp, r, cond == IrCondition::Equal);
+            }
             else if (ctag == LUA_TUSERDATA)
             {
                 RegisterA64 tmp = regs.allocTemp(KindA64::w);
@@ -1884,6 +1889,20 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 RegisterA64 tmp = regs.allocTemp(KindA64::w);
                 emitTestFuncTagA64(build, tmp, r);
                 emitBranch(ConditionA64::Equal, ConditionA64::NotEqual);
+            }
+            else if (ctag == LUA_TLIGHTUSERDATA)
+            {
+                RegisterA64 tmp = regs.allocTemp(KindA64::w);
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfLudTagA64(build, tmp, r, labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotLudTagA64(build, tmp, r, labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
             }
             else if (ctag == LUA_TUSERDATA)
             {
@@ -2712,6 +2731,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             RegisterA64 tmp = regs.allocTemp(KindA64::w);
             emitTestFuncTagA64(build, tmp, regOp(OP_A(inst)));
             build.b(ConditionA64::NotEqual, fail);
+        }
+        else if (ctag == LUA_TLIGHTUSERDATA)
+        {
+            RegisterA64 tmp = regs.allocTemp(KindA64::w);
+            emitJumpIfNotLudTagA64(build, tmp, regOp(OP_A(inst)), fail);
         }
         else if (ctag == LUA_TUSERDATA)
         {

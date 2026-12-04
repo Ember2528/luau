@@ -163,6 +163,7 @@ public:
     // Luau.VM headers are not accessible
     int tnil = parseTagName("tnil");
     int tboolean = parseTagName("tboolean");
+    int tlightuserdata = parseTagName("tlightuserdata");
     int tnumber = parseTagName("tnumber");
     int tvector = parseTagName("tvector");
     int tstring = parseTagName("tstring");
@@ -1668,6 +1669,34 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFastUdataX64AndA64")
             true
         );
     }
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFastLudX64AndA64")
+{
+    auto emitFastLud = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp isLud = b.block(IrBlockKind::Internal);
+        IrOp done = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        b.inst(IrCmd::CHECK_TAG, t0, b.constTag(tlightuserdata), b.vmExit(0));
+        IrOp t1 = b.inst(IrCmd::LOAD_TAG, b.vmReg(1));
+        IrOp cmpLud = b.inst(IrCmd::CMP_TAG, t1, b.constTag(tlightuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmpLud);
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(3), b.inst(IrCmd::GET_TYPE, t1));
+        b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tstring));
+        b.inst(IrCmd::JUMP_EQ_TAG, t1, b.constTag(tlightuserdata), isLud, done);
+
+        b.beginBlock(isLud);
+        b.inst(IrCmd::JUMP, done);
+
+        b.beginBlock(done);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(2));
+    };
+
+    checkTargets(emitFastLud, {"+060h]", "20h", "FFFFFF82h"}, {"+060h]", "20h", "FFFFFF82h"}, {"#96", "#32", "#126"});
 }
 
 TEST_SUITE_END();

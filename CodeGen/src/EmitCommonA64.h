@@ -129,6 +129,48 @@ inline void emitTestFuncTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, Regi
     build.cmn(tmpW, uint16_t(0u - LUA_NANTAG_CCLOSURE));
 }
 
+// Jumps to target iff rawW represents LUA_TLIGHTUSERDATA (generic LUA_NANTAG_LUD or fast 0xffffffa0..0xffffffbf).
+inline void emitJumpIfLudTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW, Label& target)
+{
+    CODEGEN_ASSERT(tmpW.kind == KindA64::w && rawW.kind == KindA64::w && tmpW != rawW);
+    build.add(tmpW, rawW, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
+    build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.b(ConditionA64::UnsignedLess, target);
+    emitCompareTagA64(build, rawW, LUA_TLIGHTUSERDATA);
+    build.b(ConditionA64::Equal, target);
+}
+
+// Jumps to target iff rawW does NOT represent LUA_TLIGHTUSERDATA.
+inline void emitJumpIfNotLudTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW, Label& target)
+{
+    CODEGEN_ASSERT(tmpW.kind == KindA64::w && rawW.kind == KindA64::w && tmpW != rawW);
+    Label isLud;
+    build.add(tmpW, rawW, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
+    build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.b(ConditionA64::UnsignedLess, isLud);
+    emitCompareTagA64(build, rawW, LUA_TLIGHTUSERDATA);
+    build.b(ConditionA64::NotEqual, target);
+    build.setLabel(isLud);
+}
+
+// Sets dstW to 1 iff (rawW is LUA_TLIGHTUSERDATA) == equal. dstW may alias rawW; tmpW must be distinct from both.
+inline void emitCmpLudTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, RegisterA64 tmpW, RegisterA64 rawW, bool equal)
+{
+    CODEGEN_ASSERT(dstW.kind == KindA64::w && tmpW.kind == KindA64::w && rawW.kind == KindA64::w);
+    CODEGEN_ASSERT(tmpW != dstW && tmpW != rawW);
+    build.add(tmpW, rawW, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
+    build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.cset(tmpW, ConditionA64::UnsignedLess);
+    emitCompareTagA64(build, rawW, LUA_TLIGHTUSERDATA);
+    build.cset(dstW, ConditionA64::Equal);
+    build.orr(dstW, dstW, tmpW);
+    if (!equal)
+    {
+        build.cmp(dstW, uint16_t(0));
+        build.cset(dstW, ConditionA64::Equal);
+    }
+}
+
 // Jumps to target iff rawW represents LUA_TUSERDATA (generic LUA_NANTAG_USERDATA or fast 0xffffffe0..0xffffffff).
 inline void emitJumpIfUdataTagA64(AssemblyBuilderA64& build, RegisterA64 rawW, Label& target)
 {
@@ -221,6 +263,10 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
     build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_UDATA_BASE));
     build.mov(tmpW, LUA_TUSERDATA);
     build.csel(dstW, tmpW, dstW, ConditionA64::CarrySet);
+    build.add(tmpW, rawW, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
+    build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.mov(tmpW, LUA_TLIGHTUSERDATA);
+    build.csel(dstW, tmpW, dstW, ConditionA64::UnsignedLess);
 #if LUA_VECTOR_DOUBLE == 0
     emitTestVectorTagA64(build, rawW);
     build.mov(tmpW, LUA_TVECTOR);

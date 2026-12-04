@@ -109,6 +109,9 @@
 #define LUA_LUTAG_LIMIT 128
 #endif
 
+// number of fast inline-NaNTag lightuserdata tags (0..LUA_LUTAG_FAST_LIMIT-1)
+#define LUA_LUTAG_FAST_LIMIT 32
+
 // upper bound for number of size classes used by page allocator
 #ifndef LUA_SIZECLASSES
 #define LUA_SIZECLASSES 40

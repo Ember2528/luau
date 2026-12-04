@@ -70,6 +70,9 @@ typedef union
 #define LUA_NANTAG_DECODE_MASK 0x0fu
 #define LUA_NANTAG_FALSE (LUA_NANTAG_BASE | uint32_t(LUA_TBOOLEAN))
 #define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
+#define LUA_NANTAG_LUD (LUA_NANTAG_BASE | uint32_t(LUA_TLIGHTUSERDATA))
+#define LUA_NANTAG_FAST_LUD_BASE (LUA_NANTAG_BASE | LUA_NANTAG_EXT_BIT)
+#define LUA_NANTAG_FAST_LUD_COUNT 32u
 #define LUA_NANTAG_LCLOSURE (LUA_NANTAG_GC_BASE | uint32_t(LUA_TFUNCTION))
 #define LUA_NANTAG_CCLOSURE (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT)
 #define LUA_NANTAG_USERDATA (LUA_NANTAG_GC_BASE | uint32_t(LUA_TUSERDATA))
@@ -94,9 +97,12 @@ constexpr uint32_t luai_encodenantag(int tag)
 constexpr int luai_decodenantag(uint32_t bits)
 {
 #if LUA_VECTOR_DOUBLE == 0
-    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : (bits >= LUA_NANTAG_FAST_UDATA_BASE ? int(LUA_TUSERDATA) : int(bits & LUA_NANTAG_DECODE_MASK));
+    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR)
+                                  : ((bits & LUA_NANTAG_EXT_BIT) ? ((bits & LUA_NANTAG_GC_BIT) ? int(LUA_TUSERDATA) : int(LUA_TLIGHTUSERDATA))
+                                                                 : int(bits & LUA_NANTAG_DECODE_MASK));
 #else
-    return bits >= LUA_NANTAG_FAST_UDATA_BASE ? int(LUA_TUSERDATA) : int(bits & LUA_NANTAG_DECODE_MASK);
+    return (bits & LUA_NANTAG_EXT_BIT) ? ((bits & LUA_NANTAG_GC_BIT) ? int(LUA_TUSERDATA) : int(LUA_TLIGHTUSERDATA))
+                                       : int(bits & LUA_NANTAG_DECODE_MASK);
 #endif
 }
 
@@ -128,6 +134,8 @@ struct NaNTag
 #endif
         if (tag == LUA_TBOOLEAN)
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_FALSE;
+        if (tag == LUA_TLIGHTUSERDATA)
+            return bits == LUA_NANTAG_LUD || uint32_t(bits - LUA_NANTAG_FAST_LUD_BASE) < LUA_NANTAG_FAST_LUD_COUNT;
         if (tag == LUA_TFUNCTION)
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_LCLOSURE;
         if (tag == LUA_TUSERDATA)
@@ -260,7 +268,16 @@ inline bool luai_sametype(const TValue* a, const TValue* b)
 #define fastuserdatatag(o) check_exp(ttisfastuserdata(o), int((o)->tt.bits & (LUA_NANTAG_FAST_UDATA_COUNT - 1u)))
 #define userdatatag(o) (ttisfastuserdata(o) ? fastuserdatatag(o) : int(uvalue(o)->tag))
 
-#define lightuserdatatag(o) check_exp(ttislightuserdata(o), (o)->extra)
+#define ttisfastlud(o) (uint32_t((o)->tt.bits - LUA_NANTAG_FAST_LUD_BASE) < LUA_NANTAG_FAST_LUD_COUNT)
+#define fastludtag(o) check_exp(ttisfastlud(o), int((o)->tt.bits & (LUA_NANTAG_FAST_LUD_COUNT - 1u)))
+
+inline int luai_lightuserdatatag(const TValue* o)
+{
+    LUAU_ASSERT(ttislightuserdata(o));
+    return ttisfastlud(o) ? fastludtag(o) : o->extra;
+}
+inline int luai_lightuserdatatag(const TKey* k);
+#define lightuserdatatag(o) luai_lightuserdatatag(o)
 
 // Internal tags used by the VM
 #define LU_TAG_ITERATOR LUA_UTAG_LIMIT
@@ -317,9 +334,18 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
 #define setpvalue(obj, x, tag) \
     { \
         TValue* i_o = (obj); \
+        int i_tag = (tag); \
         i_o->value.p = (x); \
-        i_o->extra = (tag); \
-        i_o->tt = LUA_TLIGHTUSERDATA; \
+        if (unsigned(i_tag) < LUA_NANTAG_FAST_LUD_COUNT) \
+        { \
+            i_o->extra = 0; \
+            i_o->tt.bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(i_tag); \
+        } \
+        else \
+        { \
+            i_o->extra = i_tag; \
+            i_o->tt.bits = LUA_NANTAG_LUD; \
+        } \
     }
 
 #define setbvalue(obj, x) \
@@ -754,6 +780,12 @@ inline bool luai_iscollectable(const TKey* k)
     return k->tt >= LUA_TSTRING;
 }
 
+inline int luai_lightuserdatatag(const TKey* k)
+{
+    LUAU_ASSERT(ttislightuserdata(k));
+    return k->extra;
+}
+
 #if LUA_VECTOR_DOUBLE == 0
 struct LuauVectorKeySlot
 {
@@ -811,7 +843,7 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         const TValue* i_o = (obj); \
         LUAU_ASSERT(!ttisvector(i_o)); \
         n_->key.value = i_o->value; \
-        n_->key.extra = i_o->extra; \
+        n_->key.extra = ttisfastlud(i_o) ? fastludtag(i_o) : i_o->extra; \
         n_->key.tt = unsigned(int(i_o->tt)); \
         checkliveness(L->global, i_o); \
     }
@@ -831,6 +863,11 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
             uint32_t i_bits = (i_tt >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | i_tt; \
             if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
                 i_bits |= LUA_NANTAG_SUB_BIT; \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TLIGHTUSERDATA && unsigned(n_->key.extra) < LUA_NANTAG_FAST_LUD_COUNT)) \
+            { \
+                i_o->extra = 0; \
+                i_bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(n_->key.extra); \
+            } \
             else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
                 i_bits |= LUA_NANTAG_SUB_BIT; \
             else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \
@@ -845,7 +882,7 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         LuaNode* n_ = (node); \
         const TValue* i_o = (obj); \
         n_->key.value = i_o->value; \
-        n_->key.extra = i_o->extra; \
+        n_->key.extra = ttisfastlud(i_o) ? fastludtag(i_o) : i_o->extra; \
         n_->key.tt = unsigned(int(i_o->tt)); \
         checkliveness(L->global, i_o); \
     }
@@ -861,6 +898,11 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         uint32_t i_bits = luai_encodenantag(int(i_tt)); \
         if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
             i_bits |= LUA_NANTAG_SUB_BIT; \
+        else if (LUAU_UNLIKELY(i_tt == LUA_TLIGHTUSERDATA && unsigned(n_->key.extra) < LUA_NANTAG_FAST_LUD_COUNT)) \
+        { \
+            i_o->extra = 0; \
+            i_bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(n_->key.extra); \
+        } \
         else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
             i_bits |= LUA_NANTAG_SUB_BIT; \
         else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \

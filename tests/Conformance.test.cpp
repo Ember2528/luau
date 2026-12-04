@@ -7034,4 +7034,115 @@ return 1
     lua_close(L);
 }
 
+TEST_CASE("NaNTagFastLightUserdata")
+{
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    lua_setlightuserdataname(L, 0, "FastLud0");
+    lua_setlightuserdataname(L, 15, "FastLud15");
+    lua_setlightuserdataname(L, 31, "FastLud31");
+    lua_setlightuserdataname(L, 32, "GenLud32");
+    lua_setlightuserdataname(L, 127, "GenLud127");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uintptr_t p = uintptr_t(luaL_checkinteger(L, 1));
+            int tag = luaL_checkinteger(L, 2);
+            lua_pushlightuserdatatagged(L, reinterpret_cast<void*>(p), tag);
+            return 1;
+        },
+        "makeLud"
+    );
+    lua_setglobal(L, "makeLud");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_pushinteger(L, lua_lightuserdatatag(L, 1));
+            return 1;
+        },
+        "getLudTag"
+    );
+    lua_setglobal(L, "getLudTag");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 2);
+            void* p = lua_tolightuserdatatagged(L, 1, tag);
+            if (p)
+                lua_pushinteger(L, int(reinterpret_cast<uintptr_t>(p)));
+            else
+                lua_pushnil(L);
+            return 1;
+        },
+        "readLudTagged"
+    );
+    lua_setglobal(L, "readLudTagged");
+
+    const char* source = R"(
+local a0 = makeLud(10, 0)
+local b0 = makeLud(10, 0)
+local a15 = makeLud(10, 15)
+local a31 = makeLud(10, 31)
+local a32 = makeLud(10, 32)
+local a127 = makeLud(10, 127)
+local other15 = makeLud(20, 15)
+
+local function eqAny(x: any, y: any): boolean return x == y end
+local function neqAny(x: any, y: any): boolean return x ~= y end
+local function typeAny(x: any): string return type(x) end
+
+for _, item in { {a0, 0, "FastLud0", 10}, {a15, 15, "FastLud15", 10}, {a31, 31, "FastLud31", 10}, {a32, 32, "GenLud32", 10}, {a127, 127, "GenLud127", 10} } do
+    local u, tag, name, ptr = item[1], item[2], item[3], item[4]
+    assert(type(u) == "userdata" and typeAny(u) == "userdata")
+    assert(typeof(u) == name)
+    assert(getLudTag(u) == tag)
+    assert(readLudTagged(u, tag) == ptr)
+    assert(readLudTagged(u, (tag + 1) % 128) == nil)
+end
+assert(getLudTag(123) == -1 and readLudTagged(123, 0) == nil)
+
+assert(a0 == b0 and eqAny(a0, b0) and not neqAny(a0, b0) and rawequal(a0, b0))
+assert(a0 ~= a15 and not eqAny(a0, a15) and neqAny(a0, a15))
+assert(a15 ~= a31 and a31 ~= a32 and a32 ~= a127 and a15 ~= other15)
+assert(table.find({ a15, a32, a0 }, b0) == 3)
+assert(table.find({ a0, a15, a32 }, a32) == 3)
+
+-- Table keys + generic for (LU_TAG_ITERATOR = 128) round-trip
+local t = { [a0] = 0, [a15] = 15, [a31] = 31, [a32] = 32, [a127] = 127, [other15] = 115 }
+assert(t[b0] == 0 and t[a15] == 15 and t[a31] == 31 and t[a32] == 32 and t[a127] == 127 and t[other15] == 115)
+local seen, sum = 0, 0
+for k, v in t do
+    seen += 1
+    sum += v
+    assert(typeAny(k) == "userdata")
+    local expectedTag = if v == 115 then 15 else v
+    assert(getLudTag(k) == expectedTag)
+    assert(readLudTagged(k, expectedTag) == (if v == 115 then 20 else 10))
+end
+assert(seen == 6 and sum == 0 + 15 + 31 + 32 + 127 + 115)
+return 1
+)";
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    std::string bytecode = Luau::compile(source, opts);
+    REQUIRE(luau_load(L, "=NaNTagFastLightUserdata", bytecode.data(), bytecode.size(), 0) == 0);
+    if (codegen && luau_codegen_supported())
+    {
+        Luau::CodeGen::create(L);
+        Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+        Luau::CodeGen::compile(L, -1, nativeOptions);
+    }
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    CHECK_EQ(lua_tonumber(L, -1), 1.0);
+    lua_close(L);
+}
+
 TEST_SUITE_END();

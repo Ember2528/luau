@@ -53,6 +53,19 @@ static_assert(
         luai_decodenantag(LUA_NANTAG_FAST_UDATA_BASE | (LUA_NANTAG_FAST_UDATA_COUNT - 1u)) == LUA_TUSERDATA,
     "Fast Udata NaNTags must decode to LUA_TUSERDATA"
 );
+static_assert(
+    LUA_NANTAG_FAST_LUD_BASE == 0xffffffa0u && LUA_NANTAG_FAST_LUD_COUNT == LUA_LUTAG_FAST_LIMIT,
+    "Fast LightUserdata NaNTag range must occupy 0xffffffa0..0xffffffbf"
+);
+static_assert(
+    (LUA_NANTAG_FAST_LUD_BASE | (LUA_NANTAG_FAST_LUD_COUNT - 1u)) < LUA_NANTAG_COLLECTABLE_MIN,
+    "Fast LightUserdata NaNTags must remain non-collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FAST_LUD_BASE) == LUA_TLIGHTUSERDATA &&
+        luai_decodenantag(LUA_NANTAG_FAST_LUD_BASE | (LUA_NANTAG_FAST_LUD_COUNT - 1u)) == LUA_TLIGHTUSERDATA,
+    "Fast LightUserdata NaNTags must decode to LUA_TLIGHTUSERDATA"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
@@ -105,7 +118,7 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
         case LUA_TLIGHTUSERDATA:
-            return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
+            return pvalue(t1) == pvalue(t2) && t1->extra == t2->extra;
         default:
             LUAU_ASSERT(iscollectable(t1));
             return gcvalue(t1) == gcvalue(t2);

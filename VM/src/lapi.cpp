@@ -588,7 +588,9 @@ void* lua_tolightuserdata(lua_State* L, int idx)
 void* lua_tolightuserdatatagged(lua_State* L, int idx, int tag)
 {
     StkId o = index2addr(L, idx);
-    return (!ttislightuserdata(o) || lightuserdatatag(o) != tag) ? NULL : pvalue(o);
+    if (unsigned(tag) < LUA_LUTAG_FAST_LIMIT)
+        return o->tt.bits == (LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag)) ? pvalue(o) : NULL;
+    return (o->tt.bits == LUA_NANTAG_LUD && o->extra == tag) ? pvalue(o) : NULL;
 }
 
 void* lua_touserdata(lua_State* L, int idx)

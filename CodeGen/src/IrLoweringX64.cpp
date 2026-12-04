@@ -1706,6 +1706,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             build.setcc(condX64, byteReg(inst.regX64));
         }
+        else if (ctag == LUA_TLIGHTUSERDATA)
+        {
+            ScopedRegX64 tmp1{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            emitCmpLudTagX64(build, inst.regX64, tmp1.reg, tmp2.reg, memRegTagOp(OP_A(inst)), cond == IrCondition::Equal);
+        }
         else if (ctag == LUA_TUSERDATA)
         {
             ScopedRegX64 tmp1{regs, SizeX64::dword};
@@ -1913,6 +1919,21 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 ScopedRegX64 tmp{regs, SizeX64::dword};
                 emitTestFuncTagX64(build, tmp.reg, memRegTagOp(other));
                 emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
+            }
+            else if (ctag == LUA_TLIGHTUSERDATA)
+            {
+                ScopedRegX64 tmp{regs, SizeX64::dword};
+                ScopedRegX64 tmp2{regs, SizeX64::dword};
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfLudTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotLudTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
             }
             else if (ctag == LUA_TUSERDATA)
             {
@@ -2634,6 +2655,21 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             ScopedRegX64 tmp{regs, SizeX64::dword};
             emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        }
+        else if (ctag == LUA_TLIGHTUSERDATA)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            OperandX64 src = memRegTagOp(OP_A(inst));
+            if (src.cat != CategoryX64::reg || src.base != tmp.reg)
+                build.mov(tmp.reg, src);
+            Label isLud;
+            build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+            build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.jcc(ConditionX64::Below, isLud);
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_LUD));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+            build.setLabel(isLud);
         }
         else if (ctag == LUA_TUSERDATA)
         {
