@@ -2736,8 +2736,7 @@ void translateInstCmpProto(IrBuilder& build, const Instruction* pc, int pcpos)
     IrOp next = build.blockAtInst(pcpos + 2);
     IrOp checkFunId = build.block(IrBlockKind::Internal);
 
-    IrOp ta = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
-    build.inst(IrCmd::JUMP_EQ_TAG, ta, build.constTag(LUA_TFUNCTION), checkFunId, target);
+    build.inst(IrCmd::JUMP_EQ_LCLOSURE, build.vmReg(ra), checkFunId, target);
 
     build.beginBlock(checkFunId);
     IrOp ccl = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra));

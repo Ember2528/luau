@@ -118,7 +118,7 @@ static StkId callTMres(lua_State* L, StkId res, const TValue* f, const TValue* p
     setobj2s(L, top + 2, p2); // 2nd argument
 
     // fast-path for Luau to Luau calls
-    if (L->isactive && isLua(L->ci) && ttisfunction(top) && !clvalue(top)->isC)
+    if (L->isactive && isLua(L->ci) && isLfunction(top))
     {
         L->top += 3;
         callTMluau(L, top, clvalue(top), 1);
@@ -155,7 +155,7 @@ static LUAU_NOINLINE void callTM(lua_State* L, const TValue* f, const TValue* p1
     setobj2s(L, top + 3, p3); // 3th argument
 
     // fast-path for Luau to Luau calls
-    if (L->isactive && isLua(L->ci) && ttisfunction(top) && !clvalue(top)->isC)
+    if (L->isactive && isLua(L->ci) && isLfunction(top))
     {
         L->top += 4;
         callTMluau(L, top, clvalue(top), 0);
@@ -731,8 +731,7 @@ LUAU_NOINLINE void luaV_callTM(lua_State* L, int nparams, int res)
     ci->nresults = (res >= 0);
     LUAU_ASSERT(ci->top <= L->stack_last);
 
-    LUAU_ASSERT(ttisfunction(ci->func));
-    LUAU_ASSERT(clvalue(ci->func)->isC);
+    LUAU_ASSERT(iscfunction(ci->func));
 
     L->base = fun + 1;
     LUAU_ASSERT(L->top == L->base + nparams);

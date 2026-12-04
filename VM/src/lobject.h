@@ -70,6 +70,8 @@ typedef union
 #define LUA_NANTAG_DECODE_MASK 0x0fu
 #define LUA_NANTAG_FALSE (LUA_NANTAG_BASE | uint32_t(LUA_TBOOLEAN))
 #define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
+#define LUA_NANTAG_LCLOSURE (LUA_NANTAG_GC_BASE | uint32_t(LUA_TFUNCTION))
+#define LUA_NANTAG_CCLOSURE (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT)
 
 #if LUA_VECTOR_DOUBLE == 0
 static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
@@ -123,6 +125,8 @@ struct NaNTag
 #endif
         if (tag == LUA_TBOOLEAN)
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_FALSE;
+        if (tag == LUA_TFUNCTION)
+            return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_LCLOSURE;
         return bits == luai_encodenantag(tag);
     }
 
@@ -349,11 +353,15 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
         checkliveness(L->global, i_o); \
     }
 
+struct Closure;
+inline uint32_t luai_closurenantag(const Closure* cl);
+
 #define setclvalue(L, obj, x) \
     { \
         TValue* i_o = (obj); \
-        i_o->value.gc = cast_to(GCObject*, (x)); \
-        i_o->tt = LUA_TFUNCTION; \
+        Closure* i_cl = (x); \
+        i_o->value.gc = cast_to(GCObject*, i_cl); \
+        i_o->tt.bits = luai_closurenantag(i_cl); \
         checkliveness(L->global, i_o); \
     }
 
@@ -690,8 +698,13 @@ typedef struct Closure
     };
 } Closure;
 
-#define iscfunction(o) (ttype(o) == LUA_TFUNCTION && clvalue(o)->isC)
-#define isLfunction(o) (ttype(o) == LUA_TFUNCTION && !clvalue(o)->isC)
+inline uint32_t luai_closurenantag(const Closure* cl)
+{
+    return LUA_NANTAG_LCLOSURE | (cl->isC ? LUA_NANTAG_SUB_BIT : 0u);
+}
+
+#define iscfunction(o) ((o)->tt.bits == LUA_NANTAG_CCLOSURE)
+#define isLfunction(o) ((o)->tt.bits == LUA_NANTAG_LCLOSURE)
 
 /*
 ** Tables
@@ -795,6 +808,8 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
             uint32_t i_bits = (i_tt >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | i_tt; \
             if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
                 i_bits |= LUA_NANTAG_SUB_BIT; \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
+                i_bits |= LUA_NANTAG_SUB_BIT; \
             i_o->tt.bits = i_bits; \
         } \
         checkliveness(L->global, i_o); \
@@ -820,6 +835,8 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         i_o->extra = n_->key.extra; \
         uint32_t i_bits = luai_encodenantag(int(i_tt)); \
         if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
+            i_bits |= LUA_NANTAG_SUB_BIT; \
+        else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
             i_bits |= LUA_NANTAG_SUB_BIT; \
         i_o->tt.bits = i_bits; \
         checkliveness(L->global, i_o); \

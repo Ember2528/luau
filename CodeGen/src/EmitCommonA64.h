@@ -121,6 +121,14 @@ inline void emitTestBoolTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, Regi
     build.cmn(tmpW, uint16_t(0u - LUA_NANTAG_TRUE));
 }
 
+// Sets Equal iff rawW represents LUA_TFUNCTION (LUA_NANTAG_LCLOSURE or LUA_NANTAG_CCLOSURE).
+inline void emitTestFuncTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW)
+{
+    CODEGEN_ASSERT(tmpW.kind == KindA64::w && rawW.kind == KindA64::w);
+    build.orr(tmpW, rawW, uint32_t(LUA_NANTAG_SUB_BIT));
+    build.cmn(tmpW, uint16_t(0u - LUA_NANTAG_CCLOSURE));
+}
+
 // Sets UnsignedLessEqual iff rawW is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
 inline void emitTestFalsyTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW)
 {

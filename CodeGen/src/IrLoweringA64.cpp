@@ -1582,6 +1582,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 emitTestBoolTagA64(build, inst.regA64, r);
                 build.cset(inst.regA64, getConditionInt(cond));
             }
+            else if (ctag == LUA_TFUNCTION)
+            {
+                emitTestFuncTagA64(build, inst.regA64, r);
+                build.cset(inst.regA64, getConditionInt(cond));
+            }
             else
             {
                 emitCompareTagA64(build, r, ctag);
@@ -1729,6 +1734,24 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    {
+        RegisterA64 tempX = regs.allocTemp(KindA64::x);
+        RegisterA64 temp = castReg(KindA64::w, tempX);
+        emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
+        build.cmn(temp, uint16_t(0u - LUA_NANTAG_LCLOSURE));
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.b(ConditionA64::Equal, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.b(ConditionA64::NotEqual, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+        break;
+    }
     case IrCmd::JUMP_EQ_TAG:
     {
         RegisterA64 aReg = noreg;
@@ -1795,6 +1818,12 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             {
                 RegisterA64 tmp = regs.allocTemp(KindA64::w);
                 emitTestBoolTagA64(build, tmp, r);
+                emitBranch(ConditionA64::Equal, ConditionA64::NotEqual);
+            }
+            else if (ctag == LUA_TFUNCTION)
+            {
+                RegisterA64 tmp = regs.allocTemp(KindA64::w);
+                emitTestFuncTagA64(build, tmp, r);
                 emitBranch(ConditionA64::Equal, ConditionA64::NotEqual);
             }
             else
@@ -2604,6 +2633,12 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             RegisterA64 tmp = regs.allocTemp(KindA64::w);
             emitTestBoolTagA64(build, tmp, regOp(OP_A(inst)));
+            build.b(ConditionA64::NotEqual, fail);
+        }
+        else if (ctag == LUA_TFUNCTION)
+        {
+            RegisterA64 tmp = regs.allocTemp(KindA64::w);
+            emitTestFuncTagA64(build, tmp, regOp(OP_A(inst)));
             build.b(ConditionA64::NotEqual, fail);
         }
         else
@@ -4178,10 +4213,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 temp = regs.allocTemp(KindA64::x);
         RegisterA64 tempw = castReg(KindA64::w, temp);
 
-        // Is it a C closure?
-        build.ldrb(tempw, mem(regOp(OP_A(inst)), offsetof(Closure, isC)));
-        build.cbnz(tempw, labelOp(OP_D(inst)));
-
+        // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
         // Load Proto and compare funid
         build.ldr(temp, mem(regOp(OP_A(inst)), offsetof(Closure, l.p)));
         build.ldr(tempw, mem(temp, offsetof(Proto, funid)));

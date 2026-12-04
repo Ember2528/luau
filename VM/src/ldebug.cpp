@@ -563,7 +563,7 @@ static int getnextline(Proto* p, int line)
 int lua_breakpoint(lua_State* L, int funcindex, int line, int enabled)
 {
     const TValue* func = luaA_toobject(L, funcindex);
-    api_check(L, ttisfunction(func) && !clvalue(func)->isC);
+    api_check(L, isLfunction(func));
 
     // a build can run Luau code that reallocates the stack, so func is not used past this point
     Closure* cl = clvalue(func);
@@ -614,7 +614,7 @@ static void getcoverage(Proto* p, int depth, int* buffer, size_t size, void* con
 void lua_getcoverage(lua_State* L, int funcindex, void* context, lua_Coverage callback)
 {
     const TValue* func = luaA_toobject(L, funcindex);
-    api_check(L, ttisfunction(func) && !clvalue(func)->isC);
+    api_check(L, isLfunction(func));
 
     Proto* p = clvalue(func)->l.p;
 
@@ -673,7 +673,7 @@ static void getcounters(lua_State* L, Proto* p, void* context, lua_CounterFuncti
 void lua_getcounters(lua_State* L, int funcindex, void* context, lua_CounterFunction functionvisit, lua_CounterValue countervisit)
 {
     const TValue* func = luaA_toobject(L, funcindex);
-    api_check(L, ttisfunction(func) && !clvalue(func)->isC);
+    api_check(L, isLfunction(func));
 
     if (L->global->ecb.getcounterdata == nullptr)
         return;

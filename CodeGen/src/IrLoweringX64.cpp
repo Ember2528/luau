@@ -1625,6 +1625,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitTestBoolTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             build.setcc(condX64, byteReg(inst.regX64));
         }
+        else if (ctag == LUA_TFUNCTION)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
+            build.setcc(condX64, byteReg(inst.regX64));
+        }
         else
         {
             build.cmp(memRegTagOp(OP_A(inst)), encodeTagImm(ctag));
@@ -1770,6 +1776,21 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    {
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_LCLOSURE));
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.jcc(ConditionX64::Equal, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.jcc(ConditionX64::NotEqual, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+        break;
+    }
     case IrCmd::JUMP_EQ_TAG:
     {
         CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::Inst || OP_B(inst).kind == IrOpKind::Constant);
@@ -1804,6 +1825,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             {
                 ScopedRegX64 tmp{regs, SizeX64::dword};
                 emitTestBoolTagX64(build, tmp.reg, memRegTagOp(other));
+                emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
+            }
+            else if (ctag == LUA_TFUNCTION)
+            {
+                ScopedRegX64 tmp{regs, SizeX64::dword};
+                emitTestFuncTagX64(build, tmp.reg, memRegTagOp(other));
                 emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
             }
             else
@@ -2506,6 +2533,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             ScopedRegX64 tmp{regs, SizeX64::dword};
             emitTestBoolTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        }
+        else if (ctag == LUA_TFUNCTION)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         }
         else
@@ -4025,8 +4058,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::JUMP_CMP_PROTOID:
     {
         LUAU_ASSERT(OP_A(inst).kind == IrOpKind::Inst);
-        build.cmp(byte[regOp(OP_A(inst)) + offsetof(Closure, isC)], 1);
-        build.jcc(ConditionX64::Equal, labelOp(OP_D(inst)));
+        // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
         {
             ScopedRegX64 tmp{regs, SizeX64::qword};
             build.mov(tmp.reg, qword[regOp(OP_A(inst)) + offsetof(Closure, l.p)]);

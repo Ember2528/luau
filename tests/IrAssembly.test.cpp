@@ -1539,4 +1539,64 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "VectorDoubleLowering")
 }
 #endif
 
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
+{
+    auto emitClosureChecks = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp checkProto = b.block(IrBlockKind::Internal);
+        IrOp isFunc = b.block(IrBlockKind::Internal);
+        IrOp fallback = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        b.inst(IrCmd::CHECK_TAG, t0, b.constTag(tfunction), b.vmExit(0));
+        IrOp cmpFn = b.inst(IrCmd::CMP_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmpFn);
+        b.inst(IrCmd::JUMP_EQ_LCLOSURE, b.vmReg(0), checkProto, fallback);
+
+        b.beginBlock(checkProto);
+        IrOp ccl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::JUMP_CMP_PROTOID, ccl, b.constUint(42), isFunc, fallback);
+
+        b.beginBlock(isFunc);
+        b.inst(IrCmd::JUMP_EQ_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), fallback, fallback);
+
+        b.beginBlock(fallback);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+#if LUA_VECTOR_DOUBLE == 0
+    const char* lclosureHex = "FFFFFFC7h";
+    const char* a64LclosureNeg = "#57";
+    const char* a64CclosureNeg = "#41";
+#else
+    const char* lclosureHex = "FFFFFFC6h";
+    const char* a64LclosureNeg = "#58";
+    const char* a64CclosureNeg = "#42";
+#endif
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitClosureChecks);
+    CHECK(x64Asm.find(lclosureHex) != std::string::npos);
+    CHECK(x64Asm.find("FFFFFFEFh") != std::string::npos);
+    // JUMP_CMP_PROTOID must not load Closure::isC (byte ptr [...+3]) after JUMP_EQ_LCLOSURE
+    size_t protoPos = x64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(protoPos != std::string::npos);
+    size_t nextBlockPos = x64Asm.find("bb_2:", protoPos);
+    REQUIRE(nextBlockPos != std::string::npos);
+    std::string x64ProtoSlice = x64Asm.substr(protoPos, nextBlockPos - protoPos);
+    CHECK(x64ProtoSlice.find("byte ptr") == std::string::npos);
+
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitClosureChecks);
+    CHECK(a64Asm.find(a64LclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find(a64CclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find("orr") != std::string::npos);
+    size_t a64ProtoPos = a64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(a64ProtoPos != std::string::npos);
+    size_t a64NextBlockPos = a64Asm.find("bb_2:", a64ProtoPos);
+    REQUIRE(a64NextBlockPos != std::string::npos);
+    std::string a64ProtoSlice = a64Asm.substr(a64ProtoPos, a64NextBlockPos - a64ProtoPos);
+    CHECK(a64ProtoSlice.find("ldrb") == std::string::npos);
+}
+
 TEST_SUITE_END();

@@ -31,6 +31,18 @@ static_assert(
     luai_decodenantag(LUA_NANTAG_FALSE) == LUA_TBOOLEAN && luai_decodenantag(LUA_NANTAG_TRUE) == LUA_TBOOLEAN,
     "Split boolean NaNTags must decode to LUA_TBOOLEAN"
 );
+static_assert(
+    LUA_NANTAG_LCLOSURE == luai_encodenantag(LUA_TFUNCTION) && LUA_NANTAG_CCLOSURE == (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT),
+    "Split closure NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_CCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN,
+    "Split closure NaNTags must remain collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
+    "Split closure NaNTags must decode to LUA_TFUNCTION"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),

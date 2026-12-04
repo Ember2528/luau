@@ -183,6 +183,16 @@ inline void emitTestBoolTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, Opera
     build.cmp(tmp, int32_t(LUA_NANTAG_FALSE));
 }
 
+// Sets Equal iff src represents LUA_TFUNCTION (LUA_NANTAG_LCLOSURE or LUA_NANTAG_CCLOSURE).
+inline void emitTestFuncTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.and_(tmp, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp, int32_t(LUA_NANTAG_LCLOSURE));
+}
+
 // Sets BelowEqual iff src is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
 inline void emitTestFalsyTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
 {
