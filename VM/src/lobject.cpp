@@ -118,7 +118,7 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
         case LUA_TLIGHTUSERDATA:
-            return pvalue(t1) == pvalue(t2) && t1->extra == t2->extra;
+            return luai_ludlo64(t1) == luai_ludlo64(t2) && t1->extra == t2->extra;
         default:
             LUAU_ASSERT(iscollectable(t1));
             return gcvalue(t1) == gcvalue(t2);
@@ -141,7 +141,12 @@ int luaO_rawequalKey(const TKey* t1, const TValue* t2)
         case LUA_TBOOLEAN:
             return bvalue(t1) == bvalue(t2); // TKey::tt does not encode FALSE vs TRUE
         case LUA_TLIGHTUSERDATA:
-            return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
+            if (LUAU_UNLIKELY(t1->extra < 0))
+            {
+                const TValue* sv = static_cast<const TValue*>(t1->value.p);
+                return sv->tt.bits == t2->tt.bits && luai_ludlo64(sv) == luai_ludlo64(t2) && sv->extra == t2->extra;
+            }
+            return t1->value.p == t2->value.p && t1->extra == lightuserdatatag(t2) && !luai_needslud96sidecar(t2);
         default:
             LUAU_ASSERT(iscollectable(t1));
             return gcvalue(t1) == gcvalue(t2);

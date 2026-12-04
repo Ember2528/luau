@@ -181,6 +181,7 @@ LUA_API int lua_objlen(lua_State* L, int idx);
 LUA_API lua_CFunction lua_tocfunction(lua_State* L, int idx);
 LUA_API void* lua_tolightuserdata(lua_State* L, int idx);
 LUA_API void* lua_tolightuserdatatagged(lua_State* L, int idx, int tag);
+LUA_API int lua_tolightuserdata96(lua_State* L, int idx, int tag, uint64_t* lo, uint32_t* hi);
 LUA_API void* lua_touserdata(lua_State* L, int idx);
 LUA_API void* lua_touserdatatagged(lua_State* L, int idx, int tag);
 LUA_API int lua_userdatatag(lua_State* L, int idx);
@@ -212,6 +213,7 @@ LUA_API int lua_pushthread(lua_State* L);
 typedef void (*lua_Destructor)(lua_State* L, void* userdata);
 
 LUA_API void lua_pushlightuserdatatagged(lua_State* L, void* p, int tag);
+LUA_API void lua_pushlightuserdata96(lua_State* L, uint64_t lo, uint32_t hi, int tag);
 LUA_API void* lua_newuserdatatagged(lua_State* L, size_t sz, int tag);
 LUA_API void* lua_newuserdatataggedwithmetatable(lua_State* L, size_t sz, int tag); // metatable fetched with lua_getuserdatametatable
 LUA_API void* lua_newuserdatadtor(lua_State* L, size_t sz, lua_Destructor dtor);

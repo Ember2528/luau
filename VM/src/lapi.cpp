@@ -593,6 +593,19 @@ void* lua_tolightuserdatatagged(lua_State* L, int idx, int tag)
     return (o->tt.bits == LUA_NANTAG_LUD && o->extra == tag) ? pvalue(o) : NULL;
 }
 
+int lua_tolightuserdata96(lua_State* L, int idx, int tag, uint64_t* lo, uint32_t* hi)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (o->tt.bits != (LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag)))
+        return 0;
+    if (lo)
+        memcpy(lo, &o->value, sizeof(*lo));
+    if (hi)
+        *hi = uint32_t(o->extra);
+    return 1;
+}
+
 void* lua_touserdata(lua_State* L, int idx)
 {
     StkId o = index2addr(L, idx);
@@ -793,6 +806,14 @@ void lua_pushlightuserdatatagged(lua_State* L, void* p, int tag)
     ensure_stack(L, 1);
     api_check(L, unsigned(tag) < LUA_LUTAG_LIMIT);
     setpvalue(L->top, p, tag);
+    api_incr_top(L);
+}
+
+void lua_pushlightuserdata96(lua_State* L, uint64_t lo, uint32_t hi, int tag)
+{
+    ensure_stack(L, 1);
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    setpvalue96(L->top, lo, hi, tag);
     api_incr_top(L);
 }
 

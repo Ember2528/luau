@@ -7145,4 +7145,252 @@ return 1
     lua_close(L);
 }
 
+TEST_CASE("NaNTagLightUserdata96")
+{
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    lua_setlightuserdataname(L, 0, "Handle96_0");
+    lua_setlightuserdataname(L, 7, "Handle96_7");
+    lua_setlightuserdataname(L, 31, "Handle96_31");
+    lua_setlightuserdataname(L, 32, "GenLud32");
+    lua_setlightuserdataname(L, 127, "GenLud127");
+
+    // Push a 96-bit value built from three 32-bit parts: (lo0, lo1, hi, tag)
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t lo0 = uint32_t(luaL_checkunsigned(L, 1));
+            uint32_t lo1 = uint32_t(luaL_checkunsigned(L, 2));
+            uint32_t hi = uint32_t(luaL_checkunsigned(L, 3));
+            int tag = luaL_checkinteger(L, 4);
+            uint64_t lo = uint64_t(lo0) | (uint64_t(lo1) << 32);
+            lua_pushlightuserdata96(L, lo, hi, tag);
+            return 1;
+        },
+        "makeLud96"
+    );
+    lua_setglobal(L, "makeLud96");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uintptr_t p = uintptr_t(luaL_checkunsigned(L, 1));
+            int tag = luaL_checkinteger(L, 2);
+            lua_pushlightuserdatatagged(L, reinterpret_cast<void*>(p), tag);
+            return 1;
+        },
+        "makeLud"
+    );
+    lua_setglobal(L, "makeLud");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 2);
+            uint64_t lo = 0;
+            uint32_t hi = 0;
+            if (!lua_tolightuserdata96(L, 1, tag, &lo, &hi))
+                return 0;
+            lua_pushunsigned(L, unsigned(lo & 0xffffffffu));
+            lua_pushunsigned(L, unsigned(lo >> 32));
+            lua_pushunsigned(L, unsigned(hi));
+            return 3;
+        },
+        "readLud96"
+    );
+    lua_setglobal(L, "readLud96");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_pushinteger(L, lua_lightuserdatatag(L, 1));
+            return 1;
+        },
+        "getLudTag"
+    );
+    lua_setglobal(L, "getLudTag");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            return 0;
+        },
+        "gc"
+    );
+    lua_setglobal(L, "gc");
+
+    const char* source = R"(
+local function eqAny(a: any, b: any): boolean return a == b end
+local function neqAny(a: any, b: any): boolean return a ~= b end
+local function typeAny(x: any): string return type(x) end
+
+local h0_zero = makeLud96(0x12345678, 0, 0, 0)
+local h0_ptr = makeLud(0x12345678, 0)
+local h0_hi1 = makeLud96(0x12345678, 0, 1, 0)
+local h0_hi1_dup = makeLud96(0x12345678, 0, 1, 0)
+local h0_hi2 = makeLud96(0x12345678, 0, 2, 0)
+local h0_lo1 = makeLud96(0x12345678, 0xabcdef01, 0x80000000, 0)
+local h0_lo1_dup = makeLud96(0x12345678, 0xabcdef01, 0x80000000, 0)
+local h7_max = makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 7)
+local h31_max = makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 31)
+local h7_hi0 = makeLud96(0xdeadbeef, 0xcafebabe, 0, 7)
+local g32 = makeLud(0x12345678, 32)
+local g127 = makeLud(0x12345678, 127)
+
+-- Type, typeof, tag, and 96-bit round-trip queries
+assert(type(h0_hi1) == "userdata" and typeAny(h0_hi1) == "userdata")
+assert(typeof(h0_hi1) == "Handle96_0" and typeof(h7_max) == "Handle96_7" and typeof(h31_max) == "Handle96_31")
+assert(getLudTag(h0_hi1) == 0 and getLudTag(h7_max) == 7 and getLudTag(h31_max) == 31)
+do
+    local lo0, lo1, hi = readLud96(h7_max, 7)
+    assert(lo0 == 0xdeadbeef and lo1 == 0xcafebabe and hi == 0xffffffff)
+    assert(readLud96(h7_max, 0) == nil and readLud96(h7_max, 31) == nil)
+    assert(readLud96(g32, 0) == nil and readLud96(123, 0) == nil and readLud96(nil, 7) == nil)
+    local plo0, plo1, phi = readLud96(h0_ptr, 0)
+    assert(plo0 == 0x12345678 and plo1 == 0 and phi == 0)
+end
+
+-- Full 96-bit + tag equality across interpreter, native CMP_ANY, rawequal, and table.find
+assert(h0_zero == h0_ptr and eqAny(h0_zero, h0_ptr) and rawequal(h0_zero, h0_ptr))
+assert(h0_hi1 == h0_hi1_dup and eqAny(h0_hi1, h0_hi1_dup) and not neqAny(h0_hi1, h0_hi1_dup) and rawequal(h0_hi1, h0_hi1_dup))
+assert(h0_lo1 == h0_lo1_dup and eqAny(h0_lo1, h0_lo1_dup) and rawequal(h0_lo1, h0_lo1_dup))
+assert(h0_zero ~= h0_hi1 and not eqAny(h0_zero, h0_hi1) and neqAny(h0_zero, h0_hi1) and not rawequal(h0_zero, h0_hi1))
+assert(h0_hi1 ~= h0_hi2 and not eqAny(h0_hi1, h0_hi2) and neqAny(h0_hi1, h0_hi2))
+assert(h7_max ~= h31_max and not eqAny(h7_max, h31_max) and neqAny(h7_max, h31_max))
+assert(h7_max ~= h7_hi0 and not eqAny(h7_max, h7_hi0))
+assert(h0_zero ~= g32 and h0_hi1 ~= g32 and g32 ~= g127)
+assert(table.find({ h0_zero, h0_hi2, h7_max, h0_hi1 }, h0_hi1_dup) == 4)
+assert(table.find({ h0_hi1, h31_max, h7_hi0, h7_max }, h7_max) == 4)
+assert(table.find({ h0_hi1, h0_hi2, h31_max }, h0_zero) == nil)
+
+-- Mixed table keys: 96-bit fast LUD (hi != 0), hi == 0 fast LUD, generic LUD (32/127), vectors, strings, numbers
+local t = {}
+t[h0_zero] = "h0_zero"
+t[h0_hi1] = "h0_hi1"
+t[h0_hi2] = "h0_hi2"
+t[h0_lo1] = "h0_lo1"
+t[h7_max] = "h7_max"
+t[h31_max] = "h31_max"
+t[h7_hi0] = "h7_hi0"
+t[g32] = "g32"
+t[g127] = "g127"
+t[vector.create(1, 2, 3)] = "vec123"
+t["str"] = "strval"
+t[1000] = "numval"
+
+assert(t[h0_ptr] == "h0_zero")
+assert(t[h0_hi1_dup] == "h0_hi1")
+assert(t[h0_hi2] == "h0_hi2")
+assert(t[h0_lo1_dup] == "h0_lo1")
+assert(t[h7_max] == "h7_max")
+assert(t[h31_max] == "h31_max")
+assert(t[h7_hi0] == "h7_hi0")
+assert(t[g32] == "g32" and t[g127] == "g127")
+assert(t[vector.create(1, 2, 3)] == "vec123" and t["str"] == "strval" and t[1000] == "numval")
+
+-- Stress resize + colliding keys + sidecar migration with 128 distinct 96-bit keys across multiple tags and hi patterns
+local expected = {}
+for i = 1, 128 do
+    local tag = i % 32
+    local lo0 = 0x10000 + (i % 7) -- deliberate low-bit reuse to exercise hash collisions & hi differentiation
+    local lo1 = 0x80000000 + i * 17
+    local hi = if i % 4 == 0 then 0x80000000 + i elseif i % 4 == 1 then 0xffffffff - i else i
+    local k = makeLud96(lo0, lo1, hi, tag)
+    t[k] = i
+    expected[i] = { lo0, lo1, hi, tag }
+end
+
+-- Verify lookup via freshly constructed equal keys after multiple resizes
+for i = 1, 128 do
+    local e = expected[i]
+    local k = makeLud96(e[1], e[2], e[3], e[4])
+    assert(t[k] == i)
+end
+assert(t[h0_ptr] == "h0_zero" and t[h0_hi1_dup] == "h0_hi1" and t[h7_max] == "h7_max")
+assert(t[vector.create(1, 2, 3)] == "vec123" and t[g32] == "g32" and t[g127] == "g127")
+
+-- Exact pairs() and next() round-trip of every 96-bit key
+local seen96 = 0
+local k, v = next(t, nil)
+while k ~= nil do
+    if type(v) == "number" and v >= 1 and v <= 128 then
+        local e = expected[v]
+        assert(typeAny(k) == "userdata" and getLudTag(k) == e[4])
+        local lo0, lo1, hi = readLud96(k, e[4])
+        assert(lo0 == e[1] and lo1 == e[2] and hi == e[3])
+        seen96 += 1
+    end
+    k, v = next(t, k)
+end
+assert(seen96 == 128)
+
+local seenPairs = 0
+for pk, pv in pairs(t) do
+    seenPairs += 1
+    assert(t[pk] == pv)
+end
+assert(seenPairs == 128 + 12)
+
+-- table.clone must repoint sidecar slots cleanly and remain independent under mutation and GC
+local cloned = table.clone(t)
+gc()
+for i = 1, 128 do
+    local e = expected[i]
+    local ck = makeLud96(e[1], e[2], e[3], e[4])
+    assert(cloned[ck] == i)
+end
+assert(cloned[h0_hi1_dup] == "h0_hi1" and cloned[vector.create(1, 2, 3)] == "vec123")
+cloned[h0_hi1_dup] = "mutated_in_clone"
+cloned[makeLud96(1, 2, 3, 7)] = "extra_in_clone"
+assert(t[h0_hi1_dup] == "h0_hi1" and t[makeLud96(1, 2, 3, 7)] == nil)
+assert(cloned[h0_hi1_dup] == "mutated_in_clone" and cloned[makeLud96(1, 2, 3, 7)] == "extra_in_clone")
+
+-- Delete all 96-bit keys and trigger resize (dropping sidecar), then re-insert cleanly
+for i = 1, 128 do
+    local e = expected[i]
+    t[makeLud96(e[1], e[2], e[3], e[4])] = nil
+end
+t[h0_hi1] = nil
+t[h0_hi2] = nil
+t[h0_lo1] = nil
+t[h7_max] = nil
+t[h31_max] = nil
+t[vector.create(1, 2, 3)] = nil
+for i = 1, 200 do
+    t["pad" .. i] = i
+end
+assert(t[h0_ptr] == "h0_zero" and t[h0_hi1_dup] == nil and t[g32] == "g32")
+
+-- table.clear + fresh re-insertion of 96-bit key
+table.clear(cloned)
+assert(next(cloned) == nil)
+cloned[h7_max] = "reborn"
+assert(cloned[makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 7)] == "reborn")
+gc()
+assert(cloned[h7_max] == "reborn")
+return 1
+)";
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    std::string bytecode = Luau::compile(source, opts);
+    REQUIRE(luau_load(L, "=NaNTagLightUserdata96", bytecode.data(), bytecode.size(), 0) == 0);
+    if (codegen && luau_codegen_supported())
+    {
+        Luau::CodeGen::create(L);
+        Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+        Luau::CodeGen::compile(L, -1, nativeOptions);
+    }
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    CHECK_EQ(lua_tonumber(L, -1), 1.0);
+    lua_close(L);
+}
+
 TEST_SUITE_END();

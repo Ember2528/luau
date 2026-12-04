@@ -279,6 +279,18 @@ inline int luai_lightuserdatatag(const TValue* o)
 inline int luai_lightuserdatatag(const TKey* k);
 #define lightuserdatatag(o) luai_lightuserdatatag(o)
 
+inline uint64_t luai_ludlo64(const TValue* o)
+{
+    uint64_t lo;
+    memcpy(&lo, &o->value, sizeof(lo));
+    return lo;
+}
+
+inline bool luai_needslud96sidecar(const TValue* o)
+{
+    return ttisfastlud(o) && (o->extra != 0 || (sizeof(void*) < sizeof(uint64_t) && (luai_ludlo64(o) >> 32) != 0));
+}
+
 // Internal tags used by the VM
 #define LU_TAG_ITERATOR LUA_UTAG_LIMIT
 
@@ -335,6 +347,8 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
     { \
         TValue* i_o = (obj); \
         int i_tag = (tag); \
+        if (sizeof(void*) < sizeof(uint64_t)) \
+            i_o->value.n = 0; \
         i_o->value.p = (x); \
         if (unsigned(i_tag) < LUA_NANTAG_FAST_LUD_COUNT) \
         { \
@@ -346,6 +360,17 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
             i_o->extra = i_tag; \
             i_o->tt.bits = LUA_NANTAG_LUD; \
         } \
+    }
+
+#define setpvalue96(obj, lo, hi, tag) \
+    { \
+        TValue* i_o = (obj); \
+        int i_tag = (tag); \
+        LUAU_ASSERT(unsigned(i_tag) < LUA_NANTAG_FAST_LUD_COUNT); \
+        uint64_t i_lo = (lo); \
+        memcpy(&i_o->value, &i_lo, sizeof(i_lo)); \
+        i_o->extra = int(uint32_t(hi)); \
+        i_o->tt.bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(i_tag); \
     }
 
 #define setbvalue(obj, x) \
@@ -780,21 +805,25 @@ inline bool luai_iscollectable(const TKey* k)
     return k->tt >= LUA_TSTRING;
 }
 
+// Sidecar-backed 96-bit fast lightuserdata keys set bit 31 of TKey::extra (normal LUD tags are 0..128 >= 0).
+#define LUA_TKEY_LUD96_BIT 0x80000000u
+#define issidecarludkey(k) (ttislightuserdata(k) && (k)->extra < 0)
+
 inline int luai_lightuserdatatag(const TKey* k)
 {
     LUAU_ASSERT(ttislightuserdata(k));
-    return k->extra;
+    return k->extra < 0 ? int(uint32_t(k->extra) & (LUA_NANTAG_FAST_LUD_COUNT - 1u)) : k->extra;
 }
 
-#if LUA_VECTOR_DOUBLE == 0
 struct LuauVectorKeySlot
 {
-    float v[4];
+    alignas(TValue) float v[4];
 };
-static_assert(sizeof(LuauVectorKeySlot) == 16, "LuauVectorKeySlot must be 16 bytes");
+static_assert(sizeof(LuauVectorKeySlot) == sizeof(TValue) && sizeof(LuauVectorKeySlot) == 16, "LuauVectorKeySlot must be 16 bytes");
 
 // Table-only metadata bit stored in the upper unused bits of LuaTable::marked
 // (GC only uses bits 0..3: WHITE0BIT, WHITE1BIT, BLACKBIT, FIXEDBIT).
+// Used lazily when a table holds inline float vector keys or 96-bit fast lightuserdata keys (extra != 0).
 #define VECKEYSIDECARBIT 4
 #define VECKEYSIDECARMASK (1u << VECKEYSIDECARBIT)
 
@@ -807,6 +836,7 @@ inline const LuauVectorKeySlot* luai_veckeysidecar(const LuaNode* node, size_t c
     return reinterpret_cast<const LuauVectorKeySlot*>(node + count);
 }
 
+#if LUA_VECTOR_DOUBLE == 0
 inline float* luai_vectorptr(TValue* o)
 {
     return reinterpret_cast<float*>(o);
@@ -823,39 +853,33 @@ inline const float* luai_vectorptr(const TKey* k)
 
 inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
 {
-#if LUA_VECTOR_DOUBLE == 0
     return count * (sizeof(LuaNode) + (sidecar ? sizeof(LuauVectorKeySlot) : 0));
-#else
-    (void)sidecar;
-    return count * sizeof(LuaNode);
-#endif
 }
 
 // copy a value into a key
 #if LUA_VECTOR_DOUBLE == 0
-// For inline float vectors, vector keys live exclusively in the table's lazy inline sidecar
-// (value.p -> float[4], extra = cached 32-bit hash, non-collectable), keeping
-// sizeof(TKey) == 16 and sizeof(LuaNode) == 32. Vector key insertions are handled directly
-// in ltable.cpp; non-vector keys copy value, extra, and decoded 4-bit tag.
+// Inline float vector keys and 96-bit fast lightuserdata keys (hi != 0) live in the table's lazy 16B/slot sidecar,
+// keeping sizeof(TKey) == 16 and sizeof(LuaNode) == 32; those insertions are handled directly in ltable.cpp.
 #define setnodekey(L, node, obj) \
     { \
         LuaNode* n_ = (node); \
         const TValue* i_o = (obj); \
         LUAU_ASSERT(!ttisvector(i_o)); \
+        LUAU_ASSERT(!luai_needslud96sidecar(i_o)); \
         n_->key.value = i_o->value; \
         n_->key.extra = ttisfastlud(i_o) ? fastludtag(i_o) : i_o->extra; \
         n_->key.tt = unsigned(int(i_o->tt)); \
         checkliveness(L->global, i_o); \
     }
 
-// copy a value from a key (never allocates: inline vector keys live in the table sidecar)
+// copy a value from a key (never allocates: sidecar-backed keys live in the table sidecar)
 #define getnodekey(L, obj, node) \
     { \
         TValue* i_o = (obj); \
         const LuaNode* n_ = (node); \
         uint32_t i_tt = n_->key.tt; \
-        if (LUAU_UNLIKELY(i_tt == LUA_TVECTOR)) \
-            memcpy(i_o, n_->key.value.p, 4 * sizeof(float)); \
+        if (LUAU_UNLIKELY(i_tt == LUA_TVECTOR || (i_tt == LUA_TLIGHTUSERDATA && n_->key.extra < 0))) \
+            memcpy(i_o, n_->key.value.p, sizeof(TValue)); \
         else \
         { \
             i_o->value = n_->key.value; \
@@ -881,6 +905,7 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
     { \
         LuaNode* n_ = (node); \
         const TValue* i_o = (obj); \
+        LUAU_ASSERT(!luai_needslud96sidecar(i_o)); \
         n_->key.value = i_o->value; \
         n_->key.extra = ttisfastlud(i_o) ? fastludtag(i_o) : i_o->extra; \
         n_->key.tt = unsigned(int(i_o->tt)); \
@@ -893,21 +918,26 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         TValue* i_o = (obj); \
         const LuaNode* n_ = (node); \
         uint32_t i_tt = n_->key.tt; \
-        i_o->value = n_->key.value; \
-        i_o->extra = n_->key.extra; \
-        uint32_t i_bits = luai_encodenantag(int(i_tt)); \
-        if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
-            i_bits |= LUA_NANTAG_SUB_BIT; \
-        else if (LUAU_UNLIKELY(i_tt == LUA_TLIGHTUSERDATA && unsigned(n_->key.extra) < LUA_NANTAG_FAST_LUD_COUNT)) \
+        if (LUAU_UNLIKELY(i_tt == LUA_TLIGHTUSERDATA && n_->key.extra < 0)) \
+            memcpy(i_o, n_->key.value.p, sizeof(TValue)); \
+        else \
         { \
-            i_o->extra = 0; \
-            i_bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(n_->key.extra); \
+            i_o->value = n_->key.value; \
+            i_o->extra = n_->key.extra; \
+            uint32_t i_bits = luai_encodenantag(int(i_tt)); \
+            if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
+                i_bits |= LUA_NANTAG_SUB_BIT; \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TLIGHTUSERDATA && unsigned(n_->key.extra) < LUA_NANTAG_FAST_LUD_COUNT)) \
+            { \
+                i_o->extra = 0; \
+                i_bits = LUA_NANTAG_FAST_LUD_BASE | uint32_t(n_->key.extra); \
+            } \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
+                i_bits |= LUA_NANTAG_SUB_BIT; \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \
+                i_bits = luai_udatanantag(&n_->key.value.gc->u); \
+            i_o->tt.bits = i_bits; \
         } \
-        else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
-            i_bits |= LUA_NANTAG_SUB_BIT; \
-        else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \
-            i_bits = luai_udatanantag(&n_->key.value.gc->u); \
-        i_o->tt.bits = i_bits; \
         checkliveness(L->global, i_o); \
     }
 #endif
@@ -939,22 +969,12 @@ typedef struct LuaTable
 
 inline bool luai_hasveckeysidecar(const LuaTable* t)
 {
-#if LUA_VECTOR_DOUBLE == 0
     return (t->marked & VECKEYSIDECARMASK) != 0;
-#else
-    (void)t;
-    return false;
-#endif
 }
 
 inline void luai_setveckeysidecar(LuaTable* t, bool owned)
 {
-#if LUA_VECTOR_DOUBLE == 0
     t->marked = uint8_t((t->marked & ~VECKEYSIDECARMASK) | (owned ? VECKEYSIDECARMASK : 0));
-#else
-    (void)t;
-    (void)owned;
-#endif
 }
 
 typedef struct LuauClass

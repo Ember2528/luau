@@ -3,6 +3,7 @@
 
   <Type Name="lua_TValue">
     <DisplayString Condition="tt.bits &lt; 0xffffff80">vector = {value.v[0]}, {value.v[1]}, {*(float*)&amp;extra}, {*(float*)&amp;tt.bits}</DisplayString>
+    <DisplayString Condition="tt.bits &gt;= 0xffffffa0 &amp;&amp; tt.bits &lt; 0xffffffc0 &amp;&amp; extra != 0">lightuserdata96 {(uint64_t)value.p,h}:{(uint32_t)extra,h} tag: {tt.bits &amp; 0x1f}</DisplayString>
     <DisplayString Condition="tt.bits &gt;= 0xffffffa0 &amp;&amp; tt.bits &lt; 0xffffffc0">lightuserdata {(uintptr_t)value.p,h} tag: {tt.bits &amp; 0x1f}</DisplayString>
     <DisplayString Condition="tt.bits &gt;= 0xffffffe0">userdata[{tt.bits &amp; 0x1f}] {value.gc->u}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNIL">nil</DisplayString>
