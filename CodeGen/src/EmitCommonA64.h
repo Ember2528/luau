@@ -113,7 +113,7 @@ inline void emitTestVectorTagA64(AssemblyBuilderA64& build, RegisterA64 rawW)
 }
 #endif
 
-// Decodes an encoded NaN-tag word to a 0..63 lua_Type value in dstW.
+// Decodes an encoded NaN-tag word to a 0..15 base lua_Type value in dstW.
 // dstW may alias rawW, while tmpW must be distinct from both.
 inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, RegisterA64 tmpW, RegisterA64 rawW)
 {

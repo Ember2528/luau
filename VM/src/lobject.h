@@ -47,10 +47,11 @@ typedef union
 
 // Top-of-uint32 NaN-tag encoding for 16-byte TValues (Layout 128-A, unified across 3-wide and 4-wide vectors):
 //   Reserves the top 128 negative quiet-NaN bit patterns (0xffffff80..0xffffffff), fitting in
-//   x86-64 signed imm8 (-128..-1, mask 0x3f) and ARM64 CMN/MOVN/UBFX, split into two 64-slot
-//   halves with bit 6 as the exact collectable boundary:
-//     0xffffff80 .. 0xffffffbf : non-collectable tags (LUA_NANTAG_BASE | tag, bit 6 = 0)
-//     0xffffffc0 .. 0xffffffff : collectable (GC) tags (LUA_NANTAG_GC_BASE | tag, bit 6 = 1)
+//   x86-64 signed imm8 (-128..-1) and ARM64 CMN/MOVN/UBFX, structured by bits [6:0]:
+//     bit 6 (0x40): GC bit (0 = non-collectable 0xffffff80..0xffffffbf, 1 = collectable 0xffffffc0..0xffffffff)
+//     bit 5 (0x20): fast-tag extension block bit (0 = base/subtype, 1 = 32-slot fast tag block)
+//     bit 4 (0x10): built-in subtype bit for core base types (e.g. FALSE/TRUE, LCLOSURE/CCLOSURE)
+//     bits [3:0]  : base lua_Type (0..15, matching TKey::tt : 4)
 //   When LUA_VECTOR_DOUBLE == 0 (inline float vectors):
 //     0x00000000 .. 0xffffff7f : raw IEEE-754 float32 lane 3 of an inline float vector (non-collectable;
 //                                user-visible 'w' for LUA_VECTOR_SIZE == 4, hidden 0.0f for LUA_VECTOR_SIZE == 3)
@@ -59,16 +60,19 @@ typedef union
 //   When LUA_VECTOR_DOUBLE == 1:
 //     Every tag (including collectable LUA_TVECTOR pointing to GC LuauVector) uses the split NaNTag encoding.
 #define LUA_NANTAG_BASE 0xffffff80u
-#define LUA_NANTAG_GC_BASE 0xffffffc0u
+#define LUA_NANTAG_SUB_BIT 0x10u
+#define LUA_NANTAG_EXT_BIT 0x20u
+#define LUA_NANTAG_GC_BIT 0x40u
+#define LUA_NANTAG_GC_BASE (LUA_NANTAG_BASE | LUA_NANTAG_GC_BIT)
 #define LUA_NANTAG_MAX_INLINE_W (LUA_NANTAG_BASE - 1u)
 #define LUA_NANTAG_COLLECTABLE_MIN LUA_NANTAG_GC_BASE
-#define LUA_NANTAG_DECODE_BITS 6
-#define LUA_NANTAG_DECODE_MASK 0x3fu
+#define LUA_NANTAG_DECODE_BITS 4
+#define LUA_NANTAG_DECODE_MASK 0x0fu
 
 #if LUA_VECTOR_DOUBLE == 0
-static_assert(LUA_T_ALL <= 63 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 63 tags and LUA_TVECTOR < LUA_TSTRING");
+static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
 #else
-static_assert(LUA_T_ALL <= 63 && LUA_TVECTOR >= LUA_TSTRING, "NaN-tag double vector layout assumes <= 63 tags and LUA_TVECTOR >= LUA_TSTRING");
+static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR >= LUA_TSTRING, "NaN-tag double vector layout assumes <= 16 base tags and LUA_TVECTOR >= LUA_TSTRING");
 #endif
 
 constexpr uint32_t luai_encodenantag(int tag)
@@ -231,6 +235,11 @@ inline const float* luai_vectorptr(const TKey* k);
 #define upvalue(o) check_exp(ttisupval(o), &(o)->value.gc->uv)
 #define classvalue(o) check_exp(ttisclass(o), &(o)->value.gc->lclass)
 #define objectvalue(o) check_exp(ttisobject(o), &(o)->value.gc->lobject)
+
+inline bool luai_sametype(const TValue* a, const TValue* b)
+{
+    return int(a->tt) == int(b->tt);
+}
 
 #define l_isfalse(o) (ttisnil(o) || (ttisboolean(o) && bvalue(o) == 0))
 

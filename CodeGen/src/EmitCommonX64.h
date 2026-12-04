@@ -185,7 +185,7 @@ inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 }
 #endif
 
-// Decodes an encoded NaN-tag word in dst in-place to a 0..63 lua_Type value, clobbering tmp.
+// Decodes an encoded NaN-tag word in dst in-place to a 0..15 base lua_Type value, clobbering tmp.
 inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp)
 {
     CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp.size == SizeX64::dword && dst != tmp);

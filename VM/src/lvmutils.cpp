@@ -386,7 +386,7 @@ int luaV_strcmp(const TString* ls, const TString* rs)
 
 int luaV_lessthan(lua_State* L, const TValue* l, const TValue* r)
 {
-    if (LUAU_UNLIKELY(ttype(l) != ttype(r)))
+    if (LUAU_UNLIKELY(!luai_sametype(l, r)))
         luaG_ordererror(L, l, r, TM_LT);
     else if (LUAU_LIKELY(ttisnumber(l)))
         return luai_numlt(nvalue(l), nvalue(r));
@@ -399,7 +399,7 @@ int luaV_lessthan(lua_State* L, const TValue* l, const TValue* r)
 int luaV_lessequal(lua_State* L, const TValue* l, const TValue* r)
 {
     int res;
-    if (ttype(l) != ttype(r))
+    if (!luai_sametype(l, r))
         luaG_ordererror(L, l, r, TM_LE);
     else if (ttisnumber(l))
         return luai_numle(nvalue(l), nvalue(r));
@@ -415,7 +415,7 @@ int luaV_lessequal(lua_State* L, const TValue* l, const TValue* r)
 int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
 {
     const TValue* tm;
-    LUAU_ASSERT(ttype(t1) == ttype(t2));
+    LUAU_ASSERT(luai_sametype(t1, t2));
     switch (ttype(t1))
     {
     case LUA_TNIL:

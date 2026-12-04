@@ -3,20 +3,20 @@
 
   <Type Name="lua_TValue">
     <DisplayString Condition="tt.bits &lt; 0xffffff80">vector = {value.v[0]}, {value.v[1]}, {*(float*)&amp;extra}, {*(float*)&amp;tt.bits}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TNIL">nil</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TBOOLEAN">{(bool)value.b}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TLIGHTUSERDATA">lightuserdata {(uintptr_t)value.p,h} tag: {extra}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TNUMBER">number = {value.n}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TVECTOR">vector = {value.gc-&gt;vec}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TSTRING">{value.gc->ts}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TTABLE">{value.gc->h}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TFUNCTION">function {value.gc->cl,view(short)}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TUSERDATA">userdata {value.gc->u}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TTHREAD">thread {value.gc->th}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TBUFFER">buffer {value.gc->buf} size={value.gc->buf.len}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TPROTO">proto {value.gc->p}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TUPVAL">upvalue {value.gc->uv}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x3f) == lua_Type::LUA_TDEADKEY">deadkey</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNIL">nil</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TBOOLEAN">{(bool)value.b}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TLIGHTUSERDATA">lightuserdata {(uintptr_t)value.p,h} tag: {extra}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNUMBER">number = {value.n}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TVECTOR">vector = {value.gc-&gt;vec}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TSTRING">{value.gc->ts}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TTABLE">{value.gc->h}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TFUNCTION">function {value.gc->cl,view(short)}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TUSERDATA">userdata {value.gc->u}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TTHREAD">thread {value.gc->th}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TBUFFER">buffer {value.gc->buf} size={value.gc->buf.len}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TPROTO">proto {value.gc->p}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TUPVAL">upvalue {value.gc->uv}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TDEADKEY">deadkey</DisplayString>
     <DisplayString>empty</DisplayString>
     <Expand>
       <Item Name="[lightuserdata]" Condition="tt.bits == (0xffffff80 | lua_Type::LUA_TLIGHTUSERDATA)">value.p</Item>
