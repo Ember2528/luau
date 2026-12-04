@@ -1422,12 +1422,8 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-                        pc += LUAU_INSN_D(insn);
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
                     case LUA_TBOOLEAN:
-                        pc += bvalue(ra) == bvalue(rb) ? LUAU_INSN_D(insn) : 1;
+                        pc += LUAU_INSN_D(insn);
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
 
@@ -1550,12 +1546,8 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-                        pc += 1;
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
                     case LUA_TBOOLEAN:
-                        pc += bvalue(ra) != bvalue(rb) ? LUAU_INSN_D(insn) : 1;
+                        pc += 1;
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
 
@@ -3442,8 +3434,9 @@ reentry:
                 VM_CASE_INSTRUCTION insn = *pc++;
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
+                uint32_t expected = LUA_NANTAG_FALSE | (LUAU_INSN_AUX_KB(aux) ? LUA_NANTAG_SUB_BIT : 0u);
 
-                pc += int(ttisboolean(ra) && bvalue(ra) == int(LUAU_INSN_AUX_KB(aux))) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
+                pc += int(ra->tt.bits == expected) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }

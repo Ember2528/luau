@@ -68,6 +68,8 @@ typedef union
 #define LUA_NANTAG_COLLECTABLE_MIN LUA_NANTAG_GC_BASE
 #define LUA_NANTAG_DECODE_BITS 4
 #define LUA_NANTAG_DECODE_MASK 0x0fu
+#define LUA_NANTAG_FALSE (LUA_NANTAG_BASE | uint32_t(LUA_TBOOLEAN))
+#define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
 
 #if LUA_VECTOR_DOUBLE == 0
 static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
@@ -116,10 +118,12 @@ struct NaNTag
     bool operator==(int tag) const
     {
 #if LUA_VECTOR_DOUBLE == 0
-        return tag == LUA_TVECTOR ? (bits < LUA_NANTAG_BASE) : (bits == luai_encodenantag(tag));
-#else
-        return bits == luai_encodenantag(tag);
+        if (tag == LUA_TVECTOR)
+            return bits < LUA_NANTAG_BASE;
 #endif
+        if (tag == LUA_TBOOLEAN)
+            return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_FALSE;
+        return bits == luai_encodenantag(tag);
     }
 
     bool operator!=(int tag) const
@@ -241,7 +245,7 @@ inline bool luai_sametype(const TValue* a, const TValue* b)
     return int(a->tt) == int(b->tt);
 }
 
-#define l_isfalse(o) (ttisnil(o) || (ttisboolean(o) && bvalue(o) == 0))
+#define l_isfalse(o) (uint32_t((o)->tt.bits - LUA_NANTAG_BASE) <= 1u)
 
 #define lightuserdatatag(o) check_exp(ttislightuserdata(o), (o)->extra)
 
@@ -308,8 +312,9 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
 #define setbvalue(obj, x) \
     { \
         TValue* i_o = (obj); \
-        i_o->value.b = (x); \
-        i_o->tt = LUA_TBOOLEAN; \
+        int i_b = (x) ? 1 : 0; \
+        i_o->value.b = i_b; \
+        i_o->tt.bits = LUA_NANTAG_FALSE | (i_b ? LUA_NANTAG_SUB_BIT : 0u); \
     }
 
 #define setsvalue(L, obj, x) \
@@ -787,7 +792,10 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         { \
             i_o->value = n_->key.value; \
             i_o->extra = n_->key.extra; \
-            i_o->tt.bits = (i_tt >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | i_tt; \
+            uint32_t i_bits = (i_tt >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | i_tt; \
+            if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
+                i_bits |= LUA_NANTAG_SUB_BIT; \
+            i_o->tt.bits = i_bits; \
         } \
         checkliveness(L->global, i_o); \
     }
@@ -807,9 +815,13 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
     { \
         TValue* i_o = (obj); \
         const LuaNode* n_ = (node); \
+        uint32_t i_tt = n_->key.tt; \
         i_o->value = n_->key.value; \
         i_o->extra = n_->key.extra; \
-        i_o->tt.bits = luai_encodenantag(int(n_->key.tt)); \
+        uint32_t i_bits = luai_encodenantag(int(i_tt)); \
+        if (LUAU_UNLIKELY(i_tt == LUA_TBOOLEAN && n_->key.value.b != 0)) \
+            i_bits |= LUA_NANTAG_SUB_BIT; \
+        i_o->tt.bits = i_bits; \
         checkliveness(L->global, i_o); \
     }
 #endif

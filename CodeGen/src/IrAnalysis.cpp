@@ -1832,6 +1832,27 @@ void optimizeInlineVectorTags(IrFunction& function)
 }
 #endif
 
+// Under split FALSE/TRUE NaNTag encoding, CHECK_TRUTHY and NOT_ANY with a dynamic tag
+// inspect only OP_A (tt.bits) and never read OP_B (value.b). Drop OP_B so dead LOAD_INTs are removed.
+void optimizeTagTruthiness(IrFunction& function)
+{
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if ((inst.cmd == IrCmd::CHECK_TRUTHY || inst.cmd == IrCmd::NOT_ANY) && OP_A(inst).kind != IrOpKind::Constant &&
+                OP_B(inst).kind != IrOpKind::Undef)
+            {
+                replace(function, OP_B(inst), IrOp{IrOpKind::Undef, 0});
+            }
+        }
+    }
+}
+
 // Mandatory pre-lowering security verifier (always enforced in Debug and Release):
 // Under 16-byte NaN-tagging, every SSA value stored as a 16-byte TValue (STORE_TVALUE,
 // SET_UPVALUE) or inspected as a tagged TValue (SELECT_IF_TRUTHY) must come from a closed
@@ -1898,6 +1919,8 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
             {
                 uint8_t tag = 0;
                 if (!getConstTag(function, OP_B(inst), tag))
+                    return false;
+                if (inst.cmd == IrCmd::STORE_TAG && tag == LUA_TBOOLEAN)
                     return false;
                 if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && LUA_VECTOR_DOUBLE == 0 && tag == LUA_TVECTOR)
                     return false;

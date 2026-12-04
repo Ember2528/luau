@@ -113,6 +113,35 @@ inline void emitTestVectorTagA64(AssemblyBuilderA64& build, RegisterA64 rawW)
 }
 #endif
 
+// Sets Equal iff rawW represents LUA_TBOOLEAN (LUA_NANTAG_FALSE or LUA_NANTAG_TRUE).
+inline void emitTestBoolTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW)
+{
+    CODEGEN_ASSERT(tmpW.kind == KindA64::w && rawW.kind == KindA64::w);
+    build.orr(tmpW, rawW, uint32_t(LUA_NANTAG_SUB_BIT));
+    build.cmn(tmpW, uint16_t(0u - LUA_NANTAG_TRUE));
+}
+
+// Sets UnsignedLessEqual iff rawW is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
+inline void emitTestFalsyTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW)
+{
+    CODEGEN_ASSERT(rawW.kind == KindA64::w);
+#if LUA_VECTOR_DOUBLE == 1
+    (void)tmpW;
+    emitCompareTagA64(build, rawW, LUA_TBOOLEAN);
+#else
+    CODEGEN_ASSERT(tmpW.kind == KindA64::w);
+    build.add(tmpW, rawW, kNaNTagNegBaseA64);
+    build.cmp(tmpW, uint16_t(1));
+#endif
+}
+
+// Materializes a 64-bit value with encodeBoolTagImm(value) in bits [63:32] and 0xffffffff in bits [31:0].
+inline void emitLoadBoolTagImm64A64(AssemblyBuilderA64& build, RegisterA64 regX, bool value)
+{
+    CODEGEN_ASSERT(regX.kind == KindA64::x);
+    build.movn(regX, uint16_t(~uint32_t(encodeBoolTagImm(value))), 32);
+}
+
 // Decodes an encoded NaN-tag word to a 0..15 base lua_Type value in dstW.
 // dstW may alias rawW, while tmpW must be distinct from both.
 inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, RegisterA64 tmpW, RegisterA64 rawW)
@@ -138,7 +167,7 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
 inline void emitLoadTagImm64A64(AssemblyBuilderA64& build, RegisterA64 regX, uint8_t tag)
 {
     CODEGEN_ASSERT(regX.kind == KindA64::x);
-    CODEGEN_ASSERT((LUA_VECTOR_DOUBLE == 1 || tag != LUA_TVECTOR) && tag != LUA_TLIGHTUSERDATA && tag < 64);
+    CODEGEN_ASSERT((LUA_VECTOR_DOUBLE == 1 || tag != LUA_TVECTOR) && tag != LUA_TLIGHTUSERDATA && tag != LUA_TBOOLEAN && tag < 64);
     build.movn(regX, uint16_t(~uint32_t(encodeTagImm(tag))), 32);
 }
 

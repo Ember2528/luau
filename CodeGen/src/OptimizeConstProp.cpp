@@ -1930,9 +1930,9 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN)
 #endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)
@@ -2200,7 +2200,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             if (OP_C(inst).kind == IrOpKind::Constant)
                 state.saveValue(OP_A(inst), OP_C(inst));
 
-            if (FFlag::LuauCodegenForwardSplitStore)
+            if (FFlag::LuauCodegenForwardSplitStore || function.tagOp(OP_B(inst)) == LUA_TBOOLEAN)
                 state.forwardVmRegSplitStoreToLoad(inst);
         }
         else

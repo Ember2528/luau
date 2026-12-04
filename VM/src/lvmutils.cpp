@@ -419,13 +419,12 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
     switch (ttype(t1))
     {
     case LUA_TNIL:
-        return 1;
+    case LUA_TBOOLEAN:
+        return 1; // FALSE and TRUE occupy distinct NaNTag slots
     case LUA_TNUMBER:
         return luai_numeq(nvalue(t1), nvalue(t2));
     case LUA_TVECTOR:
         return luai_veceq(vvalue(t1), vvalue(t2));
-    case LUA_TBOOLEAN:
-        return bvalue(t1) == bvalue(t2); // true must be 1 !!
     case LUA_TLIGHTUSERDATA:
         return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
     case LUA_TUSERDATA:

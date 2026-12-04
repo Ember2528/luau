@@ -4,7 +4,7 @@
   <Type Name="lua_TValue">
     <DisplayString Condition="tt.bits &lt; 0xffffff80">vector = {value.v[0]}, {value.v[1]}, {*(float*)&amp;extra}, {*(float*)&amp;tt.bits}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNIL">nil</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TBOOLEAN">{(bool)value.b}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TBOOLEAN">{(tt.bits &amp; 0x10) != 0}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TLIGHTUSERDATA">lightuserdata {(uintptr_t)value.p,h} tag: {extra}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNUMBER">number = {value.n}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TVECTOR">vector = {value.gc-&gt;vec}</DisplayString>

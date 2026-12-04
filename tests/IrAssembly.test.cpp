@@ -182,8 +182,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmReg")
     IrOp d = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
     IrOp i = build.inst(IrCmd::NUM_TO_INT, d);
     build.inst(IrCmd::INTERRUPT, build.constUint(0));
-    build.inst(IrCmd::STORE_INT, build.vmReg(0), i);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tboolean), i);
     build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
     updateUseCounts(build.function);
 
@@ -203,11 +202,13 @@ bb_0:
  cmp         qword ptr [rax+<offset>],0
  jne         .L12
 .L13:
-  STORE_INT R0, %1
- vcvttsd2si  eax,qword ptr [r14+010h]
- mov         dword ptr [r14],eax
-  STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],FFFFFF81h
+  STORE_SPLIT_TVALUE R0, tboolean, %1
+ vcvttsd2si  edx,qword ptr [r14+010h]
+ mov         eax,edx
+ shl         eax,4
+ or          eax,FFFFFF81h
+ mov         dword ptr [r14+0Ch],eax
+ mov         dword ptr [r14],edx
   RETURN R0, 1i
  vmovups     xmm0,xmmword ptr [r14]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -227,8 +228,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmRegBoth")
     IrOp d = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
     IrOp i = build.inst(IrCmd::NUM_TO_INT, d);
     build.inst(IrCmd::INTERRUPT, build.constUint(0));
-    build.inst(IrCmd::STORE_INT, build.vmReg(0), i);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tboolean), i);
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(1), d);
     build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tnumber));
     build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(2));
@@ -250,11 +250,13 @@ bb_0:
  cmp         qword ptr [rax+<offset>],0
  jne         .L12
 .L13:
-  STORE_INT R0, %1
- vcvttsd2si  eax,qword ptr [r14+020h]
- mov         dword ptr [r14],eax
-  STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],FFFFFF81h
+  STORE_SPLIT_TVALUE R0, tboolean, %1
+ vcvttsd2si  edx,qword ptr [r14+020h]
+ mov         eax,edx
+ shl         eax,4
+ or          eax,FFFFFF81h
+ mov         dword ptr [r14+0Ch],eax
+ mov         dword ptr [r14],edx
   STORE_DOUBLE R1, %0
  vmovsd      xmm0,qword ptr [r14+020h]
  vmovsd      qword ptr [r14+010h],xmm0
@@ -643,8 +645,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "IntStackSpillIgnoresConvertedRestoreLocati
     // Interrupt will spill 'i' to stack because cross-block restore location is not used
     build.beginBlock(trueBlock);
     build.inst(IrCmd::INTERRUPT, build.constUint(0));
-    build.inst(IrCmd::STORE_INT, build.vmReg(0), i);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(0), build.constTag(tboolean), i);
     build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
 
     build.beginBlock(falseBlock);
@@ -667,13 +668,10 @@ bb_0:
  vcvttsd2si  eax,xmm0
   ; %1 can be restored from R1 as int
   JUMP_IF_TRUTHY R2, bb_1, bb_2
- cmp         dword ptr [r14+02Ch],FFFFFF80h
- je          .L12
- cmp         dword ptr [r14+02Ch],FFFFFF81h
- jne         .L13
- cmp         dword ptr [r14+020h],0
- jne         .L13
- jmp         .L12
+ mov         edx,dword ptr [r14+02Ch]
+ sub         edx,FFFFFF80h
+ cmp         edx,1
+ jbe         .L12
 bb_1:
 .L13:
   INTERRUPT 0u
@@ -683,12 +681,14 @@ bb_1:
  cmp         qword ptr [rax+<offset>],0
  jne         .L14
 .L15:
-  STORE_INT R0, %1
- mov         eax,dword ptr [rsp+048h]
-  ; restore %1 (int eax) from slot 0
- mov         dword ptr [r14],eax
-  STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],FFFFFF81h
+  STORE_SPLIT_TVALUE R0, tboolean, %1
+ mov         edx,dword ptr [rsp+048h]
+  ; restore %1 (int edx) from slot 0
+ mov         eax,edx
+ shl         eax,4
+ or          eax,FFFFFF81h
+ mov         dword ptr [r14+0Ch],eax
+ mov         dword ptr [r14],edx
   RETURN R0, 1i
  vmovups     xmm0,xmmword ptr [r14]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -716,11 +716,7 @@ bb_0:
   ; %1 can be restored from R1 as int
   JUMP_IF_TRUTHY R2, bb_1, bb_2
  cmp         dword ptr [r14+02Ch],FFFFFF81h
- jb          .L12
- ja          .L13
- cmp         dword ptr [r14+020h],0
- jne         .L13
- jmp         .L12
+ jbe         .L12
 bb_1:
 .L13:
   INTERRUPT 0u
@@ -730,12 +726,14 @@ bb_1:
  cmp         qword ptr [rax+<offset>],0
  jne         .L14
 .L15:
-  STORE_INT R0, %1
- mov         eax,dword ptr [rsp+048h]
-  ; restore %1 (int eax) from slot 0
- mov         dword ptr [r14],eax
-  STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],FFFFFF81h
+  STORE_SPLIT_TVALUE R0, tboolean, %1
+ mov         edx,dword ptr [rsp+048h]
+  ; restore %1 (int edx) from slot 0
+ mov         eax,edx
+ shl         eax,4
+ or          eax,FFFFFF81h
+ mov         dword ptr [r14+0Ch],eax
+ mov         dword ptr [r14],edx
   RETURN R0, 1i
  vmovups     xmm0,xmmword ptr [r14]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -839,8 +837,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "ExitSyncRestoreConflictedDependent")
     IrOp i = build.inst(IrCmd::NUM_TO_INT, x);
 
     // Test is a bit artificial, number converted to integers are not stored in booleans
-    build.inst(IrCmd::STORE_INT, build.vmReg(1), i);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(1), build.constTag(tboolean), i);
 
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(3), build.constDouble(5.0));
     build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tnumber));
@@ -859,8 +856,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "ExitSyncRestoreConflictedDependent")
     build.inst(IrCmd::STORE_DOUBLE, build.vmReg(3), y);
     build.inst(IrCmd::STORE_TAG, build.vmReg(3), build.constTag(tnumber));
 
-    build.inst(IrCmd::STORE_INT, build.vmReg(5), i);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(5), build.constTag(tboolean));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(5), build.constTag(tboolean), i);
 
     build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(6));
     updateUseCounts(build.function);
@@ -891,9 +887,11 @@ bb_exit_1:
  mov         dword ptr [r14+02Ch],FFFFFF83h
   STORE_DOUBLE R2, %2
  vmovsd      qword ptr [r14+020h],xmm0
-  STORE_TAG R1, tboolean
- mov         dword ptr [r14+01Ch],FFFFFF81h
-  STORE_INT R1, %3
+  STORE_SPLIT_TVALUE R1, tboolean, %3
+ mov         edx,eax
+ shl         edx,4
+ or          edx,FFFFFF81h
+ mov         dword ptr [r14+01Ch],edx
  mov         dword ptr [r14+010h],eax
   JUMP exit(0)
  jmp         .L12
@@ -1046,8 +1044,12 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatLoweringX64AndA64")
             IrOp entry = b.block(IrBlockKind::Internal), isVec = b.block(IrBlockKind::Internal), notVec = b.block(IrBlockKind::Internal);
             b.beginBlock(entry);
             IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
-            b.inst(IrCmd::STORE_INT, b.vmReg(2), b.inst(IrCmd::CMP_ANY, b.vmReg(0), b.vmReg(1), b.cond(IrCondition::Equal)));
-            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tboolean));
+            b.inst(
+                IrCmd::STORE_SPLIT_TVALUE,
+                b.vmReg(2),
+                b.constTag(tboolean),
+                b.inst(IrCmd::CMP_ANY, b.vmReg(0), b.vmReg(1), b.cond(IrCondition::Equal))
+            );
             b.inst(IrCmd::STORE_POINTER, b.vmReg(3), b.inst(IrCmd::GET_TYPE, t0));
             b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tstring));
             IrOp tv0 = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0));
@@ -1057,11 +1059,11 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatLoweringX64AndA64")
             b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(3));
             b.beginBlock(notVec);
             b.inst(
-                IrCmd::STORE_INT,
+                IrCmd::STORE_SPLIT_TVALUE,
                 b.vmReg(5),
+                b.constTag(tboolean),
                 b.inst(IrCmd::CMP_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tvector), b.cond(IrCondition::Equal))
             );
-            b.inst(IrCmd::STORE_TAG, b.vmReg(5), b.constTag(tboolean));
             b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(4));
         },
         {"FFFFFF80h", "FFFFFFC5h"},
@@ -1156,6 +1158,16 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatVerifierRejectsUnsafeTValue")
         {
             b.beginBlock(b.block(IrBlockKind::Internal));
             b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(0), b.constTag(tvector), b.constDouble(0.0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+
+    // Standalone STORE_TAG with split LUA_TBOOLEAN tag (must use STORE_SPLIT_TVALUE)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_TAG, b.vmReg(0), b.constTag(tboolean));
             b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
         }
     );
