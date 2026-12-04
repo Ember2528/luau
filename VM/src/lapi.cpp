@@ -605,12 +605,16 @@ void* lua_touserdata(lua_State* L, int idx)
 void* lua_touserdatatagged(lua_State* L, int idx, int tag)
 {
     StkId o = index2addr(L, idx);
+    if (unsigned(tag) < LUA_UTAG_FAST_LIMIT && (L->global->udataimmutablemask & (1u << tag)))
+        return o->tt.bits == (LUA_NANTAG_FAST_UDATA_BASE | uint32_t(tag)) ? uvalue(o)->data : NULL;
     return (ttisuserdata(o) && uvalue(o)->tag == tag) ? uvalue(o)->data : NULL;
 }
 
 int lua_userdatatag(lua_State* L, int idx)
 {
     StkId o = index2addr(L, idx);
+    if (ttisfastuserdata(o))
+        return fastuserdatatag(o);
     if (ttisuserdata(o))
         return uvalue(o)->tag;
     return -1;
@@ -1917,7 +1921,19 @@ void lua_setuserdatatag(lua_State* L, int idx, int tag)
     api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
     StkId o = index2addr(L, idx);
     api_check(L, ttisuserdata(o));
+    api_check(L, (uvalue(o)->marked & UDATA_FAST_TAG_MASK) == 0);
+    api_check(L, unsigned(tag) >= LUA_UTAG_FAST_LIMIT || (L->global->udataimmutablemask & (1u << tag)) == 0);
     uvalue(o)->tag = uint8_t(tag);
+    if (unsigned(tag) < LUA_UTAG_FAST_LIMIT)
+        L->global->udataallocatedmask |= (1u << tag);
+}
+
+void lua_setuserdatatagimmutable(lua_State* L, int tag)
+{
+    api_check(L, unsigned(tag) < LUA_UTAG_FAST_LIMIT);
+    uint32_t bit = 1u << tag;
+    api_check(L, (L->global->udataallocatedmask & bit) == 0 || (L->global->udataimmutablemask & bit) != 0);
+    L->global->udataimmutablemask |= bit;
 }
 
 void lua_setuserdatadtor(lua_State* L, int tag, lua_Destructor dtor)

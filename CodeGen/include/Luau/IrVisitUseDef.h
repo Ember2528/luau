@@ -246,6 +246,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         break;
 
     case IrCmd::FINDUPVAL:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
         visitor.use(OP_A(inst));
         break;
 

@@ -394,6 +394,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_BUFFER_LEN";
     case IrCmd::CHECK_USERDATA_TAG:
         return "CHECK_USERDATA_TAG";
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+        return "CHECK_FAST_UDATA_TAG";
     case IrCmd::CHECK_CMP_NUM:
         return "CHECK_CMP_NUM";
     case IrCmd::CHECK_CMP_INT:

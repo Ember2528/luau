@@ -350,6 +350,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:

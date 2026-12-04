@@ -44,6 +44,7 @@ constexpr uint32_t kRegisterVersionLimit = 0x0007ffff;
 struct RegisterInfo
 {
     uint8_t tag = 0xff;
+    uint8_t fastUdataTag = 0xff;
 #if LUA_VECTOR_DOUBLE == 0
     bool zeroWVector = false;
 #endif
@@ -179,6 +180,7 @@ struct ConstPropState
     {
         if (RegisterInfo* info = tryGetRegisterInfo(op))
         {
+            info->fastUdataTag = 0xff;
             if (info->tag != tag)
             {
                 info->tag = tag;
@@ -190,6 +192,22 @@ struct ConstPropState
                 if (info->version == kRegisterVersionLimit)
                     reachedLimits = true;
             }
+        }
+    }
+
+    uint8_t tryGetFastUdataTag(IrOp op)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+            return info->fastUdataTag;
+        return 0xff;
+    }
+
+    void updateFastUdataTag(IrOp op, uint8_t utag)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+        {
+            info->tag = LUA_TUSERDATA;
+            info->fastUdataTag = utag;
         }
     }
 
@@ -262,6 +280,7 @@ struct ConstPropState
         if (invalidateTag)
         {
             reg.tag = 0xff;
+            reg.fastUdataTag = 0xff;
 #if LUA_VECTOR_DOUBLE == 0
             reg.zeroWVector = false;
 #endif
@@ -1930,10 +1949,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION &&
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TUSERDATA &&
                     (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TUSERDATA)
 #endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)
@@ -2164,7 +2183,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
             )
                 canSplitTvalueStore = true;
-            else if (tag != 0xff && tag != LUA_TFUNCTION && isGCO(tag) && value.kind == IrOpKind::Inst)
+            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TUSERDATA && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2554,6 +2573,34 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
 
         if (int(state.useradataTagCache.size()) < FInt::LuauCodeGenReuseUdataTagLimit)
             state.useradataTagCache.push_back(index);
+        break;
+    }
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    {
+        uint8_t utag = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TUSERDATA)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastUdataTag(OP_A(inst));
+        if (knownFast == utag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastUdataTag(OP_A(inst), utag);
         break;
     }
     case IrCmd::CHECK_CMP_NUM:

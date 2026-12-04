@@ -101,6 +101,9 @@
 #define LUA_UTAG_LIMIT 128
 #endif
 
+// number of fast inline-NaNTag immutable userdata tags (0..LUA_UTAG_FAST_LIMIT-1)
+#define LUA_UTAG_FAST_LIMIT 32
+
 // number of valid Lua lightuserdata tags
 #ifndef LUA_LUTAG_LIMIT
 #define LUA_LUTAG_LIMIT 128

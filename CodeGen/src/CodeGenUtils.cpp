@@ -399,7 +399,7 @@ Closure* callNamecall(lua_State* L, const Instruction* pc, StkId base, TValue* k
 
         if (ttisuserdata(rb))
         {
-            int utag = uvalue(rb)->tag;
+            int utag = userdatatag(rb);
             lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
             lua_UserdataDirectNamecall onudatanamecall = udatadirect.namecall;
             TValue* tm = &udatadirect.namecalltm;
@@ -571,7 +571,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
         if (LUAU_LIKELY(ttisuserdata(rb)))
         {
-            int utag = uvalue(rb)->tag;
+            int utag = userdatatag(rb);
             lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
             lua_UserdataDirectAccess onudataindex = udatadirect.index;
             TValue* tm = &udatadirect.indextm;
@@ -673,7 +673,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
         // fast-path: registered direct field handler
         if (ttisuserdata(rb))
         {
-            LuaTable* dispatch = L->global->udatadirectfields[uvalue(rb)->tag];
+            LuaTable* dispatch = L->global->udatadirectfields[userdatatag(rb)];
             if (dispatch)
             {
                 int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
@@ -791,7 +791,7 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
         if (LUAU_LIKELY(ttisuserdata(rb)))
         {
-            int utag = uvalue(rb)->tag;
+            int utag = userdatatag(rb);
             lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
             lua_UserdataDirectAccess onudatanewindex = udatadirect.newindex;
             TValue* tm = &udatadirect.newindextm;

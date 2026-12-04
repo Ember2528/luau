@@ -204,6 +204,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::GET_TYPEOF:
     case IrCmd::NEWCLOSURE:
     case IrCmd::FINDUPVAL:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
         break;
 
         // These instructions read VmReg only after optimizeMemoryOperandsX64

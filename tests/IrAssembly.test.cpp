@@ -1599,4 +1599,75 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
     CHECK(a64ProtoSlice.find("ldrb") == std::string::npos);
 }
 
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFastUdataX64AndA64")
+{
+    auto emitFastUdata = [&](IrBuilder& b)
+    {
+        b.function.envInfo.udataImmutableMask = (1u << 12);
+
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp isUd = b.block(IrBlockKind::Internal);
+        IrOp done = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        // CHECK_TAG(LUA_TUSERDATA) + CHECK_USERDATA_TAG(12) must fuse into CHECK_FAST_UDATA_TAG(R0, 12)
+        b.loadAndCheckTag(b.vmReg(0), tuserdata, b.vmExit(0));
+        IrOp ud0 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, ud0, b.constInt(12), b.vmExit(0));
+
+        // NEW_USERDATA(16, 12) + STORE_POINTER + STORE_TAG(tuserdata) must fuse into static fast tag store (0xffffffec)
+        IrOp udNew = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(1), udNew);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tuserdata));
+
+        // Also cover generic userdata tag checks, CMP_TAG, GET_TYPE, and cross-tag CMP_ANY
+        IrOp t2 = b.inst(IrCmd::LOAD_TAG, b.vmReg(2));
+        IrOp cmpUd = b.inst(IrCmd::CMP_TAG, t2, b.constTag(tuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(3), b.constTag(tboolean), cmpUd);
+        IrOp eqAny = b.inst(IrCmd::CMP_ANY, b.vmReg(0), b.vmReg(2), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(4), b.constTag(tboolean), eqAny);
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(5), b.inst(IrCmd::GET_TYPE, t2));
+        b.inst(IrCmd::STORE_TAG, b.vmReg(5), b.constTag(tstring));
+        b.inst(IrCmd::JUMP_EQ_TAG, t2, b.constTag(tuserdata), isUd, done);
+
+        b.beginBlock(isUd);
+        b.loadAndCheckTag(b.vmReg(2), tuserdata, b.vmExit(1));
+        b.inst(IrCmd::JUMP, done);
+
+        b.beginBlock(done);
+        b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(5));
+    };
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitFastUdata);
+    CHECK(x64Asm.find("CHECK_FAST_UDATA_TAG") != std::string::npos);
+    CHECK(x64Asm.find("CHECK_USERDATA_TAG") == std::string::npos);
+    CHECK(x64Asm.find("FFFFFFECh") != std::string::npos);
+    CHECK(x64Asm.find("FFFFFFE0h") != std::string::npos);
+
+    std::string winAsm = lowerForTarget(AssemblyOptions::X64_Windows, emitFastUdata);
+    CHECK(winAsm.find("CHECK_FAST_UDATA_TAG") != std::string::npos);
+    CHECK(winAsm.find("FFFFFFECh") != std::string::npos);
+
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitFastUdata);
+    CHECK(a64Asm.find("CHECK_FAST_UDATA_TAG") != std::string::npos);
+    CHECK(a64Asm.find("CHECK_USERDATA_TAG") == std::string::npos);
+    CHECK(a64Asm.find("#20") != std::string::npos); // 0u - 0xffffffec = 20
+    CHECK(a64Asm.find("#32") != std::string::npos); // 0u - 0xffffffe0 = 32
+
+    // verifyTValueSafety must reject out-of-range fast userdata tags (>= 32)
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                b.inst(IrCmd::CHECK_FAST_UDATA_TAG, b.vmReg(0), b.constInt(LUA_UTAG_FAST_LIMIT), b.vmExit(0));
+                b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+            },
+            true
+        );
+    }
+}
+
 TEST_SUITE_END();

@@ -392,4 +392,70 @@ TEST_CASE("handler_setvector_result")
     }
 }
 
+TEST_CASE("handler_fast_immutable_userdata_tag")
+{
+    constexpr int kFastTag = 5;
+
+    for (bool codegen : {false, true})
+    {
+        if (codegen && !luau_codegen_supported())
+            continue;
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> state(luaL_newstate(), lua_close);
+        lua_State* L = state.get();
+
+        lua_setuserdatatagimmutable(L, kFastTag);
+
+        lua_registeruserdatadirectfieldget(
+            L,
+            kFastTag,
+            "Sum",
+            [](void* ud, void* res)
+            {
+                const Vec2* v = static_cast<const Vec2*>(ud);
+                lua_userdatadirectfield_setnumber(res, v->x + v->y);
+            }
+        );
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                Vec2* p = static_cast<Vec2*>(lua_newuserdatatagged(L, sizeof(Vec2), kFastTag));
+                p->x = luaL_checknumber(L, 1);
+                p->y = luaL_checknumber(L, 2);
+                return 1;
+            },
+            "createFastVec2"
+        );
+        lua_setglobal(L, "createFastVec2");
+
+        const char* source = R"(
+            local function readSum(u)
+                return u.Sum
+            end
+            local v = createFastVec2(12.5, 7.25)
+            local total = 0
+            for i = 1, 4 do
+                total += readSum(v)
+            end
+            return total
+        )";
+
+        Luau::CompileOptions copts;
+        copts.optimizationLevel = 2;
+        std::string bytecode = Luau::compile(source, copts);
+
+        if (codegen)
+            luau_codegen_create(L);
+
+        REQUIRE(luau_load(L, "test_fast_udata", bytecode.data(), bytecode.size(), 0) == 0);
+        if (codegen)
+            luau_codegen_compile(L, -1);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        REQUIRE(lua_isnumber(L, -1));
+        CHECK(lua_tonumber(L, -1) == 79.0);
+    }
+}
+
 TEST_SUITE_END();

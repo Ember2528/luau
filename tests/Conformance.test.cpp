@@ -6866,4 +6866,172 @@ return 1
     lua_close(L);
 }
 
+TEST_CASE("NaNTagFastUserdata")
+{
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    constexpr int kImm0 = 0;
+    constexpr int kImm15 = 15;
+    constexpr int kImm31 = 31;
+    constexpr int kMut30 = 30;
+    constexpr int kMut32 = 32;
+    constexpr int kMut127 = 127;
+
+    lua_setuserdatatagimmutable(L, kImm0);
+    lua_setuserdatatagimmutable(L, kImm15);
+    lua_setuserdatatagimmutable(L, kImm31);
+    // Idempotent re-marking of an already immutable tag is allowed
+    lua_setuserdatatagimmutable(L, kImm15);
+
+    struct Box
+    {
+        int id;
+    };
+
+    // Shared metatable with __eq across multiple distinct tags (immutable + mutable)
+    lua_newtable(L);
+    lua_pushstring(L, "SharedBox");
+    lua_setfield(L, -2, "__type");
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            const Box* a = static_cast<const Box*>(lua_touserdata(L, 1));
+            const Box* b = static_cast<const Box*>(lua_touserdata(L, 2));
+            lua_pushboolean(L, a && b && a->id == b->id);
+            return 1;
+        },
+        "box_eq"
+    );
+    lua_setfield(L, -2, "__eq");
+    for (int tag : {kImm0, kImm15, kImm31, kMut30, kMut32, kMut127})
+    {
+        lua_pushvalue(L, -1);
+        lua_setuserdatametatable(L, tag);
+    }
+    lua_pop(L, 1);
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 1);
+            int id = luaL_checkinteger(L, 2);
+            Box* b = static_cast<Box*>(lua_newuserdatataggedwithmetatable(L, sizeof(Box), tag));
+            b->id = id;
+            return 1;
+        },
+        "makeBox"
+    );
+    lua_setglobal(L, "makeBox");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_pushinteger(L, lua_userdatatag(L, 1));
+            return 1;
+        },
+        "getUtag"
+    );
+    lua_setglobal(L, "getUtag");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 2);
+            Box* b = static_cast<Box*>(lua_touserdatatagged(L, 1, tag));
+            if (b)
+                lua_pushinteger(L, b->id);
+            else
+                lua_pushnil(L);
+            return 1;
+        },
+        "readBoxTagged"
+    );
+    lua_setglobal(L, "readBoxTagged");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            return 0;
+        },
+        "gc"
+    );
+    lua_setglobal(L, "gc");
+
+    const char* source = R"(
+local u0 = makeBox(0, 100)
+local u15 = makeBox(15, 100)
+local u31 = makeBox(31, 200)
+local u30m = makeBox(30, 100)
+local u32m = makeBox(32, 100)
+local u127m = makeBox(127, 200)
+
+-- Basic type/typeof/tag queries
+for _, pair in { {u0, 0, 100}, {u15, 15, 100}, {u31, 31, 200}, {u30m, 30, 100}, {u32m, 32, 100}, {u127m, 127, 200} } do
+    local u, tag, id = pair[1], pair[2], pair[3]
+    assert(type(u) == "userdata")
+    assert(typeof(u) == "SharedBox")
+    assert(getUtag(u) == tag)
+    assert(readBoxTagged(u, tag) == id)
+    assert(readBoxTagged(u, (tag + 1) % 32) == nil)
+end
+assert(readBoxTagged(123, 0) == nil and readBoxTagged(nil, 15) == nil and getUtag("abc") == -1)
+
+-- Cross-tag shared __eq metatable across immutable/immutable and immutable/mutable pairs
+local function eqAny(a: any, b: any): boolean
+    return a == b
+end
+local function neqAny(a: any, b: any): boolean
+    return a ~= b
+end
+assert(u0 == u15 and eqAny(u0, u15) and not neqAny(u0, u15))
+assert(u0 == u30m and eqAny(u0, u30m) and u15 == u32m and eqAny(u15, u32m))
+assert(u31 == u127m and eqAny(u31, u127m))
+assert(u0 ~= u31 and not eqAny(u0, u31) and neqAny(u0, u31))
+assert(not rawequal(u0, u15) and not rawequal(u0, u32m))
+assert(table.find({ u31, u15 }, u0) == 2)
+assert(table.find({ u31, u32m }, u0) == 2)
+
+-- Table key round-trip + GC cycles must preserve fast immutable tag bits
+local kt = { [u0] = 0, [u15] = 15, [u31] = 31, [u30m] = 30, [u32m] = 32, [u127m] = 127 }
+gc()
+gc()
+local seen = 0
+for k, expectedTag in pairs(kt) do
+    seen += 1
+    assert(type(k) == "userdata" and typeof(k) == "SharedBox")
+    assert(getUtag(k) == expectedTag)
+    assert(readBoxTagged(k, expectedTag) ~= nil)
+end
+assert(seen == 6)
+
+-- Also verify fast userdata survives GC sweeps inside weak-value/strong-key tables
+local wt = setmetatable({}, { __mode = "v" })
+wt[u0] = makeBox(15, 999)
+gc()
+assert(wt[u0] == nil and getUtag(u0) == 0 and readBoxTagged(u0, 0) == 100)
+return 1
+)";
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 2;
+    std::string bytecode = Luau::compile(source, opts);
+    REQUIRE(luau_load(L, "=NaNTagFastUserdata", bytecode.data(), bytecode.size(), 0) == 0);
+    if (codegen && luau_codegen_supported())
+    {
+        Luau::CodeGen::create(L);
+        Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+        Luau::CodeGen::compile(L, -1, nativeOptions);
+    }
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    CHECK_EQ(lua_tonumber(L, -1), 1.0);
+    lua_close(L);
+}
+
 TEST_SUITE_END();

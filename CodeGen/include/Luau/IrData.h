@@ -750,6 +750,13 @@ enum class IrCmd : uint8_t
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_USERDATA_TAG,
 
+    // Fused guard checking both LUA_TUSERDATA and an immutable fast userdata tag (0..31) via NaNTag bits
+    // A: Rn
+    // B: int (tag 0..31)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_FAST_UDATA_TAG,
+
     // Guard against the result of number comparison being false
     // A, B: number
     // C: condition
@@ -1586,6 +1593,7 @@ struct VmEnvironmentInfo
 {
     bool hasPcall = false;
     bool hasXpcall = false;
+    uint32_t udataImmutableMask = 0;
 };
 
 struct IrFunction

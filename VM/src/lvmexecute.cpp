@@ -609,7 +609,7 @@ reentry:
                     // fast-path: registered direct field handler
                     if (ttisuserdata(rb))
                     {
-                        LuaTable* dispatch = L->global->udatadirectfields[uvalue(rb)->tag];
+                        LuaTable* dispatch = L->global->udatadirectfields[userdatatag(rb)];
                         if (dispatch)
                         {
                             int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
@@ -1525,6 +1525,16 @@ reentry:
                     VM_ASSERT_PC(pc);
                     VM_NEXT();
                 }
+                else if (LUAU_UNLIKELY(ttisuserdata(ra) && ttisuserdata(rb)))
+                {
+                    // Distinct userdata tags may still share a metatable with __eq
+                    int res;
+                    VM_PROTECT(res = luaV_equalval(L, ra, rb));
+
+                    pc += (res == 1) ? LUAU_INSN_D(insn) : 1;
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 else
                 {
                     pc += 1;
@@ -1642,6 +1652,16 @@ reentry:
 
                     // slow-path: tables with metatables and userdata values
                     // note that we don't have a fast path for userdata values without metatables, since that's very rare
+                    int res;
+                    VM_PROTECT(res = luaV_equalval(L, ra, rb));
+
+                    pc += (res == 0) ? LUAU_INSN_D(insn) : 1;
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
+                else if (LUAU_UNLIKELY(ttisuserdata(ra) && ttisuserdata(rb)))
+                {
+                    // Distinct userdata tags may still share a metatable with __eq
                     int res;
                     VM_PROTECT(res = luaV_equalval(L, ra, rb));
 
@@ -3487,7 +3507,7 @@ reentry:
 
                 if (LUAU_LIKELY(ttisuserdata(rb)))
                 {
-                    int utag = uvalue(rb)->tag;
+                    int utag = userdatatag(rb);
                     lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
                     lua_UserdataDirectAccess onudataindex = udatadirect.index;
                     TValue* tm = &udatadirect.indextm;
@@ -3561,7 +3581,7 @@ reentry:
 
                 if (LUAU_LIKELY(ttisuserdata(rb)))
                 {
-                    int utag = uvalue(rb)->tag;
+                    int utag = userdatatag(rb);
                     lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
                     lua_UserdataDirectAccess onudatanewindex = udatadirect.newindex;
                     TValue* tm = &udatadirect.newindextm;
@@ -3630,7 +3650,7 @@ reentry:
 
                 if (LUAU_LIKELY(ttisuserdata(rb)))
                 {
-                    int utag = uvalue(rb)->tag;
+                    int utag = userdatatag(rb);
                     lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
                     lua_UserdataDirectNamecall onudatanamecall = udatadirect.namecall;
                     TValue* tm = &udatadirect.namecalltm;

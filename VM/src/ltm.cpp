@@ -145,7 +145,7 @@ const TString* luaT_objtypenamestr(lua_State* L, const TValue* o)
 {
     // Userdata created by the environment can have a custom type name set in the individual metatable
     // If there is no custom name, 'userdata' is returned
-    if (ttisuserdata(o) && uvalue(o)->tag != UTAG_PROXY && uvalue(o)->metatable)
+    if (ttisuserdata(o) && userdatatag(o) != UTAG_PROXY && uvalue(o)->metatable)
     {
         const TValue* type = luaH_getstr(uvalue(o)->metatable, L->global->tmname[TM_TYPE]);
 

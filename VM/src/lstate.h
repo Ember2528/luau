@@ -284,6 +284,10 @@ typedef struct global_State
     // per-tag direct field dispatch tables; NULL until first field is registered for that tag
     struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT];
 
+    // bitmasks for userdata tags 0..31: immutable (fast NaNTag 0xffffffe0..0xffffffff) and already-allocated tracking
+    uint32_t udataimmutablemask;
+    uint32_t udataallocatedmask;
+
     // cached closures for fast protected calls
     struct Closure* builtinPcall;
     struct Closure* builtinXpcall;

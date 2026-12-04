@@ -1306,6 +1306,7 @@ template<typename AssemblyBuilder>
     VmEnvironmentInfo envInfo;
     envInfo.hasPcall = L->global->builtinPcall != nullptr;
     envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    envInfo.udataImmutableMask = L->global->udataimmutablemask;
 
     CompilationResult compilationResult;
 

@@ -72,6 +72,9 @@ typedef union
 #define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
 #define LUA_NANTAG_LCLOSURE (LUA_NANTAG_GC_BASE | uint32_t(LUA_TFUNCTION))
 #define LUA_NANTAG_CCLOSURE (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT)
+#define LUA_NANTAG_USERDATA (LUA_NANTAG_GC_BASE | uint32_t(LUA_TUSERDATA))
+#define LUA_NANTAG_FAST_UDATA_BASE (LUA_NANTAG_GC_BASE | LUA_NANTAG_EXT_BIT)
+#define LUA_NANTAG_FAST_UDATA_COUNT 32u
 
 #if LUA_VECTOR_DOUBLE == 0
 static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
@@ -91,9 +94,9 @@ constexpr uint32_t luai_encodenantag(int tag)
 constexpr int luai_decodenantag(uint32_t bits)
 {
 #if LUA_VECTOR_DOUBLE == 0
-    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : int(bits & LUA_NANTAG_DECODE_MASK);
+    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : (bits >= LUA_NANTAG_FAST_UDATA_BASE ? int(LUA_TUSERDATA) : int(bits & LUA_NANTAG_DECODE_MASK));
 #else
-    return int(bits & LUA_NANTAG_DECODE_MASK);
+    return bits >= LUA_NANTAG_FAST_UDATA_BASE ? int(LUA_TUSERDATA) : int(bits & LUA_NANTAG_DECODE_MASK);
 #endif
 }
 
@@ -127,6 +130,8 @@ struct NaNTag
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_FALSE;
         if (tag == LUA_TFUNCTION)
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_LCLOSURE;
+        if (tag == LUA_TUSERDATA)
+            return bits == LUA_NANTAG_USERDATA || bits >= LUA_NANTAG_FAST_UDATA_BASE;
         return bits == luai_encodenantag(tag);
     }
 
@@ -251,6 +256,10 @@ inline bool luai_sametype(const TValue* a, const TValue* b)
 
 #define l_isfalse(o) (uint32_t((o)->tt.bits - LUA_NANTAG_BASE) <= 1u)
 
+#define ttisfastuserdata(o) ((o)->tt.bits >= LUA_NANTAG_FAST_UDATA_BASE)
+#define fastuserdatatag(o) check_exp(ttisfastuserdata(o), int((o)->tt.bits & (LUA_NANTAG_FAST_UDATA_COUNT - 1u)))
+#define userdatatag(o) (ttisfastuserdata(o) ? fastuserdatatag(o) : int(uvalue(o)->tag))
+
 #define lightuserdatatag(o) check_exp(ttislightuserdata(o), (o)->extra)
 
 // Internal tags used by the VM
@@ -329,11 +338,15 @@ inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
         checkliveness(L->global, i_o); \
     }
 
+struct Udata;
+inline uint32_t luai_udatanantag(const Udata* u);
+
 #define setuvalue(L, obj, x) \
     { \
         TValue* i_o = (obj); \
-        i_o->value.gc = cast_to(GCObject*, (x)); \
-        i_o->tt = LUA_TUSERDATA; \
+        Udata* i_u = (x); \
+        i_o->value.gc = cast_to(GCObject*, i_u); \
+        i_o->tt.bits = luai_udatanantag(i_u); \
         checkliveness(L->global, i_o); \
     }
 
@@ -479,6 +492,16 @@ typedef struct Udata
     // while the alignment is only 8 here, for sizes starting at 16 bytes, 16 byte alignment is provided
     alignas(8) char data[1];
 } Udata;
+
+// Udata-only metadata bit stored in the upper unused bits of Udata::marked
+// (GC only uses bits 0..3: WHITE0BIT, WHITE1BIT, BLACKBIT, FIXEDBIT).
+#define UDATA_FAST_TAG_BIT 4
+#define UDATA_FAST_TAG_MASK (1u << UDATA_FAST_TAG_BIT)
+
+inline uint32_t luai_udatanantag(const Udata* u)
+{
+    return (u->marked & UDATA_FAST_TAG_MASK) ? (LUA_NANTAG_FAST_UDATA_BASE | uint32_t(u->tag)) : LUA_NANTAG_USERDATA;
+}
 
 typedef struct LuauBuffer
 {
@@ -810,6 +833,8 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
                 i_bits |= LUA_NANTAG_SUB_BIT; \
             else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
                 i_bits |= LUA_NANTAG_SUB_BIT; \
+            else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \
+                i_bits = luai_udatanantag(&n_->key.value.gc->u); \
             i_o->tt.bits = i_bits; \
         } \
         checkliveness(L->global, i_o); \
@@ -838,6 +863,8 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
             i_bits |= LUA_NANTAG_SUB_BIT; \
         else if (LUAU_UNLIKELY(i_tt == LUA_TFUNCTION && n_->key.value.gc->cl.isC != 0)) \
             i_bits |= LUA_NANTAG_SUB_BIT; \
+        else if (LUAU_UNLIKELY(i_tt == LUA_TUSERDATA)) \
+            i_bits = luai_udatanantag(&n_->key.value.gc->u); \
         i_o->tt.bits = i_bits; \
         checkliveness(L->global, i_o); \
     }

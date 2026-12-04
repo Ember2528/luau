@@ -107,6 +107,14 @@ static LuauBytecodeType getRecordedVmRegType(IrBuilder& build, uint8_t bcType, i
 
 static void checkUserdataWithFeedback(IrBuilder& build, const BytecodeUserdataFeedback& feedback, IrOp fallback, int pcpos)
 {
+    if (unsigned(feedback.tag) < LUA_UTAG_FAST_LIMIT && (build.function.envInfo.udataImmutableMask & (1u << feedback.tag)) != 0)
+    {
+        build.inst(IrCmd::CHECK_FAST_UDATA_TAG, build.vmReg(feedback.reg), build.constInt(feedback.tag), fallback);
+        recordFallbackTagMismatch(build, fallback, build.vmReg(feedback.reg), pcpos, LUA_TUSERDATA);
+        recordFallbackUserdataTag(build, fallback, build.vmReg(feedback.reg), pcpos);
+        return;
+    }
+
     build.loadAndCheckTag(build.vmReg(feedback.reg), LUA_TUSERDATA, fallback);
     recordFallbackTagMismatch(build, fallback, build.vmReg(feedback.reg), pcpos, LUA_TUSERDATA);
 

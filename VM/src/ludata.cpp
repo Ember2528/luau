@@ -17,6 +17,13 @@ Udata* luaU_newudata(lua_State* L, size_t s, int tag)
     u->metatable = NULL;
     LUAU_ASSERT(tag >= 0 && tag <= 255);
     u->tag = uint8_t(tag);
+    if (unsigned(tag) < LUA_UTAG_FAST_LIMIT)
+    {
+        uint32_t bit = 1u << tag;
+        L->global->udataallocatedmask |= bit;
+        if (L->global->udataimmutablemask & bit)
+            u->marked |= UDATA_FAST_TAG_MASK;
+    }
     return u;
 }
 

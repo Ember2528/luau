@@ -1853,6 +1853,101 @@ void optimizeTagTruthiness(IrFunction& function)
     }
 }
 
+// When immutable userdata tags (0..31) are registered, fuse:
+// 1. CHECK_TAG(LOAD_TAG(r), LUA_TUSERDATA, fail) + CHECK_USERDATA_TAG(LOAD_POINTER(r), k, fail) -> CHECK_FAST_UDATA_TAG(r, k, fail)
+// 2. STORE_POINTER(dst, NEW_USERDATA(..., k)) + STORE_TAG(dst, LUA_TUSERDATA) -> STORE_SPLIT_TVALUE(dst, LUA_TUSERDATA, newUdata)
+void optimizeFastUdataOps(IrFunction& function)
+{
+    uint32_t immMask = function.envInfo.udataImmutableMask;
+    if (immMask == 0)
+        return;
+
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if (isPseudo(inst.cmd))
+                continue;
+
+            if (inst.cmd == IrCmd::CHECK_USERDATA_TAG && OP_A(inst).kind == IrOpKind::Inst && OP_B(inst).kind == IrOpKind::Constant)
+            {
+                int utag = function.intOp(OP_B(inst));
+                if (unsigned(utag) < LUA_UTAG_FAST_LIMIT && (immMask & (1u << utag)) != 0)
+                {
+                    IrInst& ptrInst = function.instOp(OP_A(inst));
+                    if (ptrInst.cmd == IrCmd::LOAD_POINTER && OP_A(ptrInst).kind == IrOpKind::VmReg)
+                    {
+                        IrOp reg = OP_A(ptrInst);
+                        IrOp fail = OP_C(inst);
+                        uint32_t checkTagIdx = kInvalidInstIdx;
+                        bool safe = true;
+
+                        for (uint32_t j = index; j > block.start;)
+                        {
+                            --j;
+                            IrInst& prev = function.instructions[j];
+                            if (isPseudo(prev.cmd))
+                                continue;
+                            if (prev.cmd == IrCmd::CHECK_TAG && OP_A(prev).kind == IrOpKind::Inst && OP_B(prev).kind == IrOpKind::Constant &&
+                                function.tagOp(OP_B(prev)) == LUA_TUSERDATA && OP_C(prev) == fail)
+                            {
+                                IrInst& tagLoad = function.instOp(OP_A(prev));
+                                if (tagLoad.cmd == IrCmd::LOAD_TAG && OP_A(tagLoad) == reg && OP_A(inst).index > j)
+                                {
+                                    checkTagIdx = j;
+                                    break;
+                                }
+                            }
+                            if (hasSideEffects(prev.cmd) || prev.cmd == IrCmd::CMP_ANY)
+                            {
+                                safe = false;
+                                break;
+                            }
+                        }
+
+                        if (safe && checkTagIdx != kInvalidInstIdx)
+                        {
+                            replace(function, block, checkTagIdx, IrInst{IrCmd::CHECK_FAST_UDATA_TAG, {reg, OP_B(inst), fail}});
+                            kill(function, inst);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if (inst.cmd == IrCmd::STORE_TAG && OP_B(inst).kind == IrOpKind::Constant && function.tagOp(OP_B(inst)) == LUA_TUSERDATA)
+            {
+                IrOp dst = OP_A(inst);
+                uint32_t storePtrIdx = kInvalidInstIdx;
+                for (uint32_t j = index; j > block.start;)
+                {
+                    --j;
+                    IrInst& prev = function.instructions[j];
+                    if (isPseudo(prev.cmd))
+                        continue;
+                    if (prev.cmd == IrCmd::STORE_POINTER && OP_A(prev) == dst && OP_B(prev).kind == IrOpKind::Inst &&
+                        function.instOp(OP_B(prev)).cmd == IrCmd::NEW_USERDATA)
+                    {
+                        storePtrIdx = j;
+                    }
+                    break;
+                }
+
+                if (storePtrIdx != kInvalidInstIdx)
+                {
+                    IrOp ptrOp = OP_B(function.instructions[storePtrIdx]);
+                    replace(function, block, index, IrInst{IrCmd::STORE_SPLIT_TVALUE, {dst, OP_B(inst), ptrOp}});
+                    kill(function, function.instructions[storePtrIdx]);
+                }
+            }
+        }
+    }
+}
+
 // Mandatory pre-lowering security verifier (always enforced in Debug and Release):
 // Under 16-byte NaN-tagging, every SSA value stored as a 16-byte TValue (STORE_TVALUE,
 // SET_UPVALUE) or inspected as a tagged TValue (SELECT_IF_TRUTHY) must come from a closed
@@ -1940,6 +2035,15 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 // Inline float STORE_VECTOR is invalid when LUA_TVECTOR is a heap GC LuauVector*
                 return false;
 #endif
+            case IrCmd::CHECK_FAST_UDATA_TAG:
+            {
+                if (OP_A(inst).kind != IrOpKind::VmReg || OP_B(inst).kind != IrOpKind::Constant)
+                    return false;
+                const IrConst& c = function.constOp(OP_B(inst));
+                if (c.kind != IrConstKind::Int || unsigned(c.valueInt) >= LUA_UTAG_FAST_LIMIT)
+                    return false;
+                break;
+            }
             default:
                 break;
             }

@@ -43,6 +43,16 @@ static_assert(
     luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
     "Split closure NaNTags must decode to LUA_TFUNCTION"
 );
+static_assert(
+    LUA_NANTAG_FAST_UDATA_BASE == 0xffffffe0u && LUA_NANTAG_FAST_UDATA_COUNT == LUA_UTAG_FAST_LIMIT,
+    "Fast immutable Udata NaNTag range must occupy 0xffffffe0..0xffffffff"
+);
+static_assert(LUA_NANTAG_FAST_UDATA_BASE >= LUA_NANTAG_COLLECTABLE_MIN, "Fast Udata NaNTags must remain collectable");
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FAST_UDATA_BASE) == LUA_TUSERDATA &&
+        luai_decodenantag(LUA_NANTAG_FAST_UDATA_BASE | (LUA_NANTAG_FAST_UDATA_COUNT - 1u)) == LUA_TUSERDATA,
+    "Fast Udata NaNTags must decode to LUA_TUSERDATA"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),

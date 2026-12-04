@@ -22,6 +22,24 @@ namespace CodeGen
 namespace A64
 {
 
+static uint32_t tryGetStaticUdataTagBits(IrFunction& function, IrOp ptrOp)
+{
+    if (function.envInfo.udataImmutableMask == 0)
+        return LUA_NANTAG_USERDATA;
+    if (ptrOp.kind == IrOpKind::Inst)
+    {
+        IrInst& ptrInst = function.instOp(ptrOp);
+        if (ptrInst.cmd == IrCmd::NEW_USERDATA)
+        {
+            int utag = function.intOp(OP_B(ptrInst));
+            if (unsigned(utag) < LUA_UTAG_FAST_LIMIT && (function.envInfo.udataImmutableMask & (1u << utag)) != 0)
+                return LUA_NANTAG_FAST_UDATA_BASE | uint32_t(utag);
+            return LUA_NANTAG_USERDATA;
+        }
+    }
+    return 0u;
+}
+
 inline ConditionA64 getConditionFP(IrCondition cond)
 {
     switch (cond)
@@ -530,6 +548,16 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.str(temp, tempAddr(OP_A(inst), offsetof(TValue, tt)));
             break;
         }
+        if (tag == LUA_TUSERDATA && function.envInfo.udataImmutableMask != 0)
+        {
+            RegisterA64 ptr = regs.allocTemp(KindA64::x);
+            RegisterA64 tagX = regs.allocTemp(KindA64::x);
+            RegisterA64 tmpW = regs.allocTemp(KindA64::w);
+            build.ldr(ptr, tempAddr(OP_A(inst), offsetof(TValue, value)));
+            emitLoadUdataTag64A64(build, tagX, tmpW, ptr);
+            build.str(tagX, tempAddr(OP_A(inst), kTagLoadOffset));
+            break;
+        }
         RegisterA64 temp = regs.allocTemp(KindA64::x);
         emitStoreTagImmA64(build, temp, tempAddr(OP_A(inst), kTagLoadOffset), tag);
         break;
@@ -663,7 +691,29 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else if (isGCO(tagOp(OP_B(inst))))
         {
-            emitStoreTagImmA64(build, temptX, tagAddr, tagOp(OP_B(inst)));
+            if (tagOp(OP_B(inst)) == LUA_TUSERDATA)
+            {
+                uint32_t staticBits = tryGetStaticUdataTagBits(function, OP_C(inst));
+                if (staticBits >= LUA_NANTAG_FAST_UDATA_BASE)
+                {
+                    emitLoadFastUdataTagImm64A64(build, temptX, int(staticBits & (LUA_NANTAG_FAST_UDATA_COUNT - 1u)));
+                    build.str(temptX, tagAddr);
+                }
+                else if (staticBits != 0)
+                {
+                    emitStoreTagImmA64(build, temptX, tagAddr, LUA_TUSERDATA);
+                }
+                else
+                {
+                    RegisterA64 tmpW = regs.allocTemp(KindA64::w);
+                    emitLoadUdataTag64A64(build, temptX, tmpW, regOp(OP_C(inst)));
+                    build.str(temptX, tagAddr);
+                }
+            }
+            else
+            {
+                emitStoreTagImmA64(build, temptX, tagAddr, tagOp(OP_B(inst)));
+            }
             build.str(regOp(OP_C(inst)), addr);
         }
         else
@@ -1466,22 +1516,26 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitLoadTagA64(build, tempbX, tempAddr(OP_B(inst), kTagLoadOffset));
             build.cmp(tempa, tempb);
 
-#if LUA_VECTOR_DOUBLE == 0
             Label doCall;
             build.b(ConditionA64::Equal, doCall);
 
+#if LUA_VECTOR_DOUBLE == 0
+            Label checkUdata;
             // Two vectors with different w lanes have different raw tt words and still need luaV_equalval (e.g. +0.0 vs -0.0).
             emitTestVectorTagA64(build, tempa);
-            build.b(ConditionA64::CarrySet, skip);
+            build.b(ConditionA64::CarrySet, checkUdata);
 
             emitTestVectorTagA64(build, tempb);
-            build.b(ConditionA64::CarrySet, skip);
+            build.b(ConditionA64::CarryClear, doCall);
+            build.b(skip);
+
+            build.setLabel(checkUdata);
+#endif
+            // Two userdata values with distinct fast/generic tags may still share a metatable with __eq.
+            emitJumpIfNotUdataTagA64(build, tempa, skip);
+            emitJumpIfNotUdataTagA64(build, tempb, skip);
 
             build.setLabel(doCall);
-#else
-            // If the tags are not equal, skip the call and set result to 0
-            build.b(ConditionA64::NotEqual, skip);
-#endif
         }
 
         // We have reserved the result register, so we can free it now so it is not recorded in the spill sequence
@@ -1586,6 +1640,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             {
                 emitTestFuncTagA64(build, inst.regA64, r);
                 build.cset(inst.regA64, getConditionInt(cond));
+            }
+            else if (ctag == LUA_TUSERDATA)
+            {
+                RegisterA64 tmp = regs.allocTemp(KindA64::w);
+                emitCmpUdataTagA64(build, inst.regA64, tmp, r, cond == IrCondition::Equal);
             }
             else
             {
@@ -1825,6 +1884,19 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 RegisterA64 tmp = regs.allocTemp(KindA64::w);
                 emitTestFuncTagA64(build, tmp, r);
                 emitBranch(ConditionA64::Equal, ConditionA64::NotEqual);
+            }
+            else if (ctag == LUA_TUSERDATA)
+            {
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfUdataTagA64(build, r, labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotUdataTagA64(build, r, labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
             }
             else
             {
@@ -2641,6 +2713,10 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitTestFuncTagA64(build, tmp, regOp(OP_A(inst)));
             build.b(ConditionA64::NotEqual, fail);
         }
+        else if (ctag == LUA_TUSERDATA)
+        {
+            emitJumpIfNotUdataTagA64(build, regOp(OP_A(inst)), fail);
+        }
         else
         {
             emitCompareTagA64(build, regOp(OP_A(inst)), ctag);
@@ -2938,6 +3014,21 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         finalizeTargetLabel(OP_C(inst), index, fresh);
         break;
     }
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    {
+        int tag = intOp(OP_B(inst));
+        CODEGEN_ASSERT(unsigned(tag) < LUA_UTAG_FAST_LIMIT);
+
+        Label fresh; // used when guard aborts execution or jumps to a VM exit
+        Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+        RegisterA64 tempX = regs.allocTemp(KindA64::x);
+        RegisterA64 tempW = castReg(KindA64::w, tempX);
+        emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
+        build.cmn(tempW, uint16_t(0u - (LUA_NANTAG_FAST_UDATA_BASE | uint32_t(tag))));
+        build.b(ConditionA64::NotEqual, fail);
+        finalizeTargetLabel(OP_C(inst), index, fresh);
+        break;
+    }
     case IrCmd::CHECK_CMP_NUM:
     {
         IrCondition cond = conditionOp(OP_C(inst));
@@ -3093,10 +3184,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 build.str(temp2, mem(slot, 0));
 
                 // Record the tag in the tag mask
+                RegisterA64 temp3 = regs.allocTemp(KindA64::w);
                 build.ldr(temp1, mem(rBase, vmReg * sizeof(TValue) + offsetof(TValue, tt)));
-                emitDecodeTagA64(build, temp1, temp2, temp1);
+                emitDecodeTagA64(build, temp3, temp2, temp1);
                 build.mov(temp2, 1);
-                build.lsl(temp2, temp2, temp1);
+                build.lsl(temp2, temp2, temp3);
                 build.ldr(temp1, mem(slot, 4));
                 build.orr(temp1, temp1, temp2);
                 build.str(temp1, mem(slot, 4));
@@ -3111,8 +3203,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 // Make sure it's actually a userdata type and count a hit if it is
                 Label skip, compare;
                 build.ldr(temp1, mem(rBase, vmReg * sizeof(TValue) + offsetof(TValue, tt)));
-                emitCompareTagA64(build, temp1, LUA_TUSERDATA);
-                build.b(ConditionA64::NotEqual, skip);
+                emitJumpIfNotUdataTagA64(build, temp1, skip);
 
                 // Increment (32 bit)
                 build.ldr(temp2, mem(slot, 0));
@@ -3964,16 +4055,10 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (OP_A(inst).kind == IrOpKind::Inst)
         {
-#if LUA_VECTOR_DOUBLE == 0
             RegisterA64 temp1 = regs.allocTemp(KindA64::w);
             RegisterA64 temp2 = regs.allocTemp(KindA64::w);
             emitDecodeTagA64(build, temp2, temp1, regOp(OP_A(inst)));
             build.add(inst.regA64, rGlobalState, temp2, 3); // implicit uxtw
-#else
-            RegisterA64 dstW = castReg(KindA64::w, inst.regA64);
-            build.ubfx(dstW, regOp(OP_A(inst)), 0, LUA_NANTAG_DECODE_BITS);
-            build.add(inst.regA64, rGlobalState, dstW, 3); // implicit uxtw
-#endif
         }
         else if (OP_A(inst).kind == IrOpKind::Constant)
             build.add(inst.regA64, rGlobalState, uint16_t(tagOp(OP_A(inst)) * 8));

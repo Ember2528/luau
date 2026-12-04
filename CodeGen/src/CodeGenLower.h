@@ -87,6 +87,7 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
 void optimizeInlineVectorTags(IrFunction& function);
 #endif
 void optimizeTagTruthiness(IrFunction& function);
+void optimizeFastUdataOps(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 
 template<typename AssemblyBuilder, typename IrLowering>
@@ -447,6 +448,7 @@ inline bool lowerFunction(
     optimizeInlineVectorTags(ir.function);
 #endif
     optimizeTagTruthiness(ir.function);
+    optimizeFastUdataOps(ir.function);
 
     markDeadStoresInBlockChains(ir);
 
