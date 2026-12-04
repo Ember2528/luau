@@ -1394,8 +1394,12 @@ reentry:
                 VM_CASE_INSTRUCTION insn = *pc++;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-                pc += l_isfalse(ra) ? 0 : LUAU_INSN_D(insn);
-                VM_ASSERT_PC(pc);
+                if (!l_isfalse(ra))
+                {
+                    pc += LUAU_INSN_D(insn);
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 VM_NEXT();
             }
 
@@ -1404,8 +1408,12 @@ reentry:
                 VM_CASE_INSTRUCTION insn = *pc++;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-                pc += l_isfalse(ra) ? LUAU_INSN_D(insn) : 0;
-                VM_ASSERT_PC(pc);
+                if (l_isfalse(ra))
+                {
+                    pc += LUAU_INSN_D(insn);
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 VM_NEXT();
             }
 

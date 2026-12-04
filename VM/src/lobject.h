@@ -117,7 +117,13 @@ struct NaNTag
 
     operator int() const
     {
-        return luai_decodenantag(bits);
+#if LUA_VECTOR_DOUBLE == 0
+        if (bits < LUA_NANTAG_BASE)
+            return int(LUA_TVECTOR);
+#endif
+        if (LUAU_UNLIKELY(bits & LUA_NANTAG_EXT_BIT))
+            return (bits & LUA_NANTAG_GC_BIT) ? int(LUA_TUSERDATA) : int(LUA_TLIGHTUSERDATA);
+        return int(bits & LUA_NANTAG_DECODE_MASK);
     }
 
     NaNTag& operator=(int tag)

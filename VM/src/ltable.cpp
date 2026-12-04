@@ -622,10 +622,11 @@ static void setnodevector(lua_State* L, LuaTable* t, int size)
     luai_setveckeysidecar(t, false);
 }
 
-static TValue* reinsertkey(lua_State* L, LuaTable* t, const TValue* key, bool checkarraypart);
-static TValue* reinsertlud96key(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar);
+static TValue* reinsertnumkey(lua_State* L, LuaTable* t, double n);
+static TValue* reinsertoldkey(lua_State* L, LuaTable* t, const LuaNode* old);
+static LUAU_NOINLINE TValue* reinsertlud96key(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar);
 #if LUA_VECTOR_DOUBLE == 0
-static TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar);
+static LUAU_NOINLINE TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar);
 #endif
 
 static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize, bool wantsidecar = false)
@@ -744,10 +745,8 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize, bool wants
     {
         if (!ttisnil(&oldarray[i]))
         {
-            TValue ok;
-            setnvalue(&ok, cast_num(i + 1));
             // integer number keys from a shrinking slice cannot get into the new array part
-            setobjt2t(L, reinsertkey(L, t, &ok, false), &oldarray[i]);
+            setobjt2t(L, reinsertnumkey(L, t, cast_num(i + 1)), &oldarray[i]);
         }
     }
 
@@ -758,21 +757,19 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize, bool wants
         if (!ttisnil(gval(old)))
         {
 #if LUA_VECTOR_DOUBLE == 0
-            if (old->key.tt == LUA_TVECTOR)
+            if (LUAU_UNLIKELY(old->key.tt == LUA_TVECTOR))
             {
                 // Migrate vector keys in the sidecar with zero allocation and cached hash reuse.
                 setobjt2t(L, reinsertvectorkey(L, t, old, destsidecar), gval(old));
                 continue;
             }
 #endif
-            if (issidecarludkey(&old->key))
+            if (LUAU_UNLIKELY(issidecarludkey(&old->key)))
             {
                 setobjt2t(L, reinsertlud96key(L, t, old, destsidecar), gval(old));
                 continue;
             }
-            TValue ok;
-            getnodekey(L, &ok, old);
-            setobjt2t(L, reinsertkey(L, t, &ok, true), gval(old));
+            setobjt2t(L, reinsertoldkey(L, t, old), gval(old));
         }
     }
 
@@ -1146,7 +1143,27 @@ static LUAU_NOINLINE TValue* newkeytagged(lua_State* L, LuaTable* t, const TValu
         mp = newcollidingkey(L, t, mp, n);
     }
 
-    setnodekey(L, mp, key);
+    if (Tag == LUA_TLIGHTUSERDATA)
+    {
+        LUAU_ASSERT(!luai_needslud96sidecar(key));
+        mp->key.value = key->value;
+        mp->key.extra = lightuserdatatag(key);
+        mp->key.tt = LUA_TLIGHTUSERDATA;
+    }
+    else if (Tag != LUA_TGCO)
+    {
+        mp->key.value = key->value;
+        mp->key.extra = 0;
+        mp->key.tt = unsigned(Tag) & 0x0fu;
+        checkliveness(L->global, key);
+    }
+    else
+    {
+        mp->key.value = key->value;
+        mp->key.extra = 0;
+        mp->key.tt = unsigned(int(key->tt));
+        checkliveness(L->global, key);
+    }
 
     if (Tag >= LUA_TSTRING || Tag == LUA_TGCO)
         luaC_barriert(L, t, key);
@@ -1155,31 +1172,49 @@ static LUAU_NOINLINE TValue* newkeytagged(lua_State* L, LuaTable* t, const TValu
     return gval(mp);
 }
 
-// for the table rehash path, we cannot trigger nested reshashing
-static TValue* reinsertkey(lua_State* L, LuaTable* t, const TValue* key, bool checkarraypart)
+// for the table rehash path, we cannot trigger nested rehashing
+static TValue* reinsertnumkey(lua_State* L, LuaTable* t, double n)
 {
-    if (checkarraypart && ttisnumber(key))
-    {
-        int k;
-        double n = nvalue(key);
-        luai_num2int(k, n);
-        if (luai_numeq(cast_num(k), n) && unsigned(k) - 1 < unsigned(t->sizearray))
-            return &t->array[k - 1];
-    }
-
-    LuaNode* mp = mainposition(t, key);
+    LuaNode* mp = hashnum(t, n);
 
     if (!ttisnil(gval(mp)) || mp == dummynode)
         mp = newcollidingkey(L, t, mp, getfreepos(t));
 
-    setnodekey(L, mp, key);
-    luaC_barriert(L, t, key);
+    mp->key.value.n = n;
+    mp->key.extra = 0;
+    mp->key.tt = LUA_TNUMBER;
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
+static TValue* reinsertoldkey(lua_State* L, LuaTable* t, const LuaNode* old)
+{
+    const TKey* k = &old->key;
+    if (k->tt == LUA_TNUMBER)
+    {
+        int ik;
+        double n = nvalue(k);
+        luai_num2int(ik, n);
+        if (luai_numeq(cast_num(ik), n) && unsigned(ik) - 1 < unsigned(t->sizearray))
+            return &t->array[ik - 1];
+    }
+
+    LuaNode* mp = mainpositionkey(t, old);
+
+    if (!ttisnil(gval(mp)) || mp == dummynode)
+        mp = newcollidingkey(L, t, mp, getfreepos(t));
+
+    mp->key.value = k->value;
+    mp->key.extra = k->extra;
+    mp->key.tt = k->tt;
+    checkliveness(L->global, k);
+    luaC_barriert(L, t, k);
     LUAU_ASSERT(ttisnil(gval(mp)));
     return gval(mp);
 }
 
 #if LUA_VECTOR_DOUBLE == 0
-static TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar)
+static LUAU_NOINLINE TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar)
 {
     LUAU_ASSERT(old->key.tt == LUA_TVECTOR && t->node != dummynode && destsidecar != nullptr);
     uint32_t h = uint32_t(old->key.extra);
@@ -1193,7 +1228,7 @@ static TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, 
 }
 #endif
 
-static TValue* reinsertlud96key(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar)
+static LUAU_NOINLINE TValue* reinsertlud96key(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar)
 {
     LUAU_ASSERT(issidecarludkey(&old->key) && t->node != dummynode && destsidecar != nullptr);
     const TValue* sv = static_cast<const TValue*>(old->key.value.p);
@@ -1267,7 +1302,7 @@ const TValue* luaH_getp(LuaTable* t, void* key, int tag)
     return luaO_nilobject;
 }
 
-static const TValue* luaH_getp96(LuaTable* t, const TValue* key)
+static LUAU_NOINLINE const TValue* luaH_getp96(LuaTable* t, const TValue* key)
 {
     uint64_t lo = luai_ludlo64(key);
     LuaNode* n = hashpointer96(t, lo, uint32_t(key->extra));
