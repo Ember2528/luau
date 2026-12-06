@@ -4764,6 +4764,250 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         break;
     }
 
+    case IrCmd::JUMP_IF_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        static_assert(MARK_VEC_DENSE_ARRAY == (1u << 7), "A64 tbnz/tbz expects MARK_VEC_DENSE_ARRAY at bit 7");
+        RegisterA64 tmp = regs.allocTemp(KindA64::w);
+        build.ldrb(tmp, mem(regOp(OP_A(inst)), int32_t(offsetof(LuaTable, marked))));
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.tbnz(tmp, 7, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.tbz(tmp, 7, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+#else
+        CODEGEN_ASSERT(!"JUMP_IF_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
+
+    case IrCmd::GET_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        static_assert(MARK_VEC_DENSE_ARRAY == (1u << 7), "A64 tbz expects MARK_VEC_DENSE_ARRAY at bit 7");
+        static_assert(((DENSE_DOUBLE_HOLE_BITS >> 16) & 0xffffffffULL) == 0, "A64 hole bits must fit in two movz/movk chunks");
+        Label& fail = labelOp(OP_D(inst));
+        int ra = vmRegOp(OP_C(inst));
+        bool hasConstIdx = OP_B(inst).kind == IrOpKind::Constant;
+        int constIdx = hasConstIdx ? intOp(OP_B(inst)) : 0;
+
+        if (hasConstIdx && constIdx < 0)
+        {
+            build.b(fail);
+            break;
+        }
+
+        RegisterA64 table = regOp(OP_A(inst));
+        RegisterA64 idxReg = hasConstIdx ? noreg : regOp(OP_B(inst));
+        RegisterA64 tmp1 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp2 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp3 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp1W = castReg(KindA64::w, tmp1);
+        RegisterA64 tmp2W = castReg(KindA64::w, tmp2);
+        RegisterA64 tmp3W = castReg(KindA64::w, tmp3);
+
+        build.ldrb(tmp1W, mem(table, int32_t(offsetof(LuaTable, marked))));
+        build.tbz(tmp1W, 7, fail);
+
+        build.ldr(tmp1, mem(table, int32_t(offsetof(LuaTable, array))));
+        build.ldr(tmp2W, mem(tmp1, int32_t(offsetof(DenseVecArrayHeader, capacity))));
+        if (hasConstIdx)
+        {
+            if (size_t(constIdx) <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.cmp(tmp2W, uint16_t(constIdx));
+            }
+            else
+            {
+                build.mov(tmp3W, constIdx);
+                build.cmp(tmp2W, tmp3W);
+            }
+        }
+        else
+        {
+            build.cmp(tmp2W, idxReg);
+        }
+        build.b(ConditionA64::UnsignedLessEqual, fail);
+
+        if (hasConstIdx)
+        {
+            size_t disp = sizeof(DenseVecArrayHeader) + size_t(constIdx) * sizeof(DoubleVectorLanes);
+            if (disp <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.add(tmp1, tmp1, uint16_t(disp));
+            }
+            else if (disp <= size_t(INT32_MAX))
+            {
+                build.mov(tmp2, int(disp));
+                build.add(tmp1, tmp1, tmp2);
+            }
+            else
+            {
+                build.add(tmp1, tmp1, uint16_t(sizeof(DenseVecArrayHeader)));
+                build.mov(tmp2W, constIdx);
+                build.add(tmp1, tmp1, tmp2, 5);
+            }
+        }
+        else
+        {
+            build.add(tmp1, tmp1, uint16_t(sizeof(DenseVecArrayHeader)));
+            build.mov(tmp2W, idxReg);
+            build.add(tmp1, tmp1, tmp2, 5);
+        }
+
+        build.ldr(tmp2, mem(tmp1, 0));
+        build.movz(tmp3, uint16_t(DENSE_DOUBLE_HOLE_BITS & 0xffffu), 0);
+        build.movk(tmp3, uint16_t((DENSE_DOUBLE_HOLE_BITS >> 48) & 0xffffu), 48);
+        build.cmp(tmp2, tmp3);
+        build.b(ConditionA64::Equal, fail);
+
+        Label needAlloc, doCopy;
+        emitLoadTagA64(build, tmp3, mem(rBase, ra * int(sizeof(TValue)) + kTagLoadOffset));
+        emitCompareTagA64(build, tmp3W, LUA_TVECTOR);
+        build.b(ConditionA64::NotEqual, needAlloc);
+
+        build.ldr(tmp2, mem(rBase, ra * int(sizeof(TValue)) + int(offsetof(TValue, value))));
+        build.b(doCopy);
+
+        build.setLabel(needAlloc);
+        build.ldr(tmp2, mem(rState, int32_t(offsetof(lua_State, stacklanes))));
+
+        ColdVecStub stub;
+        stub.kind = ColdVecStubKind::EnsureStackLanes;
+        stub.outReg = tmp2;
+        snapshotColdRegs(stub.liveGprMask, stub.liveSimdMask, tmp2, tmp3);
+        build.cbz(tmp2, stub.self);
+        stub.resume = build.setLabel();
+        coldVecStubs.push_back(stub);
+
+        build.ldr(tmp3, mem(rState, int32_t(offsetof(lua_State, stack))));
+        build.sub(tmp3, rBase, tmp3);
+        if (ra != 0)
+            build.add(tmp3, tmp3, uint16_t(ra * sizeof(TValue)));
+        build.add(tmp2, tmp2, tmp3, 1);
+        build.str(tmp2, mem(rBase, ra * int(sizeof(TValue)) + int(offsetof(TValue, value))));
+        emitStoreTagImmA64(build, tmp3, mem(rBase, ra * int(sizeof(TValue)) + kTagLoadOffset), LUA_TVECTOR);
+
+        build.setLabel(doCopy);
+        RegisterA64 qtmp = regs.allocTemp(KindA64::q);
+        build.ldr(qtmp, mem(tmp1, 0));
+        build.str(qtmp, mem(tmp2, 0));
+        build.ldr(qtmp, mem(tmp1, 16));
+        build.str(qtmp, mem(tmp2, 16));
+#else
+        CODEGEN_ASSERT(!"GET_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
+
+    case IrCmd::SET_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        static_assert(MARK_VEC_DENSE_ARRAY == (1u << 7), "A64 tbz expects MARK_VEC_DENSE_ARRAY at bit 7");
+        static_assert(((DENSE_DOUBLE_HOLE_BITS >> 16) & 0xffffffffULL) == 0, "A64 hole bits must fit in two movz/movk chunks");
+        Label& fail = labelOp(OP_D(inst));
+        int ra = vmRegOp(OP_C(inst));
+        bool hasConstIdx = OP_B(inst).kind == IrOpKind::Constant;
+        int constIdx = hasConstIdx ? intOp(OP_B(inst)) : 0;
+
+        if (hasConstIdx && constIdx < 0)
+        {
+            build.b(fail);
+            break;
+        }
+
+        RegisterA64 table = regOp(OP_A(inst));
+        RegisterA64 idxReg = hasConstIdx ? noreg : regOp(OP_B(inst));
+        RegisterA64 tmp1 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp2 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp3 = regs.allocTemp(KindA64::x);
+        RegisterA64 tmp1W = castReg(KindA64::w, tmp1);
+        RegisterA64 tmp3W = castReg(KindA64::w, tmp3);
+
+        build.ldrb(tmp1W, mem(table, int32_t(offsetof(LuaTable, marked))));
+        build.tbz(tmp1W, 7, fail);
+
+        build.ldrb(tmp1W, mem(table, int32_t(offsetof(LuaTable, readonly))));
+        build.cbnz(tmp1W, fail);
+
+        build.ldr(tmp1, mem(table, int32_t(offsetof(LuaTable, metatable))));
+        build.cbnz(tmp1, fail);
+
+        emitLoadTagA64(build, tmp1, mem(rBase, ra * int(sizeof(TValue)) + kTagLoadOffset));
+        emitCompareTagA64(build, tmp1W, LUA_TVECTOR);
+        build.b(ConditionA64::NotEqual, fail);
+
+        build.ldr(tmp2, mem(rBase, ra * int(sizeof(TValue)) + int(offsetof(TValue, value))));
+        build.ldr(tmp1, mem(tmp2, 0));
+        build.movz(tmp3, uint16_t(DENSE_DOUBLE_HOLE_BITS & 0xffffu), 0);
+        build.movk(tmp3, uint16_t((DENSE_DOUBLE_HOLE_BITS >> 48) & 0xffffu), 48);
+        build.cmp(tmp1, tmp3);
+        build.b(ConditionA64::Equal, fail);
+
+        build.ldr(tmp1, mem(table, int32_t(offsetof(LuaTable, array))));
+        build.ldr(tmp3W, mem(tmp1, int32_t(offsetof(DenseVecArrayHeader, capacity))));
+        if (hasConstIdx)
+        {
+            if (size_t(constIdx) <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.cmp(tmp3W, uint16_t(constIdx));
+            }
+            else
+            {
+                RegisterA64 scratch = regs.allocTemp(KindA64::w);
+                build.mov(scratch, constIdx);
+                build.cmp(tmp3W, scratch);
+                regs.freeTemp(scratch);
+            }
+        }
+        else
+        {
+            build.cmp(tmp3W, idxReg);
+        }
+        build.b(ConditionA64::UnsignedLessEqual, fail);
+
+        if (hasConstIdx)
+        {
+            size_t disp = sizeof(DenseVecArrayHeader) + size_t(constIdx) * sizeof(DoubleVectorLanes);
+            if (disp <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.add(tmp1, tmp1, uint16_t(disp));
+            }
+            else if (disp <= size_t(INT32_MAX))
+            {
+                build.mov(tmp3, int(disp));
+                build.add(tmp1, tmp1, tmp3);
+            }
+            else
+            {
+                build.add(tmp1, tmp1, uint16_t(sizeof(DenseVecArrayHeader)));
+                build.mov(tmp3W, constIdx);
+                build.add(tmp1, tmp1, tmp3, 5);
+            }
+        }
+        else
+        {
+            build.add(tmp1, tmp1, uint16_t(sizeof(DenseVecArrayHeader)));
+            build.mov(tmp3W, idxReg);
+            build.add(tmp1, tmp1, tmp3, 5);
+        }
+
+        RegisterA64 qtmp = regs.allocTemp(KindA64::q);
+        build.ldr(qtmp, mem(tmp2, 0));
+        build.str(qtmp, mem(tmp1, 0));
+        build.ldr(qtmp, mem(tmp2, 16));
+        build.str(qtmp, mem(tmp1, 16));
+#else
+        CODEGEN_ASSERT(!"SET_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
+
     case IrCmd::FALLBACK_NEWCLASS:
         LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
         CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);

@@ -723,6 +723,20 @@ enum class IrCmd : uint8_t
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_ARRAY_SIZE,
 
+    // Fast path for reading from a homogeneous dense double-vector array into C (VmReg), jumping to D if not applicable/hole
+    // A: pointer (LuaTable)
+    // B: int (0-based index)
+    // C: Rn (target VM register)
+    // D: block (fallback)
+    GET_DENSE_VEC,
+
+    // Fast path for writing C (VmReg) into a homogeneous dense double-vector array, jumping to D if not applicable/non-vector/readonly
+    // A: pointer (LuaTable)
+    // B: int (0-based index)
+    // C: Rn (source VM register)
+    // D: block (fallback)
+    SET_DENSE_VEC,
+
     // Guard against cached table node slot not matching the actual table node slot for a key
     // A: pointer (LuaNode)
     // B: Kn
@@ -1155,6 +1169,12 @@ enum class IrCmd : uint8_t
     // C: block (if true)
     // D: block (if false)
     JUMP_CMP_PROTOID,
+
+    // Perform a conditional jump based on whether table uses a dense double-vector array
+    // A: pointer (LuaTable)
+    // B: block (if dense double-vector array)
+    // C: block (otherwise)
+    JUMP_IF_DENSE_VEC,
 
     // Class instructions: currently, unconditionally execute fallback functions
 

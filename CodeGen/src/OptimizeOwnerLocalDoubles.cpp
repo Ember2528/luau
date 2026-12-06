@@ -530,6 +530,10 @@ void optimizeOwnerLocalDoubles(IrFunction& function)
                     pushTargetEdge(OP_D(inst), (tag == LUA_TVECTOR) ? checkedReg : -1, kHintNonVec);
                     break;
                 }
+                case IrCmd::GET_DENSE_VEC:
+                    pushTargetEdge(OP_D(inst), -1, kHintUnknown);
+                    setRegHint(vmRegOp(OP_C(inst)), kHintVec);
+                    break;
                 default:
                 {
                     for (const IrOp& op : inst.ops)

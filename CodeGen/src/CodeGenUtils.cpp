@@ -84,8 +84,52 @@ static LUAU_NOINLINE bool forgLoopTableArrIterSlow(lua_State* L, TValue* ra, con
     return true;
 }
 
+static LUAU_NOINLINE bool forgLoopDenseVecIter(lua_State* L, LuaTable* h, int index, TValue* ra)
+{
+    const DoubleVectorLanes* lanes = luai_denseveclanes(h);
+    int cap = luai_denseveccap(h);
+
+    while (unsigned(index) < unsigned(cap))
+    {
+        if (!luai_isdensehole(&lanes[index]))
+        {
+            setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            setnvalue(ra + 3, double(index + 1));
+            luaV_copyvecptr2stack(L, ra + 4, lanes[index].v);
+            return true;
+        }
+
+        index++;
+    }
+
+    int sizenode = 1 << h->lsizenode;
+    while (unsigned(index - cap) < unsigned(sizenode))
+    {
+        LuaNode* n = &h->node[index - cap];
+
+        if (!ttisnil(gval(n)))
+        {
+            setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            uint32_t fastTag = luaO_keytt_fast_nantag[n->key.tt];
+            if (LUAU_UNLIKELY(fastTag == 0 || ((h->marked & MARK_VEC_TABLE_LANES) != 0 && ttisvector(gval(n)))))
+                return forgLoopNodeIterSlow(L, ra, n);
+            ra[3].value = n->key.value;
+            ra[3].tt.bits = fastTag;
+            setobj2s_novec(L, ra + 4, gval(n));
+            return true;
+        }
+
+        index++;
+    }
+
+    return false;
+}
+
 static LUAU_NOINLINE bool forgLoopNodeIterVec(lua_State* L, LuaTable* h, int index, TValue* ra)
 {
+    if (luai_isdensevecarray(h))
+        return forgLoopDenseVecIter(L, h, index, ra);
+
     int sizearray = h->sizearray;
     int sizenode = 1 << h->lsizenode;
 
@@ -114,6 +158,10 @@ static LUAU_NOINLINE bool forgLoopNodeIterVec(lua_State* L, LuaTable* h, int ind
 
 bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(h)))
+        return forgLoopDenseVecIter(L, h, index, ra);
+#endif
     int sizearray = h->sizearray;
 
     // first we advance index through the array portion
@@ -173,7 +221,7 @@ bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 bool forgLoopNodeIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 {
 #if LUA_VECTOR_DOUBLE == 1
-    if (LUAU_UNLIKELY((h->marked & MARK_VEC_TABLE_LANES) != 0))
+    if (LUAU_UNLIKELY((h->marked & (MARK_VEC_DENSE_ARRAY | MARK_VEC_TABLE_LANES)) != 0))
         return forgLoopNodeIterVec(L, h, index, ra);
 #endif
     int sizearray = h->sizearray;

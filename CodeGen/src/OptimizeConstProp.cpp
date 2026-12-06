@@ -3606,6 +3606,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::GET_TYPEOF:
     case IrCmd::FINDUPVAL:
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
         break;
 
     case IrCmd::DO_ARITH:
@@ -3627,6 +3628,12 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::SET_TABLE:
         state.invalidateUserCall();
+        break;
+    case IrCmd::GET_DENSE_VEC:
+        state.invalidate(OP_C(inst));
+        state.saveTag(OP_C(inst), LUA_TVECTOR);
+        break;
+    case IrCmd::SET_DENSE_VEC:
         break;
     case IrCmd::GET_CACHED_IMPORT:
         state.invalidate(OP_A(inst));

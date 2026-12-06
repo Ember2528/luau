@@ -300,6 +300,8 @@ const char* getCmdName(IrCmd cmd)
         return "JUMP_FORN_LOOP_COND";
     case IrCmd::JUMP_SLOT_MATCH:
         return "JUMP_SLOT_MATCH";
+    case IrCmd::JUMP_IF_DENSE_VEC:
+        return "JUMP_IF_DENSE_VEC";
     case IrCmd::TABLE_LEN:
         return "TABLE_LEN";
     case IrCmd::TABLE_SETNUM:
@@ -388,6 +390,10 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_YIELDABLE";
     case IrCmd::CHECK_ARRAY_SIZE:
         return "CHECK_ARRAY_SIZE";
+    case IrCmd::GET_DENSE_VEC:
+        return "GET_DENSE_VEC";
+    case IrCmd::SET_DENSE_VEC:
+        return "SET_DENSE_VEC";
     case IrCmd::CHECK_SLOT_MATCH:
         return "CHECK_SLOT_MATCH";
     case IrCmd::CHECK_NODE_NO_NEXT:

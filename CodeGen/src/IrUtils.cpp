@@ -347,6 +347,8 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_SAFE_ENV:
     case IrCmd::CHECK_YIELDABLE:
     case IrCmd::CHECK_ARRAY_SIZE:
+    case IrCmd::GET_DENSE_VEC:
+    case IrCmd::SET_DENSE_VEC:
     case IrCmd::CHECK_SLOT_MATCH:
     case IrCmd::CHECK_NODE_NO_NEXT:
     case IrCmd::CHECK_NODE_VALUE:
@@ -436,6 +438,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::BUFFER_READF32X4:
         return IrValueKind::Tvalue;
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
         return IrValueKind::None;
     case IrCmd::FALLBACK_NEWCLASS:
     case IrCmd::FALLBACK_NEWCLASSMEMBER:

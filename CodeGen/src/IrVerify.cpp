@@ -1148,6 +1148,10 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                                                 if (OP_A(m).kind == IrOpKind::VmReg && vmRegOp(OP_A(m)) == srcReg)
                                                     regMutated = true;
                                                 break;
+                                            case IrCmd::GET_DENSE_VEC:
+                                                if (OP_C(m).kind == IrOpKind::VmReg && vmRegOp(OP_C(m)) == srcReg)
+                                                    regMutated = true;
+                                                break;
                                             default:
                                                 if (isCallOrRegClobber(m.cmd))
                                                     regMutated = true;

@@ -4411,6 +4411,192 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpOrFallthrough(blockOp(OP_C(inst)), next);
         break;
     }
+    case IrCmd::JUMP_IF_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        build.test(byte[regOp(OP_A(inst)) + offsetof(LuaTable, marked)], MARK_VEC_DENSE_ARRAY);
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.jcc(ConditionX64::NotZero, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.jcc(ConditionX64::Zero, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+#else
+        CODEGEN_ASSERT(!"JUMP_IF_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
+    case IrCmd::GET_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        Label& fail = labelOp(OP_D(inst));
+        int ra = vmRegOp(OP_C(inst));
+        bool hasConstIdx = OP_B(inst).kind == IrOpKind::Constant;
+        int constIdx = hasConstIdx ? intOp(OP_B(inst)) : 0;
+
+        if (hasConstIdx && constIdx < 0)
+        {
+            build.jmp(fail);
+            break;
+        }
+
+        RegisterX64 table = regOp(OP_A(inst));
+        RegisterX64 idxReg = hasConstIdx ? noreg : regOp(OP_B(inst));
+        ScopedRegX64 tmp1{regs, SizeX64::qword};
+        ScopedRegX64 tmp2{regs, SizeX64::qword};
+
+        build.test(byte[table + offsetof(LuaTable, marked)], MARK_VEC_DENSE_ARRAY);
+        build.jcc(ConditionX64::Zero, fail);
+
+        build.mov(tmp1.reg, qword[table + offsetof(LuaTable, array)]);
+        if (hasConstIdx)
+            build.cmp(dword[tmp1.reg + offsetof(DenseVecArrayHeader, capacity)], constIdx);
+        else
+            build.cmp(dword[tmp1.reg + offsetof(DenseVecArrayHeader, capacity)], dwordReg(idxReg));
+        build.jcc(ConditionX64::BelowEqual, fail);
+
+        if (hasConstIdx)
+        {
+            size_t disp = sizeof(DenseVecArrayHeader) + size_t(constIdx) * sizeof(DoubleVectorLanes);
+            if (disp <= size_t(INT32_MAX))
+            {
+                build.add(tmp1.reg, int32_t(disp));
+            }
+            else
+            {
+                build.mov64(tmp2.reg, int64_t(disp));
+                build.add(tmp1.reg, tmp2.reg);
+            }
+        }
+        else
+        {
+            build.mov(dwordReg(tmp2.reg), dwordReg(idxReg));
+            build.shl(tmp2.reg, 5);
+            build.lea(tmp1.reg, addr[tmp1.reg + tmp2.reg + int32_t(sizeof(DenseVecArrayHeader))]);
+        }
+
+        build.mov64(tmp2.reg, int64_t(DENSE_DOUBLE_HOLE_BITS));
+        build.cmp(qword[tmp1.reg], tmp2.reg);
+        build.jcc(ConditionX64::Equal, fail);
+
+        Label needAlloc, doCopy;
+        build.cmp(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::NotEqual, needAlloc);
+
+        build.mov(tmp2.reg, luauRegValue(ra));
+        build.jmp(doCopy);
+
+        build.setLabel(needAlloc);
+        build.mov(tmp2.reg, qword[rState + offsetof(lua_State, stacklanes)]);
+        build.test(tmp2.reg, tmp2.reg);
+
+        ColdVecStub stub;
+        stub.kind = ColdVecStubKind::EnsureStackLanes;
+        stub.outReg = tmp2.reg;
+        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, tmp2.reg);
+        build.jcc(ConditionX64::Zero, stub.self);
+        stub.resume = build.setLabel();
+        coldVecStubs.push_back(stub);
+
+        if (ra != 0)
+            build.lea(tmp2.reg, addr[rBase + int32_t(ra * sizeof(TValue))]);
+        else
+            build.mov(tmp2.reg, rBase);
+        build.sub(tmp2.reg, qword[rState + offsetof(lua_State, stack)]);
+        build.shl(tmp2.reg, 1);
+        build.add(tmp2.reg, qword[rState + offsetof(lua_State, stacklanes)]);
+        build.mov(luauRegValue(ra), tmp2.reg);
+        build.mov(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+
+        build.setLabel(doCopy);
+        ScopedRegX64 xtmp{regs, SizeX64::xmmword};
+        build.vmovupd(xtmp.reg, xmmword[tmp1.reg + 0]);
+        build.vmovupd(xmmword[tmp2.reg + 0], xtmp.reg);
+        build.vmovupd(xtmp.reg, xmmword[tmp1.reg + 16]);
+        build.vmovupd(xmmword[tmp2.reg + 16], xtmp.reg);
+#else
+        CODEGEN_ASSERT(!"GET_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
+    case IrCmd::SET_DENSE_VEC:
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        Label& fail = labelOp(OP_D(inst));
+        int ra = vmRegOp(OP_C(inst));
+        bool hasConstIdx = OP_B(inst).kind == IrOpKind::Constant;
+        int constIdx = hasConstIdx ? intOp(OP_B(inst)) : 0;
+
+        if (hasConstIdx && constIdx < 0)
+        {
+            build.jmp(fail);
+            break;
+        }
+
+        RegisterX64 table = regOp(OP_A(inst));
+        RegisterX64 idxReg = hasConstIdx ? noreg : regOp(OP_B(inst));
+        ScopedRegX64 tmp1{regs, SizeX64::qword};
+        ScopedRegX64 tmp2{regs, SizeX64::qword};
+
+        build.test(byte[table + offsetof(LuaTable, marked)], MARK_VEC_DENSE_ARRAY);
+        build.jcc(ConditionX64::Zero, fail);
+
+        build.cmp(byte[table + offsetof(LuaTable, readonly)], 0);
+        build.jcc(ConditionX64::NotZero, fail);
+
+        build.cmp(qword[table + offsetof(LuaTable, metatable)], 0);
+        build.jcc(ConditionX64::NotZero, fail);
+
+        build.cmp(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::NotEqual, fail);
+
+        build.mov(tmp1.reg, luauRegValue(ra));
+        build.mov64(tmp2.reg, int64_t(DENSE_DOUBLE_HOLE_BITS));
+        build.cmp(qword[tmp1.reg], tmp2.reg);
+        build.jcc(ConditionX64::Equal, fail);
+
+        build.mov(tmp1.reg, qword[table + offsetof(LuaTable, array)]);
+        if (hasConstIdx)
+            build.cmp(dword[tmp1.reg + offsetof(DenseVecArrayHeader, capacity)], constIdx);
+        else
+            build.cmp(dword[tmp1.reg + offsetof(DenseVecArrayHeader, capacity)], dwordReg(idxReg));
+        build.jcc(ConditionX64::BelowEqual, fail);
+
+        if (hasConstIdx)
+        {
+            size_t disp = sizeof(DenseVecArrayHeader) + size_t(constIdx) * sizeof(DoubleVectorLanes);
+            if (disp <= size_t(INT32_MAX))
+            {
+                build.add(tmp1.reg, int32_t(disp));
+            }
+            else
+            {
+                build.mov64(tmp2.reg, int64_t(disp));
+                build.add(tmp1.reg, tmp2.reg);
+            }
+        }
+        else
+        {
+            build.mov(dwordReg(tmp2.reg), dwordReg(idxReg));
+            build.shl(tmp2.reg, 5);
+            build.lea(tmp1.reg, addr[tmp1.reg + tmp2.reg + int32_t(sizeof(DenseVecArrayHeader))]);
+        }
+
+        build.mov(tmp2.reg, luauRegValue(ra));
+        ScopedRegX64 xtmp{regs, SizeX64::xmmword};
+        build.vmovupd(xtmp.reg, xmmword[tmp2.reg + 0]);
+        build.vmovupd(xmmword[tmp1.reg + 0], xtmp.reg);
+        build.vmovupd(xtmp.reg, xmmword[tmp2.reg + 16]);
+        build.vmovupd(xmmword[tmp1.reg + 16], xtmp.reg);
+#else
+        CODEGEN_ASSERT(!"SET_DENSE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+#endif
+        break;
+    }
     case IrCmd::FALLBACK_NEWCLASS:
         LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
         CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);

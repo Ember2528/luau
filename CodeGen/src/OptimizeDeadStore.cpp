@@ -1125,7 +1125,11 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
             break;
         case IrCmd::SET_UPVALUE:
         case IrCmd::TABLE_SETNUM:
+        case IrCmd::SET_DENSE_VEC:
             state.flushPendingVecHeapConsumers();
+            break;
+        case IrCmd::GET_DENSE_VEC:
+            state.flushPendingVecConsumersOfReg(vmRegOp(OP_C(inst)));
             break;
         case IrCmd::SET_TABLE:
         case IrCmd::SETLIST:
@@ -1462,6 +1466,14 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::CHECK_ARRAY_SIZE:
         state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
+    case IrCmd::GET_DENSE_VEC:
+        state.checkLiveIns(OP_D(inst), index, false);
+        visitVmRegDefsUses(state, function, inst);
+        break;
+    case IrCmd::SET_DENSE_VEC:
+        visitVmRegDefsUses(state, function, inst);
+        state.checkLiveIns(OP_D(inst), index, false);
+        break;
     case IrCmd::CHECK_DIV_INT64:
         // This instruction has two jumps to the exit in the lowering and that prevents exit sync record from being generated
         state.checkLiveIns(OP_C(inst), index, false);
@@ -1499,6 +1511,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::JUMP_FORN_LOOP_COND:
     case IrCmd::JUMP_SLOT_MATCH:
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
         visitVmRegDefsUses(state, function, inst);
 
         state.checkLiveOuts(block);

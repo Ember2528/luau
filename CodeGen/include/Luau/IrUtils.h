@@ -47,6 +47,7 @@ inline bool isBlockTerminator(IrCmd cmd)
     case IrCmd::FORGPREP_XNEXT_FALLBACK:
     case IrCmd::FALLBACK_FORGPREP:
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
         return true;
     default:
         break;
@@ -69,6 +70,8 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_SAFE_ENV:
     case IrCmd::CHECK_YIELDABLE:
     case IrCmd::CHECK_ARRAY_SIZE:
+    case IrCmd::GET_DENSE_VEC:
+    case IrCmd::SET_DENSE_VEC:
     case IrCmd::CHECK_SLOT_MATCH:
     case IrCmd::CHECK_NODE_NO_NEXT:
     case IrCmd::CHECK_NODE_VALUE:
