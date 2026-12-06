@@ -2220,12 +2220,52 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
-    IrOp fallback = build.fallbackBlock(pcpos);
+    SmallVector<const VmEnvironmentInfo::FastObjectMemberEntry*, 4> objectMatches;
+    if (FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a != LBC_TYPE_TABLE && build.function.proto &&
+        !build.function.envInfo.fastObjectMembers.empty())
+    {
+        const void* keyStr = gco2ts(build.function.proto->k[aux].value.gc);
+        for (const VmEnvironmentInfo::FastObjectMemberEntry& entry : build.function.envInfo.fastObjectMembers)
+        {
+            if (entry.namePtr == keyStr && objectMatches.size() < 4)
+                objectMatches.push_back(&entry);
+        }
+    }
 
-    build.inst(IrCmd::CHECK_TAG, tb, build.constTag(LUA_TTABLE), bcTypes.a == LBC_TYPE_TABLE ? build.vmExit(pcpos) : fallback);
+    if (FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a == LBC_TYPE_OBJECT && !objectMatches.empty())
+    {
+        IrOp fallback = build.fallbackBlock(pcpos);
+        IrOp next = build.blockAtInst(pcpos + 2);
+        for (size_t i = 0; i < objectMatches.size(); i++)
+        {
+            const VmEnvironmentInfo::FastObjectMemberEntry& m = *objectMatches[i];
+            IrOp failBlock = (i + 1 < objectMatches.size()) ? build.fallbackBlock(pcpos) : fallback;
+            build.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, build.vmReg(rb), build.constInt(m.fastSlot), failBlock);
+            IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+            IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
+            IrOp val = build.inst(IrCmd::LOAD_TVALUE, addr);
+            build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), val);
+            if (i + 1 < objectMatches.size())
+            {
+                build.inst(IrCmd::JUMP, next);
+                build.beginBlock(failBlock);
+            }
+        }
+
+        FallbackStreamScope scope(build, fallback, next);
+        build.inst(IrCmd::FALLBACK_GETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
+        build.inst(IrCmd::JUMP, next);
+        return;
+    }
+
+    bool hasNonTableFastPaths = !objectMatches.empty();
+    IrOp fallback = build.fallbackBlock(pcpos);
+    IrOp nonTableFallback = hasNonTableFastPaths ? build.fallbackBlock(pcpos) : fallback;
+
+    build.inst(IrCmd::CHECK_TAG, tb, build.constTag(LUA_TTABLE), bcTypes.a == LBC_TYPE_TABLE ? build.vmExit(pcpos) : nonTableFallback);
 
     if (FFlag::LuauCodegenRuntimeFeedback && bcTypes.a != LBC_TYPE_TABLE)
-        recordFallbackTagMismatch(build, fallback, build.vmReg(rb), pcpos, LUA_TTABLE);
+        recordFallbackTagMismatch(build, nonTableFallback, build.vmReg(rb), pcpos, LUA_TTABLE);
 
     IrOp vb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
 
@@ -2237,7 +2277,23 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), tvn);
 
     IrOp next = build.blockAtInst(pcpos + 2);
-    FallbackStreamScope scope(build, fallback, next);
+    FallbackStreamScope scope(build, nonTableFallback, next);
+
+    if (hasNonTableFastPaths)
+    {
+        for (size_t i = 0; i < objectMatches.size(); i++)
+        {
+            const VmEnvironmentInfo::FastObjectMemberEntry& m = *objectMatches[i];
+            IrOp failBlock = (i + 1 < objectMatches.size()) ? build.fallbackBlock(pcpos) : fallback;
+            build.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, build.vmReg(rb), build.constInt(m.fastSlot), failBlock);
+            IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+            IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
+            IrOp val = build.inst(IrCmd::LOAD_TVALUE, addr);
+            build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), val);
+            build.inst(IrCmd::JUMP, next);
+            build.beginBlock(failBlock);
+        }
+    }
 
     build.inst(IrCmd::FALLBACK_GETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
     build.inst(IrCmd::JUMP, next);
@@ -2254,8 +2310,52 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
     BytecodeTypes bcTypes = build.function.getBytecodeTypesAt(pcpos);
     LuauBytecodeType recordedType = FFlag::LuauCodegenRuntimeFeedback ? getRecordedVmRegType(build, bcTypes.a, pcpos, rb) : LBC_TYPE_ANY;
 
-    if ((FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a == LBC_TYPE_OBJECT) ||
-        (FFlag::LuauCodegenRuntimeFeedback && recordedType != LBC_TYPE_ANY && recordedType != LBC_TYPE_TABLE))
+    SmallVector<const VmEnvironmentInfo::FastObjectMemberEntry*, 4> objectMatches;
+    if (FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a != LBC_TYPE_TABLE && build.function.proto &&
+        !build.function.envInfo.fastObjectMembers.empty())
+    {
+        const void* keyStr = gco2ts(build.function.proto->k[aux].value.gc);
+        for (const VmEnvironmentInfo::FastObjectMemberEntry& entry : build.function.envInfo.fastObjectMembers)
+        {
+            if (entry.namePtr == keyStr && objectMatches.size() < 4)
+                objectMatches.push_back(&entry);
+        }
+    }
+
+    if (FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a == LBC_TYPE_OBJECT)
+    {
+        if (!objectMatches.empty())
+        {
+            IrOp fallback = build.fallbackBlock(pcpos);
+            IrOp next = build.blockAtInst(pcpos + 2);
+            for (size_t i = 0; i < objectMatches.size(); i++)
+            {
+                const VmEnvironmentInfo::FastObjectMemberEntry& m = *objectMatches[i];
+                IrOp failBlock = (i + 1 < objectMatches.size()) ? build.fallbackBlock(pcpos) : fallback;
+                build.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, build.vmReg(rb), build.constInt(m.fastSlot), failBlock);
+                IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+                IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
+                IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
+                emitHeapStoreTValue(build, addr, tva, 0, obj, StoreOwnerKind::Object);
+                build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
+                if (i + 1 < objectMatches.size())
+                {
+                    build.inst(IrCmd::JUMP, next);
+                    build.beginBlock(failBlock);
+                }
+            }
+
+            FallbackStreamScope scope(build, fallback, next);
+            build.inst(IrCmd::FALLBACK_SETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
+            build.inst(IrCmd::JUMP, next);
+            return;
+        }
+
+        build.inst(IrCmd::FALLBACK_SETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
+        return;
+    }
+
+    if (FFlag::LuauCodegenRuntimeFeedback && recordedType != LBC_TYPE_ANY && recordedType != LBC_TYPE_TABLE)
     {
         build.inst(IrCmd::FALLBACK_SETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
         return;
@@ -2272,11 +2372,12 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
     }
 
     IrOp fallback = build.fallbackBlock(pcpos);
+    IrOp nonTableFallback = !objectMatches.empty() ? build.fallbackBlock(pcpos) : fallback;
 
-    build.inst(IrCmd::CHECK_TAG, tb, build.constTag(LUA_TTABLE), bcTypes.a == LBC_TYPE_TABLE ? build.vmExit(pcpos) : fallback);
+    build.inst(IrCmd::CHECK_TAG, tb, build.constTag(LUA_TTABLE), bcTypes.a == LBC_TYPE_TABLE ? build.vmExit(pcpos) : nonTableFallback);
 
     if (FFlag::LuauCodegenRuntimeFeedback && bcTypes.a != LBC_TYPE_TABLE)
-        recordFallbackTagMismatch(build, fallback, build.vmReg(rb), pcpos, LUA_TTABLE);
+        recordFallbackTagMismatch(build, nonTableFallback, build.vmReg(rb), pcpos, LUA_TTABLE);
 
     IrOp vb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
 
@@ -2291,7 +2392,24 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::BARRIER_TABLE_FORWARD, vb, build.vmReg(ra), build.undef());
 
     IrOp next = build.blockAtInst(pcpos + 2);
-    FallbackStreamScope scope(build, fallback, next);
+    FallbackStreamScope scope(build, nonTableFallback, next);
+
+    if (!objectMatches.empty())
+    {
+        for (size_t i = 0; i < objectMatches.size(); i++)
+        {
+            const VmEnvironmentInfo::FastObjectMemberEntry& m = *objectMatches[i];
+            IrOp failBlock = (i + 1 < objectMatches.size()) ? build.fallbackBlock(pcpos) : fallback;
+            build.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, build.vmReg(rb), build.constInt(m.fastSlot), failBlock);
+            IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+            IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
+            IrOp tvaObj = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
+            emitHeapStoreTValue(build, addr, tvaObj, 0, obj, StoreOwnerKind::Object);
+            build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
+            build.inst(IrCmd::JUMP, next);
+            build.beginBlock(failBlock);
+        }
+    }
 
     build.inst(IrCmd::FALLBACK_SETTABLEKS, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.vmConst(aux));
     build.inst(IrCmd::JUMP, next);

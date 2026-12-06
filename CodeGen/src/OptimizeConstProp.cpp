@@ -45,6 +45,7 @@ constexpr uint32_t kRegisterVersionLimit = 0x0007ffff;
 struct RegisterInfo
 {
     uint8_t tag = 0xff;
+    uint8_t fastSubTag = 0xff;
 #if LUA_VECTOR_DOUBLE == 0
     bool zeroWVector = false;
 #else
@@ -182,6 +183,7 @@ struct ConstPropState
     {
         if (RegisterInfo* info = tryGetRegisterInfo(op))
         {
+            info->fastSubTag = 0xff;
             if (info->tag != tag)
             {
                 info->tag = tag;
@@ -193,6 +195,22 @@ struct ConstPropState
                 if (info->version == kRegisterVersionLimit)
                     reachedLimits = true;
             }
+        }
+    }
+
+    uint8_t tryGetFastSubTag(IrOp op, uint8_t expectedTag)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+            return info->tag == expectedTag ? info->fastSubTag : 0xff;
+        return 0xff;
+    }
+
+    void updateFastSubTag(IrOp op, uint8_t expectedTag, uint8_t subtag)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+        {
+            info->tag = expectedTag;
+            info->fastSubTag = subtag;
         }
     }
 
@@ -265,6 +283,7 @@ struct ConstPropState
         if (invalidateTag)
         {
             reg.tag = 0xff;
+            reg.fastSubTag = 0xff;
 #if LUA_VECTOR_DOUBLE == 0
             reg.zeroWVector = false;
 #endif
@@ -1440,7 +1459,7 @@ struct ConstPropState
         }
         else
         {
-            CODEGEN_ASSERT(targetAddr.cmd == IrCmd::GET_CLOSURE_UPVAL_ADDR);
+            CODEGEN_ASSERT(targetAddr.cmd == IrCmd::GET_CLOSURE_UPVAL_ADDR || targetAddr.cmd == IrCmd::GET_OBJECT_MEMBER_ADDR);
         }
     }
 
@@ -1461,7 +1480,10 @@ struct ConstPropState
         }
         else
         {
-            CODEGEN_ASSERT(targetAddr.cmd == IrCmd::TABLE_SETNUM || targetAddr.cmd == IrCmd::GET_CLOSURE_UPVAL_ADDR);
+            CODEGEN_ASSERT(
+                targetAddr.cmd == IrCmd::TABLE_SETNUM || targetAddr.cmd == IrCmd::GET_CLOSURE_UPVAL_ADDR ||
+                targetAddr.cmd == IrCmd::GET_OBJECT_MEMBER_ADDR
+            );
         }
     }
 
@@ -1998,10 +2020,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION &&
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT &&
                     (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT)
 #endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)
@@ -2250,7 +2272,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
             )
                 canSplitTvalueStore = true;
-            else if (tag != 0xff && tag != LUA_TFUNCTION && isGCO(tag) && value.kind == IrOpKind::Inst)
+            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TOBJECT && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2676,6 +2698,34 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             state.useradataTagCache.push_back(index);
         break;
     }
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    {
+        uint8_t slot = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TOBJECT)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TOBJECT);
+        if (knownFast == slot)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TOBJECT, slot);
+        break;
+    }
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
@@ -2893,6 +2943,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::GET_HASH_NODE_ADDR:
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
         break;
     case IrCmd::ADD_INT64:
     case IrCmd::SUB_INT64:

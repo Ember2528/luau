@@ -107,6 +107,11 @@ enum class IrCmd : uint8_t
     // When undef is specified, uses current function Closure.
     GET_CLOSURE_UPVAL_ADDR,
 
+    // Get pointer (TValue) to LuauObject instance member slot.
+    // A: pointer (LuauObject)
+    // B: int (member offset)
+    GET_OBJECT_MEMBER_ADDR,
+
     // Store a tag into TValue
     // A: Rn
     // B: tag
@@ -774,6 +779,13 @@ enum class IrCmd : uint8_t
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_USERDATA_TAG,
 
+    // Fused guard checking both LUA_TOBJECT and a fast LuauClass slot (0..7) via NaNTag bits
+    // A: Rn
+    // B: int (slot 0..7)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_FAST_OBJECT_SLOT,
+
     // Guard against the result of number comparison being false
     // A, B: number
     // C: condition
@@ -1341,6 +1353,7 @@ enum class StoreOwnerKind : uint8_t
     TableNode = 2,
     TableGeneric = 3,
     Closure = 4,
+    Object = 5,
 };
 
 struct IrInst
@@ -1654,8 +1667,16 @@ struct VmExitSyncInfo
 
 struct VmEnvironmentInfo
 {
+    struct FastObjectMemberEntry
+    {
+        const void* namePtr = nullptr; // interned TString* pointer identity
+        uint8_t fastSlot = 0;          // LuauClass::fastslot (0..7)
+        uint32_t memberOffset = 0;     // public instance member offset (< numberofinstancemembers)
+    };
+
     bool hasPcall = false;
     bool hasXpcall = false;
+    std::vector<FastObjectMemberEntry> fastObjectMembers;
 };
 
 struct IrFunction

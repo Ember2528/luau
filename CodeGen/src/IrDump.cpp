@@ -126,6 +126,8 @@ const char* getCmdName(IrCmd cmd)
         return "GET_HASH_NODE_ADDR";
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
         return "GET_CLOSURE_UPVAL_ADDR";
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
+        return "GET_OBJECT_MEMBER_ADDR";
     case IrCmd::STORE_TAG:
         return "STORE_TAG";
     case IrCmd::STORE_EXTRA:
@@ -404,6 +406,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_BUFFER_LEN";
     case IrCmd::CHECK_USERDATA_TAG:
         return "CHECK_USERDATA_TAG";
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+        return "CHECK_FAST_OBJECT_SLOT";
     case IrCmd::CHECK_CMP_NUM:
         return "CHECK_CMP_NUM";
     case IrCmd::CHECK_CMP_INT:

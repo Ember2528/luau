@@ -139,6 +139,45 @@ inline void emitTestFuncTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, Regi
     build.cmn(tmpW, uint16_t(0u - LUA_NANTAG_CCLOSURE));
 }
 
+// Jumps to target iff rawW represents LUA_TOBJECT (LUA_NANTAG_OBJECT or fast class slots 0xfffffff8..0xffffffff).
+inline void emitJumpIfObjectTagA64(AssemblyBuilderA64& build, RegisterA64 rawW, Label& target)
+{
+    CODEGEN_ASSERT(rawW.kind == KindA64::w);
+    build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_OBJECT_BASE));
+    build.b(ConditionA64::CarrySet, target);
+    emitCompareTagA64(build, rawW, LUA_TOBJECT);
+    build.b(ConditionA64::Equal, target);
+}
+
+// Jumps to target iff rawW does NOT represent LUA_TOBJECT.
+inline void emitJumpIfNotObjectTagA64(AssemblyBuilderA64& build, RegisterA64 rawW, Label& target)
+{
+    CODEGEN_ASSERT(rawW.kind == KindA64::w);
+    Label isObject;
+    build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_OBJECT_BASE));
+    build.b(ConditionA64::CarrySet, isObject);
+    emitCompareTagA64(build, rawW, LUA_TOBJECT);
+    build.b(ConditionA64::NotEqual, target);
+    build.setLabel(isObject);
+}
+
+// Sets dstW to 1 iff (rawW is LUA_TOBJECT) == equal. dstW may alias rawW; tmpW must be distinct from both.
+inline void emitCmpObjectTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, RegisterA64 tmpW, RegisterA64 rawW, bool equal)
+{
+    CODEGEN_ASSERT(dstW.kind == KindA64::w && tmpW.kind == KindA64::w && rawW.kind == KindA64::w);
+    CODEGEN_ASSERT(tmpW != dstW && tmpW != rawW);
+    build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_OBJECT_BASE));
+    build.cset(tmpW, ConditionA64::CarrySet);
+    emitCompareTagA64(build, rawW, LUA_TOBJECT);
+    build.cset(dstW, ConditionA64::Equal);
+    build.orr(dstW, dstW, tmpW);
+    if (!equal)
+    {
+        build.cmp(dstW, uint16_t(0));
+        build.cset(dstW, ConditionA64::Equal);
+    }
+}
+
 // Sets UnsignedLessEqual iff rawW is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
 inline void emitTestFalsyTagA64(AssemblyBuilderA64& build, RegisterA64 tmpW, RegisterA64 rawW)
 {
@@ -169,11 +208,16 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
 #if LUA_VECTOR_DOUBLE == 0
     emitTestVectorTagA64(build, rawW);
     build.ubfx(dstW, rawW, 0, LUA_NANTAG_DECODE_BITS);
+    build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_OBJECT_BASE));
+    build.mov(tmpW, LUA_TOBJECT);
+    build.csel(dstW, tmpW, dstW, ConditionA64::CarrySet);
     build.mov(tmpW, LUA_TVECTOR);
     build.csel(dstW, tmpW, dstW, ConditionA64::CarryClear);
 #else
-    (void)tmpW;
     build.ubfx(dstW, rawW, 0, LUA_NANTAG_DECODE_BITS);
+    build.cmn(rawW, uint16_t(0u - LUA_NANTAG_FAST_OBJECT_BASE));
+    build.mov(tmpW, LUA_TOBJECT);
+    build.csel(dstW, tmpW, dstW, ConditionA64::CarrySet);
 #endif
 }
 

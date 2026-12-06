@@ -495,6 +495,13 @@ void optimizeOwnerLocalDoubles(IrFunction& function)
                         setRegHint(checkedReg, tag == LUA_TVECTOR ? kHintVec : kHintNonVec);
                     break;
                 }
+                case IrCmd::CHECK_FAST_OBJECT_SLOT:
+                {
+                    pushTargetEdge(OP_C(inst), -1, kHintUnknown);
+                    if (OP_A(inst).kind == IrOpKind::VmReg)
+                        setRegHint(vmRegOp(OP_A(inst)), kHintNonVec);
+                    break;
+                }
                 case IrCmd::JUMP_EQ_LCLOSURE:
                     pushTargetEdge(OP_B(inst), vmRegOp(OP_A(inst)), kHintNonVec);
                     pushTargetEdge(OP_C(inst), -1, kHintUnknown);

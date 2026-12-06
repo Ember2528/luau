@@ -1312,9 +1312,7 @@ template<typename AssemblyBuilder>
     X64::assembleHelpers(/* logger= */ nullptr, build, helpers);
 #endif
 
-    VmEnvironmentInfo envInfo;
-    envInfo.hasPcall = L->global->builtinPcall != nullptr;
-    envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    VmEnvironmentInfo envInfo = populateVmEnvironmentInfo(L);
 
     CompilationResult compilationResult;
 

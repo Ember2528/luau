@@ -28,6 +28,7 @@ LUAU_FASTFLAG(DebugCodegenOptSize)
 LUAU_FASTINT(CodegenHeuristicsInstructionLimit)
 LUAU_FASTINT(CodegenHeuristicsBlockLimit)
 LUAU_FASTINT(CodegenHeuristicsBlockInstructionLimit)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -104,6 +105,34 @@ void annotateKnownVectorStores(IrFunction& function, const std::vector<uint32_t>
 #endif
 void optimizeTagTruthiness(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
+
+inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L)
+{
+    VmEnvironmentInfo envInfo;
+    envInfo.hasPcall = L->global->builtinPcall != nullptr;
+    envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    if (LuauExtState* ext = L->global->ext)
+    {
+        if (FFlag::DebugLuauUserDefinedClassesRuntime)
+        {
+            for (uint8_t slot = 0; slot < LUA_OBJECT_FAST_SLOTS; slot++)
+            {
+                if (LuauClass* cls = ext->fastclasses[slot])
+                {
+                    if (cls->offsettomember != nullptr)
+                    {
+                        for (uint32_t off = 0; off < cls->numberofinstancemembers; off++)
+                        {
+                            if (TString* name = cls->offsettomember[off])
+                                envInfo.fastObjectMembers.push_back({name, slot, off});
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return envInfo;
+}
 
 template<typename AssemblyBuilder, typename IrLowering>
 inline bool lowerImpl(
