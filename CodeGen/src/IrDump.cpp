@@ -128,6 +128,8 @@ const char* getCmdName(IrCmd cmd)
         return "GET_CLOSURE_UPVAL_ADDR";
     case IrCmd::GET_OBJECT_MEMBER_ADDR:
         return "GET_OBJECT_MEMBER_ADDR";
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+        return "GET_CLASS_PRIVATE_STATIC_ADDR";
     case IrCmd::STORE_TAG:
         return "STORE_TAG";
     case IrCmd::STORE_EXTRA:
@@ -314,6 +316,8 @@ const char* getCmdName(IrCmd cmd)
         return "NEW_TABLE";
     case IrCmd::DUP_TABLE:
         return "DUP_TABLE";
+    case IrCmd::LOAD_UPVAL_CLASS:
+        return "LOAD_UPVAL_CLASS";
     case IrCmd::TRY_NUM_TO_INDEX:
         return "TRY_NUM_TO_INDEX";
     case IrCmd::TRY_CALL_FASTGETTM:
@@ -408,6 +412,8 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_USERDATA_TAG";
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
         return "CHECK_FAST_OBJECT_SLOT";
+    case IrCmd::CHECK_OBJECT_CLASS:
+        return "CHECK_OBJECT_CLASS";
     case IrCmd::CHECK_CMP_NUM:
         return "CHECK_CMP_NUM";
     case IrCmd::CHECK_CMP_INT:

@@ -331,8 +331,44 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     }
     case IrCmd::GET_OBJECT_MEMBER_ADDR:
     {
+        if (HAS_OP_C(inst))
+        {
+            RegisterX64 obj = regOp(OP_A(inst));
+            RegisterX64 cls = regOp(OP_C(inst));
+            inst.regX64 = regs.allocRegOrReuse(SizeX64::qword, index, {OP_C(inst), OP_A(inst)});
+            if (inst.regX64 != obj)
+            {
+                build.mov(dwordReg(inst.regX64), dword[cls + offsetof(LuauClass, ownprivatefieldsstart)]);
+                build.shl(inst.regX64, kTValueSizeLog2);
+                build.add(inst.regX64, qword[obj + offsetof(LuauObject, members)]);
+                if (int offset = intOp(OP_B(inst)))
+                    build.add(inst.regX64, int32_t(offset * sizeof(TValue)));
+            }
+            else
+            {
+                ScopedRegX64 tmp{regs, SizeX64::qword};
+                build.mov(dwordReg(tmp.reg), dword[cls + offsetof(LuauClass, ownprivatefieldsstart)]);
+                build.shl(tmp.reg, kTValueSizeLog2);
+                build.mov(inst.regX64, qword[obj + offsetof(LuauObject, members)]);
+                if (int offset = intOp(OP_B(inst)))
+                    build.lea(inst.regX64, addr[inst.regX64 + tmp.reg + int32_t(offset * sizeof(TValue))]);
+                else
+                    build.add(inst.regX64, tmp.reg);
+            }
+        }
+        else
+        {
+            inst.regX64 = regs.allocRegOrReuse(SizeX64::qword, index, {OP_A(inst)});
+            build.mov(inst.regX64, qword[regOp(OP_A(inst)) + offsetof(LuauObject, members)]);
+            if (int offset = intOp(OP_B(inst)))
+                build.add(inst.regX64, int32_t(offset * sizeof(TValue)));
+        }
+        break;
+    }
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+    {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::qword, index, {OP_A(inst)});
-        build.mov(inst.regX64, qword[regOp(OP_A(inst)) + offsetof(LuauObject, members)]);
+        build.mov(inst.regX64, qword[regOp(OP_A(inst)) + offsetof(LuauClass, privatestaticmembers)]);
         if (int offset = intOp(OP_B(inst)))
             build.add(inst.regX64, int32_t(offset * sizeof(TValue)));
         break;
@@ -2230,6 +2266,28 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regX64 = regs.takeReg(rax, index);
         break;
     }
+    case IrCmd::LOAD_UPVAL_CLASS:
+    {
+        inst.regX64 = regs.allocReg(SizeX64::qword, index);
+
+        build.mov(inst.regX64, sClosure);
+        build.add(inst.regX64, int32_t(offsetof(Closure, l.uprefs) + sizeof(TValue) * vmUpvalueOp(OP_A(inst))));
+
+        Label skip;
+        build.cmp(dword[inst.regX64 + offsetof(TValue, tt)], encodeTagImm(LUA_TUPVAL));
+        build.jcc(ConditionX64::NotEqual, skip);
+
+        build.mov(inst.regX64, qword[inst.regX64 + offsetof(TValue, value.gc)]);
+        build.mov(inst.regX64, qword[inst.regX64 + offsetof(UpVal, v)]);
+
+        build.setLabel(skip);
+
+        build.cmp(dword[inst.regX64 + offsetof(TValue, tt)], encodeTagImm(LUA_TCLASS));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_B(inst), index, next);
+
+        build.mov(inst.regX64, qword[inst.regX64 + offsetof(TValue, value.gc)]);
+        break;
+    }
     case IrCmd::TRY_NUM_TO_INDEX:
     {
         inst.regX64 = regs.allocReg(SizeX64::dword, index);
@@ -3157,6 +3215,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         int slot = intOp(OP_B(inst));
         CODEGEN_ASSERT(unsigned(slot) < LUA_OBJECT_FAST_SLOTS);
         build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot)));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        break;
+    }
+    case IrCmd::CHECK_OBJECT_CLASS:
+    {
+        RegisterX64 cls = regOp(OP_B(inst));
+        ScopedRegX64 tmp{regs, SizeX64::dword};
+        build.mov(tmp.reg, dword[cls + offsetof(LuauClass, fasttag)]);
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), tmp.reg);
         jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         break;
     }

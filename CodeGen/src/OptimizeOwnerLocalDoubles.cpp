@@ -496,6 +496,7 @@ void optimizeOwnerLocalDoubles(IrFunction& function)
                     break;
                 }
                 case IrCmd::CHECK_FAST_OBJECT_SLOT:
+                case IrCmd::CHECK_OBJECT_CLASS:
                 {
                     pushTargetEdge(OP_C(inst), -1, kHintUnknown);
                     if (OP_A(inst).kind == IrOpKind::VmReg)

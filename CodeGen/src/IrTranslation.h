@@ -85,6 +85,8 @@ void translateInstNewClosure(IrBuilder& build, const Instruction* pc, int pcpos)
 void translateInstCmpProto(IrBuilder& build, const Instruction* pc, int pcpos);
 void translateInstConstruct(IrBuilder& build, const Instruction* pc, int pcpos);
 IrOp translateFinConstruct(IrBuilder& build, const Instruction* pc, int pcpos);
+void translateInstGetPrivateField(IrBuilder& build, const Instruction* pc, int pcpos);
+void translateInstSetPrivateField(IrBuilder& build, const Instruction* pc, int pcpos);
 
 void beforeInstForNPrep(IrBuilder& build, const Instruction* pc, int pcpos);
 void afterInstForNLoop(IrBuilder& build, const Instruction* pc);

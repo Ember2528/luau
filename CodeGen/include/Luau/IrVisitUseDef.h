@@ -92,6 +92,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         visitor.defRange(vmRegOp(OP_A(inst)), function.uintOp(OP_B(inst)));
         break;
     case IrCmd::GET_UPVALUE:
+    case IrCmd::LOAD_UPVAL_CLASS:
         break;
     case IrCmd::SET_UPVALUE:
         break;
@@ -255,6 +256,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
 
     case IrCmd::FINDUPVAL:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
         visitor.use(OP_A(inst));
         break;
 

@@ -60,6 +60,7 @@ inline bool isNonTerminatingJump(IrCmd cmd)
 {
     switch (cmd)
     {
+    case IrCmd::LOAD_UPVAL_CLASS:
     case IrCmd::TRY_NUM_TO_INDEX:
     case IrCmd::TRY_CALL_FASTGETTM:
     case IrCmd::CHECK_FASTCALL_RES:
@@ -78,6 +79,7 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:

@@ -3013,5 +3013,75 @@ IrOp translateFinConstruct(IrBuilder& build, const Instruction* pc, int pcpos)
     return fallback;
 }
 
+void translateInstGetPrivateField(IrBuilder& build, const Instruction* pc, int pcpos)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+
+    int ra = LUAU_INSN_A(*pc);
+    int rb = LUAU_INSN_B(*pc);
+    int up = LUAU_INSN_C(*pc);
+    uint32_t aux = pc[1];
+    uint8_t pindex = LUAU_INSN_AUX_A(aux);
+    bool isStatic = LUAU_INSN_AUX_STATIC(aux) != 0;
+    bool isNamecall = LUAU_INSN_AUX_NAMECALL(aux) != 0;
+
+    IrOp fallback = build.fallbackBlock(pcpos);
+    IrOp next = build.blockAtInst(pcpos + 2);
+
+    IrOp cls = build.inst(IrCmd::LOAD_UPVAL_CLASS, build.vmUpvalue(up), fallback);
+    build.inst(IrCmd::CHECK_OBJECT_CLASS, build.vmReg(rb), cls, fallback);
+
+    IrOp addr;
+    if (isStatic)
+    {
+        addr = build.inst(IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR, cls, build.constInt(int(pindex)));
+    }
+    else
+    {
+        IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+        addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(pindex)), cls);
+    }
+
+    IrOp val = build.inst(IrCmd::LOAD_TVALUE, addr);
+    if (isNamecall)
+    {
+        // Load 'self' before writing ra or ra+1 so ra == rb / ra+1 == rb aliasing is preserved
+        IrOp selfVal = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(rb));
+        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra + 1), selfVal);
+    }
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), val);
+
+    FallbackStreamScope scope(build, fallback, next);
+    build.inst(IrCmd::FALLBACK_GETPRIVATEFIELD, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb), build.constUint(isNamecall ? 1u : 0u));
+    build.inst(IrCmd::JUMP, next);
+}
+
+void translateInstSetPrivateField(IrBuilder& build, const Instruction* pc, int pcpos)
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+
+    int ra = LUAU_INSN_A(*pc);
+    int rb = LUAU_INSN_B(*pc);
+    int up = LUAU_INSN_C(*pc);
+    uint8_t pindex = uint8_t(pc[1] & 0xffu);
+
+    IrOp fallback = build.fallbackBlock(pcpos);
+    IrOp next = build.blockAtInst(pcpos + 2);
+
+    IrOp cls = build.inst(IrCmd::LOAD_UPVAL_CLASS, build.vmUpvalue(up), fallback);
+    build.inst(IrCmd::CHECK_OBJECT_CLASS, build.vmReg(rb), cls, fallback);
+
+    IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(pindex)), cls);
+
+    IrOp val = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
+    emitHeapStoreTValue(build, addr, val, 0, obj, StoreOwnerKind::Object);
+    build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
+
+    FallbackStreamScope scope(build, fallback, next);
+    build.inst(IrCmd::FALLBACK_SETPRIVATEFIELD, build.constUint(pcpos), build.vmReg(ra), build.vmReg(rb));
+    build.inst(IrCmd::JUMP, next);
+}
+
 } // namespace CodeGen
 } // namespace Luau

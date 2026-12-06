@@ -154,6 +154,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
         invalidateRestoreVmRegs(vmRegOp(OP_A(inst)), function.uintOp(OP_B(inst)));
         break;
     case IrCmd::GET_UPVALUE:
+    case IrCmd::LOAD_UPVAL_CLASS:
         break;
     case IrCmd::CALL:
         // Even if result count is limited, all registers starting from function (ra) might be modified
@@ -224,6 +225,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::NEWCLOSURE:
     case IrCmd::FINDUPVAL:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
         break;
     case IrCmd::FALLBACK_NEWCLASSMEMBER:
     case IrCmd::FALLBACK_SETPRIVATEFIELD:

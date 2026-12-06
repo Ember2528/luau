@@ -68,6 +68,7 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::CMP_ANY:
 
     // Branch operand targets a fallback block: can't appear in an exit sync sequence
+    case IrCmd::LOAD_UPVAL_CLASS:
     case IrCmd::TRY_NUM_TO_INDEX:
     case IrCmd::TRY_CALL_FASTGETTM:
         return true;
@@ -1438,6 +1439,9 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
                 regInfo.knownTag = function.tagOp(OP_B(inst));
         }
         break;
+    case IrCmd::LOAD_UPVAL_CLASS:
+        state.checkLiveIns(OP_B(inst), index, false);
+        break;
     case IrCmd::TRY_NUM_TO_INDEX:
         state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
@@ -1494,6 +1498,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
         visitVmRegDefsUses(state, function, inst);
         state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;

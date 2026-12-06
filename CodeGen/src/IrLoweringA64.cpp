@@ -624,21 +624,68 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     }
     case IrCmd::GET_OBJECT_MEMBER_ADDR:
     {
-        inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst)});
-        build.ldr(inst.regA64, mem(regOp(OP_A(inst)), offsetof(LuauObject, members)));
-        int byteOffset = intOp(OP_B(inst)) * int(sizeof(TValue));
-        if (byteOffset == 0)
+        if (HAS_OP_C(inst))
         {
-        }
-        else if (unsigned(byteOffset) <= AssemblyBuilderA64::kMaxImmediate)
-        {
-            build.add(inst.regA64, inst.regA64, uint16_t(byteOffset));
+            RegisterA64 obj = regOp(OP_A(inst));
+            RegisterA64 cls = regOp(OP_C(inst));
+            RegisterA64 tempW = regs.allocTemp(KindA64::w);
+            inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst), OP_C(inst)});
+            build.ldr(tempW, mem(cls, offsetof(LuauClass, ownprivatefieldsstart)));
+            build.ldr(inst.regA64, mem(obj, offsetof(LuauObject, members)));
+            build.add(inst.regA64, inst.regA64, tempW, kTValueSizeLog2); // implicit uxtw
+            int byteOffset = intOp(OP_B(inst)) * int(sizeof(TValue));
+            if (byteOffset != 0)
+            {
+                if (unsigned(byteOffset) <= AssemblyBuilderA64::kMaxImmediate)
+                {
+                    build.add(inst.regA64, inst.regA64, uint16_t(byteOffset));
+                }
+                else
+                {
+                    RegisterA64 tempX = castReg(KindA64::x, tempW);
+                    build.mov(tempX, byteOffset);
+                    build.add(inst.regA64, inst.regA64, tempX);
+                }
+            }
         }
         else
         {
-            RegisterA64 temp = regs.allocTemp(KindA64::x);
-            build.mov(temp, byteOffset);
-            build.add(inst.regA64, inst.regA64, temp);
+            inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst)});
+            build.ldr(inst.regA64, mem(regOp(OP_A(inst)), offsetof(LuauObject, members)));
+            int byteOffset = intOp(OP_B(inst)) * int(sizeof(TValue));
+            if (byteOffset == 0)
+            {
+            }
+            else if (unsigned(byteOffset) <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.add(inst.regA64, inst.regA64, uint16_t(byteOffset));
+            }
+            else
+            {
+                RegisterA64 temp = regs.allocTemp(KindA64::x);
+                build.mov(temp, byteOffset);
+                build.add(inst.regA64, inst.regA64, temp);
+            }
+        }
+        break;
+    }
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+    {
+        inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst)});
+        build.ldr(inst.regA64, mem(regOp(OP_A(inst)), offsetof(LuauClass, privatestaticmembers)));
+        int byteOffset = intOp(OP_B(inst)) * int(sizeof(TValue));
+        if (byteOffset != 0)
+        {
+            if (unsigned(byteOffset) <= AssemblyBuilderA64::kMaxImmediate)
+            {
+                build.add(inst.regA64, inst.regA64, uint16_t(byteOffset));
+            }
+            else
+            {
+                RegisterA64 temp = regs.allocTemp(KindA64::x);
+                build.mov(temp, byteOffset);
+                build.add(inst.regA64, inst.regA64, temp);
+            }
         }
         break;
     }
@@ -2269,6 +2316,44 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regA64 = regs.takeReg(x0, index);
         break;
     }
+    case IrCmd::LOAD_UPVAL_CLASS:
+    {
+        inst.regA64 = regs.allocReg(KindA64::x, index);
+        RegisterA64 tempW = regs.allocTemp(KindA64::w);
+
+        Label fresh; // used when guard aborts execution or jumps to a VM exit
+        Label& fail = getTargetLabel(OP_B(inst), index, fresh);
+
+        int upvalOffset = int(offsetof(Closure, l.uprefs) + sizeof(TValue) * vmUpvalueOp(OP_A(inst)));
+        if (unsigned(upvalOffset) <= AssemblyBuilderA64::kMaxImmediate)
+        {
+            build.add(inst.regA64, rClosure, uint16_t(upvalOffset));
+        }
+        else
+        {
+            build.mov(inst.regA64, upvalOffset);
+            build.add(inst.regA64, rClosure, inst.regA64);
+        }
+
+        Label skip;
+        build.ldr(tempW, mem(inst.regA64, offsetof(TValue, tt)));
+        emitCompareTagA64(build, tempW, LUA_TUPVAL);
+        build.b(ConditionA64::NotEqual, skip);
+
+        build.ldr(inst.regA64, mem(inst.regA64, offsetof(TValue, value.gc)));
+        build.ldr(inst.regA64, mem(inst.regA64, offsetof(UpVal, v)));
+        build.ldr(tempW, mem(inst.regA64, offsetof(TValue, tt)));
+
+        build.setLabel(skip);
+
+        emitCompareTagA64(build, tempW, LUA_TCLASS);
+        build.b(ConditionA64::NotEqual, fail);
+
+        build.ldr(inst.regA64, mem(inst.regA64, offsetof(TValue, value.gc)));
+
+        finalizeTargetLabel(OP_B(inst), index, fresh);
+        break;
+    }
     case IrCmd::TRY_NUM_TO_INDEX:
     {
         inst.regA64 = regs.allocReg(KindA64::w, index);
@@ -3357,6 +3442,24 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
         build.cmn(tempW, uint16_t(0u - (LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot))));
         build.b(ConditionA64::NotEqual, fail);
+        finalizeTargetLabel(OP_C(inst), index, fresh);
+        break;
+    }
+    case IrCmd::CHECK_OBJECT_CLASS:
+    {
+        Label fresh; // used when guard aborts execution or jumps to a VM exit
+        Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+
+        RegisterA64 cls = regOp(OP_B(inst));
+        RegisterA64 tempTagX = regs.allocTemp(KindA64::x);
+        RegisterA64 tempTagW = castReg(KindA64::w, tempTagX);
+        RegisterA64 tempFastTagW = regs.allocTemp(KindA64::w);
+
+        build.ldr(tempFastTagW, mem(cls, offsetof(LuauClass, fasttag)));
+        emitLoadTagA64(build, tempTagX, tempAddr(OP_A(inst), kTagLoadOffset));
+        build.cmp(tempTagW, tempFastTagW);
+        build.b(ConditionA64::NotEqual, fail);
+
         finalizeTargetLabel(OP_C(inst), index, fresh);
         break;
     }

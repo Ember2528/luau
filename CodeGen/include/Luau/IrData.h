@@ -109,8 +109,14 @@ enum class IrCmd : uint8_t
 
     // Get pointer (TValue) to LuauObject instance member slot.
     // A: pointer (LuauObject)
-    // B: int (member offset)
+    // B: int (member offset; relative to cls->ownprivatefieldsstart when C is provided)
+    // C: optional pointer (LuauClass)
     GET_OBJECT_MEMBER_ADDR,
+
+    // Get pointer (TValue) to LuauClass private static member slot.
+    // A: pointer (LuauClass)
+    // B: int (private static member index)
+    GET_CLASS_PRIVATE_STATIC_ADDR,
 
     // Store a tag into TValue
     // A: Rn
@@ -502,6 +508,11 @@ enum class IrCmd : uint8_t
     // B: int (key)
     TABLE_SETNUM,
 
+    // Try to load a LuauClass* from a closure upvalue, or jump if the upvalue does not hold a LUA_TCLASS
+    // A: UPn
+    // B: block/vmexit/undef
+    LOAD_UPVAL_CLASS,
+
     // Try to convert a double number into a table index (int) or jump if it's not an integer
     // A: double
     // B: block
@@ -785,6 +796,13 @@ enum class IrCmd : uint8_t
     // C: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_FAST_OBJECT_SLOT,
+
+    // Fused guard checking that Rn is a fast-slot LuauObject instance whose exact class matches cls (compares tt.bits == cls->fasttag)
+    // A: Rn
+    // B: pointer (LuauClass)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_OBJECT_CLASS,
 
     // Guard against the result of number comparison being false
     // A, B: number

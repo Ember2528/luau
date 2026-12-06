@@ -683,18 +683,10 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         inst(IrCmd::FALLBACK_NEWCLASSMEMBER, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_C(*pc)));
         break;
     case LOP_GETPRIVATEFIELD:
-        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
-        inst(
-            IrCmd::FALLBACK_GETPRIVATEFIELD,
-            constUint(i),
-            vmReg(LUAU_INSN_A(*pc)),
-            vmReg(LUAU_INSN_B(*pc)),
-            constUint(LUAU_INSN_AUX_NAMECALL(*(pc + 1)) != 0 ? 1 : 0)
-        );
+        translateInstGetPrivateField(*this, pc, i);
         break;
     case LOP_SETPRIVATEFIELD:
-        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
-        inst(IrCmd::FALLBACK_SETPRIVATEFIELD, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_B(*pc)));
+        translateInstSetPrivateField(*this, pc, i);
         break;
 
     case LOP_CMPPROTO:

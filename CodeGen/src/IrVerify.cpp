@@ -1266,6 +1266,25 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 const IrConst& c = function.constOp(OP_B(inst));
                 if (c.kind != IrConstKind::Int || c.valueInt < 0)
                     return false;
+                if (HAS_OP_C(inst) && OP_C(inst).kind != IrOpKind::Inst)
+                    return false;
+                break;
+            }
+            case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+            {
+                if (OP_A(inst).kind != IrOpKind::Inst || OP_B(inst).kind != IrOpKind::Constant)
+                    return false;
+                const IrConst& c = function.constOp(OP_B(inst));
+                if (c.kind != IrConstKind::Int || c.valueInt < 0)
+                    return false;
+                break;
+            }
+            case IrCmd::LOAD_UPVAL_CLASS:
+            {
+                if (OP_A(inst).kind != IrOpKind::VmUpvalue)
+                    return false;
+                if (OP_B(inst).kind != IrOpKind::Block && OP_B(inst).kind != IrOpKind::VmExit && OP_B(inst).kind != IrOpKind::Undef)
+                    return false;
                 break;
             }
             case IrCmd::CHECK_FAST_OBJECT_SLOT:
@@ -1274,6 +1293,14 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                     return false;
                 const IrConst& c = function.constOp(OP_B(inst));
                 if (c.kind != IrConstKind::Int || unsigned(c.valueInt) >= LUA_OBJECT_FAST_SLOTS)
+                    return false;
+                break;
+            }
+            case IrCmd::CHECK_OBJECT_CLASS:
+            {
+                if (OP_A(inst).kind != IrOpKind::VmReg || OP_B(inst).kind != IrOpKind::Inst)
+                    return false;
+                if (OP_C(inst).kind != IrOpKind::Block && OP_C(inst).kind != IrOpKind::VmExit && OP_C(inst).kind != IrOpKind::Undef)
                     return false;
                 break;
             }
