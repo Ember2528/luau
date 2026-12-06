@@ -44,6 +44,16 @@ inline constexpr unsigned kTempSlots = 1;   // 8 bytes of temporary space, such 
 inline constexpr unsigned kSpillSlots = 22; // slots for spilling temporary registers
 
 inline constexpr unsigned kStackSize = (kStashSlots + kTempSlots + kSpillSlots) * 8;
+#if LUA_VECTOR_DOUBLE == 1
+// Fixed unwind-safe save area placed directly above kStackSize for out-of-line owner-local cold stubs:
+// 18 volatile GPRs (x0..x17 = 144 B) + 24 volatile SIMD Q regs (q0..q7, q16..q31 = 384 B).
+inline constexpr unsigned kColdSaveGprOffset = kStackSize;
+inline constexpr unsigned kColdSaveSimdOffset = kStackSize + 144;
+inline constexpr unsigned kEntryStackSize = kStackSize + 144 + 384;
+static_assert(kColdSaveGprOffset % 16 == 0 && kColdSaveSimdOffset % 16 == 0 && kEntryStackSize % 16 == 0 && kEntryStackSize <= 4095);
+#else
+inline constexpr unsigned kEntryStackSize = kStackSize;
+#endif
 
 inline constexpr AddressA64 sSpillArea = mem(sp, (kStashSlots + kTempSlots) * 8);
 inline constexpr AddressA64 sTemporary = mem(sp, kStashSlots * 8);
@@ -190,6 +200,55 @@ inline void emitStoreTagImmA64(AssemblyBuilderA64& build, RegisterA64 regX, Addr
     emitLoadTagImm64A64(build, regX, tag);
     build.str(regX, addr);
 }
+
+#if LUA_VECTOR_DOUBLE == 1
+inline constexpr uint32_t kFastScratchGprA64 = 0x0fu;     // x0..x3
+inline constexpr uint32_t kRemainingVolGprA64 = 0x3fff0u; // x4..x17
+inline constexpr uint32_t kVolSimdMaskA64 = 0xffff00ffu;  // q0..q7, q16..q31
+inline constexpr uint32_t kFastScratchSimdA64 = 0x03u;    // q0, q1
+
+inline int32_t coldGprSlotOffsetA64(uint8_t regIdx)
+{
+    CODEGEN_ASSERT(regIdx <= 17);
+    return int32_t(kColdSaveGprOffset + regIdx * 8);
+}
+
+inline int32_t coldSimdSlotOffsetA64(uint8_t regIdx)
+{
+    if (regIdx < 8)
+        return int32_t(kColdSaveSimdOffset + regIdx * 16);
+    CODEGEN_ASSERT(regIdx >= 16 && regIdx < 32);
+    return int32_t(kColdSaveSimdOffset + (regIdx - 8) * 16);
+}
+
+inline void emitSaveColdRegsA64(AssemblyBuilderA64& build, uint32_t gprMask, uint32_t simdMask)
+{
+    for (uint8_t i = 0; i <= 17; ++i)
+    {
+        if (gprMask & (1u << i))
+            build.str(RegisterA64{KindA64::x, i}, mem(sp, coldGprSlotOffsetA64(i)));
+    }
+    for (uint8_t i = 0; i < 32; ++i)
+    {
+        if (simdMask & (1u << i))
+            build.str(RegisterA64{KindA64::q, i}, mem(sp, coldSimdSlotOffsetA64(i)));
+    }
+}
+
+inline void emitRestoreColdRegsA64(AssemblyBuilderA64& build, uint32_t gprMask, uint32_t simdMask)
+{
+    for (uint8_t i = 0; i < 32; ++i)
+    {
+        if (simdMask & (1u << i))
+            build.ldr(RegisterA64{KindA64::q, i}, mem(sp, coldSimdSlotOffsetA64(i)));
+    }
+    for (uint8_t i = 0; i <= 17; ++i)
+    {
+        if (gprMask & (1u << i))
+            build.ldr(RegisterA64{KindA64::x, i}, mem(sp, coldGprSlotOffsetA64(i)));
+    }
+}
+#endif
 
 } // namespace A64
 } // namespace CodeGen

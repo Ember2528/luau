@@ -30,7 +30,6 @@ struct IrLoweringA64
     IrLoweringA64(LogBuilder* logger, AssemblyBuilderA64& build, ModuleHelpers& helpers, IrFunction& function, LoweringStats* stats);
 
     void lowerInst(IrInst& inst, uint32_t index, const IrBlock& next);
-    void lowerNewVector(IrInst& inst, uint32_t index);
     void startBlock(const IrBlock& curr);
     void finishBlock(const IrBlock& curr, const IrBlock& next);
     void finishFunction();
@@ -78,6 +77,37 @@ struct IrLoweringA64
     IrBlock& blockOp(IrOp op) const;
     Label& labelOp(IrOp op) const;
 
+#if LUA_VECTOR_DOUBLE == 1
+    enum class ColdVecStubKind : uint8_t
+    {
+        EnsureStackLanes,
+        GetTableArrLanes,
+        CopyVec2Stack,
+        CopyVec2Heap,
+        CopyVec2Upval,
+    };
+
+    struct ColdVecStub
+    {
+        ColdVecStubKind kind;
+        StoreOwnerKind ownerKind = StoreOwnerKind::None;
+        Label self;
+        Label resume;
+        uint32_t liveGprMask = 0;
+        uint32_t liveSimdMask = 0;
+        RegisterA64 outReg = noreg;
+        RegisterA64 ownerReg = noreg;
+        RegisterA64 dstBaseReg = noreg;
+        RegisterA64 arrLanesReg = noreg;
+        RegisterA64 srcValReg = noreg;
+        int32_t dstDisp = 0;
+    };
+
+    void snapshotColdRegs(uint32_t& liveGprMask, uint32_t& liveSimdMask, RegisterA64 excludeGpr1 = noreg, RegisterA64 excludeGpr2 = noreg) const;
+    void emitCompareDoubleVecTagAndJump(ColdVecStub& stub, IrOp valOp, RegisterA64 srcVal, uint32_t index, RegisterA64 excludeGpr = noreg);
+    void emitColdVecStubs();
+#endif
+
     struct InterruptHandler
     {
         Label self;
@@ -105,6 +135,11 @@ struct IrLoweringA64
     std::vector<InterruptHandler> interruptHandlers;
     std::vector<ExitHandler> exitHandlers;
     DenseHashMap<uint32_t, uint32_t> exitHandlerMap;
+#if LUA_VECTOR_DOUBLE == 1
+    std::vector<ColdVecStub> coldVecStubs;
+    uint32_t cachedTagSrcInst = kInvalidInstIdx;
+    uint32_t cachedTagInst = kInvalidInstIdx;
+#endif
 
     uint32_t exitSyncAllocToken = 0;
     uint32_t exitSyncInstIdx = kInvalidInstIdx;
