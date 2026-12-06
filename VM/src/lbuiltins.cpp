@@ -1059,7 +1059,7 @@ static int luauF_vector(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 {
     if (nparams >= 2 && nresults <= 1 && ttisnumber(arg0) && ttisnumber(args))
     {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 #if LUA_VECTOR_SIZE == 4
         if (LUAU_LIKELY(nparams == 3))
 #else

@@ -578,7 +578,7 @@ reentry:
                 }
                 else
                 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
                     // fast-path: inline vector component access (avoids userdata checks)
                     if (ttisvector(rb))
                     {
@@ -662,7 +662,7 @@ reentry:
                         VM_PATCH_C(pc - 2, L->cachedslot);
                         VM_NEXT();
                     }
-#if !LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 1
                     else if (ttisvector(rb))
                     {
                         int ic = veccomponent(getstr(tsvalue(kv)));
@@ -827,7 +827,7 @@ reentry:
                             VM_NEXT();
                         }
                     }
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
                     else if (ttisvector(rc) && !h->metatable)
                     {
                         const TValue* res = luaH_getvectorinline(h, vvalue(rc));
@@ -1431,21 +1431,10 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-#if LUA_NANTAG
                     case LUA_TBOOLEAN:
                         pc += LUAU_INSN_D(insn);
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
-#else
-                        pc += LUAU_INSN_D(insn);
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
-                    case LUA_TBOOLEAN:
-                        pc += bvalue(ra) == bvalue(rb) ? LUAU_INSN_D(insn) : 1;
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-#endif
 
                     case LUA_TLIGHTUSERDATA:
                         pc += (pvalue(ra) == pvalue(rb) && lightuserdatatag(ra) == lightuserdatatag(rb)) ? LUAU_INSN_D(insn) : 1;
@@ -1566,21 +1555,10 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-#if LUA_NANTAG
                     case LUA_TBOOLEAN:
                         pc += 1;
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
-#else
-                        pc += 1;
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
-                    case LUA_TBOOLEAN:
-                        pc += bvalue(ra) != bvalue(rb) ? LUAU_INSN_D(insn) : 1;
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-#endif
 
                     case LUA_TLIGHTUSERDATA:
                         pc += (pvalue(ra) != pvalue(rb) || lightuserdatatag(ra) != lightuserdatatag(rb)) ? LUAU_INSN_D(insn) : 1;
@@ -3455,13 +3433,7 @@ reentry:
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-#if LUA_NANTAG
                 pc += int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
-#else
-                static_assert(LUA_TNIL == 0, "we expect type-1 to be negative iff type is nil");
-                // condition is equivalent to: int(ttisnil(ra)) != LUAU_INSN_AUX_NOT(aux)
-                pc += int((ttype(ra) - 1) ^ aux) < 0 ? LUAU_INSN_D(insn) : 1;
-#endif
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }
@@ -3472,12 +3444,8 @@ reentry:
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-#if LUA_NANTAG
                 uint32_t expected = LUA_NANTAG_FALSE | (LUAU_INSN_AUX_KB(aux) ? LUA_NANTAG_SUB_BIT : 0u);
                 pc += int(ra->tt.bits == expected) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
-#else
-                pc += int(ttisboolean(ra) && bvalue(ra) == int(LUAU_INSN_AUX_KB(aux))) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
-#endif
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }

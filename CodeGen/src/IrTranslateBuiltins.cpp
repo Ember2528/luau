@@ -40,7 +40,7 @@ static IrOp builtinLoadDouble(IrBuilder& build, IrOp arg)
 
 [[maybe_unused]] static IrOp emitVectorDot(IrBuilder& build, IrOp a, IrOp b)
 {
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
     return build.inst(IrCmd::DOT_VEC, a, b, build.constInt(4));
 #else
     return FFlag::LuauCodegenMultiLaneDot ? build.inst(IrCmd::DOT_VEC, a, b, build.constInt(3)) : build.inst(IrCmd::DOT_VEC, a, b);
@@ -853,8 +853,6 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
     if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
-    CODEGEN_ASSERT(LUA_VECTOR_SIZE == 3 || LUA_NANTAG || LUA_VECTOR_DOUBLE == 1);
-
     if (nparams == 2)
     {
         builtinCheckDouble(build, build.vmReg(arg), pcpos);
@@ -874,7 +872,7 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
             emitStoreVectorComponents(build, ra, xf, yf, build.constDouble(0.0), build.constDouble(0.0), /* tagW= */ false);
         }
     }
-#if LUA_VECTOR_SIZE == 4 && (LUA_VECTOR_DOUBLE == 1 || LUA_NANTAG)
+#if LUA_VECTOR_SIZE == 4
     else if (nparams >= 4)
     {
         // FASTCALL only customizes the first three operands; the fourth uses a contiguous argument register.
@@ -1496,7 +1494,7 @@ static BuiltinImplResult translateBuiltinVectorMap1(
         IrOp xr = build.inst(cmd, x1);
         IrOp yr = build.inst(cmd, y1);
         IrOp zr = build.inst(cmd, z1);
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
         IrOp wr = build.inst(cmd, build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(12)));
         emitStoreVectorComponents(build, ra, xr, yr, zr, wr, /* tagW= */ true);
 #else
@@ -1608,7 +1606,7 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
         build.beginBlock(block3);
 
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
         IrOp block4 = build.block(IrBlockKind::Internal);
         IrOp w = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(12));
         IrOp wmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(12));
@@ -1627,7 +1625,7 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
         IrOp ztemp = build.inst(IrCmd::MAX_FLOAT, zmin, z);
         IrOp zclamped = build.inst(IrCmd::MIN_FLOAT, zmax, ztemp);
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
         IrOp wclamped = build.inst(IrCmd::MIN_FLOAT, wmax, build.inst(IrCmd::MAX_FLOAT, wmin, w));
         emitStoreVectorComponents(build, ra, xclamped, yclamped, zclamped, wclamped, /* tagW= */ true);
 #else
@@ -1838,7 +1836,7 @@ BuiltinImplResult translateBuiltin(
         return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 2);
     case LBF_BUFFER_WRITEVECTORF32X3:
         return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 3);
-#if LUA_VECTOR_SIZE == 4 && (LUA_VECTOR_DOUBLE == 1 || LUA_NANTAG)
+#if LUA_VECTOR_SIZE == 4
     case LBF_BUFFER_READVECTORF32X4:
         return translateBuiltinBufferReadVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 4);
     case LBF_BUFFER_WRITEVECTORF32X4:
