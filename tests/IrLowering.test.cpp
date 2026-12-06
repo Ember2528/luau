@@ -2483,6 +2483,33 @@ end
                    2,
                    true
                ),
+#if LUA_VECTOR_DOUBLE == 1
+        R"(
+; function test($arg0) line 2
+bb_0:
+  CHECK_TAG R0, ttable, exit(entry)
+  JUMP bb_2
+bb_2:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  STORE_DOUBLE R1, 14
+  STORE_TAG R1, tnumber
+  %8 = LOAD_POINTER R0
+  CHECK_ARRAY_SIZE %8, 0i, bb_fallback_3
+  CHECK_NO_METATABLE %8, bb_fallback_4
+  CHECK_READONLY %8, bb_fallback_4
+  %12 = GET_ARR_ADDR %8, 0i
+  STORE_SPLIT_TVALUE %12, tnumber, 14, 0i
+  JUMP bb_linear_20
+bb_linear_20:
+  STORE_DOUBLE R1, 28
+  CHECK_ARRAY_SIZE %8, 1i, bb_fallback_6
+  STORE_SPLIT_TVALUE %12, tnumber, 28, 16i
+  STORE_SPLIT_TVALUE %12, tnumber, -14, 0i
+  INTERRUPT 8u
+  RETURN R0, 0i
+)"
+#else
         R"(
 ; function test($arg0) line 2
 bb_0:
@@ -2508,6 +2535,7 @@ bb_linear_15:
   INTERRUPT 8u
   RETURN R0, 0i
 )"
+#endif
     );
 }
 
@@ -2778,6 +2806,37 @@ end
                    2,
                    true
                ),
+#if LUA_VECTOR_DOUBLE == 1
+        R"(
+; function test($arg0, $arg1) line 2
+bb_0:
+  CHECK_TAG R0, ttable, exit(entry)
+  CHECK_TAG R1, tstring, exit(entry)
+  JUMP bb_2
+bb_2:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  STORE_DOUBLE R2, 2
+  STORE_TAG R2, tnumber
+  %10 = LOAD_POINTER R0
+  %11 = GET_SLOT_NODE_ADDR %10, 1u, K0 ('x')
+  CHECK_SLOT_MATCH %11, K0 ('x'), bb_fallback_3
+  CHECK_READONLY %10, bb_fallback_3
+  STORE_SPLIT_TVALUE %11, tnumber, 2, 0i
+  JUMP bb_linear_12
+bb_linear_12:
+  STORE_TAG R2, tnil
+  CHECK_ARRAY_SIZE %10, 0i, bb_fallback_5
+  CHECK_NO_METATABLE %10, bb_fallback_6
+  %65 = GET_ARR_ADDR %10, 0i
+  %66 = LOAD_TVALUE R2, 0i, tnil
+  STORE_TVALUE %65, %66, 0i
+  STORE_DOUBLE R2, 4
+  STORE_TAG R2, tnumber
+  INTERRUPT 8u
+  RETURN R2, 1i
+)"
+#else
         R"(
 ; function test($arg0, $arg1) line 2
 bb_0:
@@ -2807,6 +2866,7 @@ bb_linear_11:
   INTERRUPT 8u
   RETURN R2, 1i
 )"
+#endif
     );
 }
 
@@ -7759,6 +7819,64 @@ local function foo(n: number, t: {number})
 end
 )"
                ),
+#if LUA_VECTOR_DOUBLE == 1
+        R"(
+; function foo($arg0, $arg1) line 2
+bb_0:
+  CHECK_TAG R0, tnumber, exit(entry)
+  CHECK_TAG R1, ttable, exit(entry)
+  JUMP bb_4
+bb_4:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  STORE_DOUBLE R2, 0
+  STORE_TAG R2, tnumber
+  STORE_DOUBLE R5, 1
+  STORE_TAG R5, tnumber
+  %12 = LOAD_POINTER R1
+  CHECK_NO_METATABLE %12, bb_fallback_5
+  %14 = TABLE_LEN %12
+  %15 = INT_TO_NUM %14
+  STORE_DOUBLE R3, %15
+  STORE_TAG R3, tnumber
+  JUMP bb_6
+bb_6:
+  STORE_DOUBLE R4, 1
+  STORE_TAG R4, tnumber
+  %28 = LOAD_DOUBLE R3
+  JUMP_CMP_NUM R5, %28, not_le, bb_bytecode_3, bb_bytecode_2
+bb_bytecode_2:
+  INTERRUPT 5u
+  CHECK_TAG R5, tnumber, exit(5)
+  %36 = LOAD_POINTER R1
+  %37 = LOAD_DOUBLE R5
+  %38 = TRY_NUM_TO_INDEX %37, bb_fallback_8
+  %39 = SUB_INT %38, 1i
+  CHECK_ARRAY_SIZE %36, %39, bb_fallback_7
+  CHECK_NO_METATABLE %36, bb_fallback_8
+  %42 = GET_ARR_ADDR %36, %39
+  %43 = LOAD_TVALUE %42
+  STORE_TVALUE R6, %43
+  JUMP bb_9
+bb_9:
+  CHECK_TAG R2, tnumber, exit(6)
+  CHECK_TAG R6, tnumber, bb_fallback_10
+  %59 = LOAD_DOUBLE R2
+  %61 = ADD_NUM %59, R6
+  STORE_DOUBLE R2, %61
+  JUMP bb_11
+bb_11:
+  CHECK_GC
+  %68 = LOAD_DOUBLE R3
+  %69 = LOAD_DOUBLE R5
+  %70 = ADD_NUM %69, 1
+  STORE_DOUBLE R5, %70
+  JUMP_CMP_NUM %70, %68, le, bb_bytecode_2, bb_bytecode_3
+bb_bytecode_3:
+  INTERRUPT 8u
+  RETURN R2, 1i
+)"
+#else
         R"(
 ; function foo($arg0, $arg1) line 2
 bb_0:
@@ -7815,6 +7933,7 @@ bb_bytecode_3:
   INTERRUPT 8u
   RETURN R2, 1i
 )"
+#endif
     );
 }
 
@@ -9277,6 +9396,54 @@ return compute_tangent_space()
         CHECK(resVal == resVal);
         CHECK(resVal >= -6.0);
         CHECK(resVal <= 6.0);
+    }
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "DenseDoubleVectorArraysIr")
+{
+    const char* src = R"(
+local function copyDense(a, b, n)
+    for i = 1, n do
+        b[i] = a[i]
+    end
+    b[1] = a[1]
+    local sum = 0
+    for i, v in ipairs(b) do
+        sum += v.x
+    end
+    return sum
+end
+return copyDense
+)";
+    assemblyOptions.includeOutlinedCode = true;
+    std::string ir = getCodegenAssembly(src);
+    INFO(ir);
+    CHECK(ir.find("GET_DENSE_VEC") != std::string::npos);
+    CHECK(ir.find("SET_DENSE_VEC") != std::string::npos);
+    CHECK(ir.find("JUMP_IF_DENSE_VEC") != std::string::npos);
+
+    for (Luau::CodeGen::AssemblyOptions::Target target :
+         {Luau::CodeGen::AssemblyOptions::Target::X64_SystemV,
+          Luau::CodeGen::AssemblyOptions::Target::X64_Windows,
+          Luau::CodeGen::AssemblyOptions::Target::A64})
+    {
+        Luau::CompileOptions opts;
+        opts.optimizationLevel = 2;
+        std::string bc = Luau::compile(src, opts);
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+        lua_State* L = gs.get();
+        luaL_openlibs(L);
+        initializeCodegen(L);
+        REQUIRE(luau_load(L, "=DenseIr", bc.data(), bc.size(), 0) == 0);
+
+        Luau::CodeGen::AssemblyOptions asmOpts = assemblyOptions;
+        asmOpts.target = target;
+        Luau::CodeGen::LoweringStats stats;
+        std::string out = Luau::CodeGen::getAssembly(L, -1, asmOpts, &stats);
+        INFO(out);
+        CHECK_EQ(stats.loweringErrors, 0u);
+        CHECK(out.find("skipping (can't lower)") == std::string::npos);
     }
 }
 #endif

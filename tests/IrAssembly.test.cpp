@@ -1811,6 +1811,63 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesTagReuseAndBarrierInst")
         }
     }
 }
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "DenseDoubleVectorLoweringAndLimitRegs")
+{
+    auto emitDenseOps = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp fb = b.fallbackBlock(0);
+        IrOp next = b.block(IrBlockKind::Internal);
+        IrOp exitBlk = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp idx = b.inst(IrCmd::LOAD_INT, b.vmReg(1));
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, idx, b.vmReg(2), fb);
+        b.inst(IrCmd::SET_DENSE_VEC, tbl, b.constInt(3), b.vmReg(2), fb);
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, b.constInt(200), b.vmReg(3), fb);
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, b.constInt(100000000), b.vmReg(4), fb);
+        b.inst(IrCmd::SET_DENSE_VEC, tbl, idx, b.vmReg(3), fb);
+        b.inst(IrCmd::JUMP_IF_DENSE_VEC, tbl, next, exitBlk);
+
+        b.beginBlock(next);
+        b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(1));
+
+        b.beginBlock(exitBlk);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+
+        b.beginBlock(fb);
+        b.inst(IrCmd::SET_SAVEDPC, b.constUint(1));
+        b.inst(IrCmd::GET_TABLE, b.vmReg(2), b.vmReg(0), b.vmReg(1));
+        b.inst(IrCmd::JUMP, exitBlk);
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitDenseOps);
+            INFO(asmOut);
+            CHECK(!asmOut.empty());
+            if (target == AssemblyOptions::A64)
+            {
+                CHECK((asmOut.find("tbz") != std::string::npos || asmOut.find("tbnz") != std::string::npos));
+                CHECK(asmOut.find("movz") != std::string::npos);
+                CHECK(asmOut.find("movk") != std::string::npos);
+            }
+            else
+            {
+                CHECK(asmOut.find("vzeroupper") == std::string::npos);
+                CHECK(asmOut.find("ymm") == std::string::npos);
+                CHECK(asmOut.find("vmovupd") != std::string::npos);
+                CHECK(asmOut.find("FFF8000000000001h") != std::string::npos);
+            }
+        }
+    }
+}
 #endif
 
 TEST_SUITE_END();

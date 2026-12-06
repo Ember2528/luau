@@ -1145,7 +1145,304 @@ end
         lua_close(L2);
     }
 }
-#endif
 
+TEST_CASE("PackedTableLanesSweep")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    const char* src = R"(
+local t = {}
+for iter = 1, 100000 do
+    local k = (iter % 17) + 1
+    local hk = "h" .. tostring(iter % 7)
+    if iter % 3 == 0 then
+        t[k] = vector.create(iter, -iter, 0.5, iter + 1)
+        t[hk] = vector.create(iter * 2, 1, 2, 3)
+    elseif iter % 3 == 1 then
+        t[k] = nil
+        t[hk] = nil
+    else
+        t[k] = iter * 0.25
+        t[hk] = "str"
+    end
+end
+t[1] = vector.create(7, 8, 9, 10)
+return t
+)";
+
+    loadNanTagScript(L, "=PackedSweep", src, Luau::CodeGen::isSupported());
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    REQUIRE(lua_istable(L, -1));
+    const LuaTable* h = hvalue(L->top - 1);
+    size_t laneBytes = luaV_tablelanebytes(L->global, h);
+    CHECK(laneBytes <= 8192u);
+    luaC_validate(L);
+}
+
+TEST_CASE("DenseDoubleVectorArrays")
+{
+    auto runDenseCase = [](bool useCodegen)
+    {
+        if (useCodegen && !Luau::CodeGen::isSupported())
+            return;
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* src = R"(
+-- 1. Untyped array creation -> generic non-vector vs dense vector
+local u1 = table.create(32)
+assert(#u1 == 0 and u1[1] == nil and u1[32] == nil)
+for _, _ in ipairs(u1) do assert(false) end
+for _, _ in pairs(u1) do assert(false) end
+u1[5] = 42
+u1[6] = "hello"
+assert(#u1 == 6 and u1[5] == 42 and u1[6] == "hello")
+
+local u2 = table.create(32)
+u2[1] = vector.create(1, 2, 3, 4)
+u2[32] = vector.create(5, 6, 7, 8)
+assert(#u2 == 32 and u2[1] == vector.create(1, 2, 3, 4) and u2[2] == nil and u2[32] == vector.create(5, 6, 7, 8))
+
+-- 2. Filled dense vector creation, constant GETTABLEN/SETTABLEN, GETTABLE/SETTABLE, ipairs, pairs
+local d = table.create(20, vector.create(1, 2, 3, 4))
+assert(#d == 20)
+d[1] = vector.create(10, 20, 30, 40)
+d[2] = vector.create(11, 21, 31, 41)
+d.label = "dense"
+d[-1] = "neg"
+d.hvec = vector.create(99, 98, 97, 96)
+assert(d[1] == vector.create(10, 20, 30, 40) and d[2] == vector.create(11, 21, 31, 41) and d[20] == vector.create(1, 2, 3, 4))
+assert(d.label == "dense" and d[-1] == "neg" and d.hvec == vector.create(99, 98, 97, 96))
+
+local ipSum = 0
+local ipCount = 0
+for i, v in ipairs(d) do
+    ipCount += 1
+    ipSum += v.x
+end
+assert(ipCount == 20 and ipSum == 10 + 11 + 18 * 1)
+
+-- 3. Holes, #t boundary, ipairs stop, pairs skip
+d[5] = nil
+assert(#d == 20)
+local sh = table.create(8, vector.create(1, 2, 3, 4))
+sh[8] = nil
+assert(#sh == 7)
+for i = 5, 7 do sh[i] = nil end
+assert(#sh == 4)
+local ipHole = 0
+for i, v in ipairs(d) do
+    ipHole += 1
+    assert(i == ipHole)
+end
+assert(ipHole == 4)
+local pairVecCount = 0
+local pairHashCount = 0
+for k, v in pairs(d) do
+    if type(k) == "number" and k >= 1 then
+        pairVecCount += 1
+        assert(type(v) == "vector")
+    else
+        pairHashCount += 1
+    end
+end
+assert(pairVecCount == 19 and pairHashCount == 3)
+d[5] = vector.create(5, 5, 5, 5)
+assert(#d == 20)
+
+local coCnt, coSum = 0, 0
+local co = coroutine.create(function(t)
+    for _, v in ipairs(t) do
+        coCnt += 1
+        coSum += v.x
+    end
+end)
+assert(coroutine.resume(co, d))
+assert(coCnt == 20 and coSum == 10 + 11 + 5 + 17 * 1)
+
+-- 4. Empty table {} promotion & doubling dense growth + table.insert/remove
+local empty = {}
+for i = 1, 25 do
+    empty[i] = vector.create(i, i * 2, i * 3, i * 4)
+end
+assert(#empty == 25 and empty[25] == vector.create(25, 50, 75, 100))
+table.insert(empty, vector.create(26, 52, 78, 104))
+assert(#empty == 26 and empty[26].x == 26)
+local rem = table.remove(empty, 2)
+assert(rem == vector.create(2, 4, 6, 8) and #empty == 25 and empty[2] == vector.create(3, 6, 9, 12))
+
+-- 5. table.clone, table.clear, table.move (dense-dense overlap/non-overlap, dense->untyped, dense->generic), unpack, find, maxn, sort, freeze
+local cloned = table.clone(d)
+assert(#cloned == 20 and cloned[1] == d[1] and cloned.label == "dense" and cloned.hvec == d.hvec)
+cloned[1] = vector.create(0, 0, 0, 0)
+assert(d[1] == vector.create(10, 20, 30, 40))
+
+local dstMove = table.create(16)
+table.move(empty, 1, 10, 1, dstMove)
+assert(#dstMove == 10 and dstMove[10] == empty[10])
+table.move(dstMove, 1, 5, 3, dstMove) -- overlap forward
+assert(dstMove[7] == empty[5])
+table.move(dstMove, 3, 7, 1, dstMove) -- overlap backward
+assert(dstMove[1] == empty[1] and dstMove[5] == empty[5])
+
+local a1, a2, a3, a4 = table.unpack(empty, 1, 4)
+assert(a1 == empty[1] and a4 == empty[4])
+assert(table.find(empty, vector.create(26, 52, 78, 104)) == 25)
+assert(table.find(empty, vector.create(999, 0, 0, 0)) == nil)
+assert(table.find(empty, vector.create(1, 2, 3, 4), 2) == nil)
+assert(table.find(empty, vector.create(1, 2, 3, 4), 50) == nil)
+local eqProxy = setmetatable({}, { __eq = function() return false end })
+assert(table.find(empty, eqProxy) == nil)
+assert(table.maxn(d) == 20)
+
+table.clear(cloned)
+assert(#cloned == 0 and cloned[1] == nil and cloned.label == nil)
+
+local frozen = table.create(8, vector.create(2, 4, 6, 8))
+table.freeze(frozen)
+assert(frozen[1] == vector.create(2, 4, 6, 8))
+local okWrite = pcall(function() frozen[1] = vector.create(0, 0, 0, 0) end)
+local okSort = pcall(function() table.sort(frozen, function() return false end) end)
+assert(not okWrite and not okSort)
+
+-- 6. Metatables on DenseVec: __index on holes, __newindex ONLY on holes
+local mtLog = {}
+local mtab = table.create(8, vector.create(1, 1, 1, 1))
+mtab[4] = nil
+setmetatable(mtab, {
+    __index = function(_, k)
+        return "miss-" .. tostring(k)
+    end,
+    __newindex = function(t, k, v)
+        table.insert(mtLog, tostring(k))
+        rawset(t, k, v)
+    end,
+})
+assert(mtab[1] == vector.create(1, 1, 1, 1) and mtab[4] == "miss-4" and mtab[12] == "miss-12")
+mtab[1] = vector.create(2, 2, 2, 2) -- overwrite non-hole: must NOT fire __newindex
+assert(#mtLog == 0 and mtab[1] == vector.create(2, 2, 2, 2))
+mtab[4] = vector.create(4, 4, 4, 4) -- write hole: MUST fire __newindex
+assert(#mtLog == 1 and mtLog[1] == "4" and mtab[4] == vector.create(4, 4, 4, 4))
+
+-- Readonly table with metamethod skips metacache safely
+local vecMt = table.create(4, vector.create(3, 3, 3, 3))
+vecMt.__index = vecMt
+table.freeze(vecMt)
+local sub = setmetatable({}, vecMt)
+assert(sub[1] == vector.create(3, 3, 3, 3))
+
+-- 7. Demotion on non-vector write + bit-exact hole-sentinel NaN preservation
+local demo = table.create(12, vector.create(3, 4, 5, 6))
+demo.extra = vector.create(7, 8, 9, 10)
+demo[5] = "demoted"
+assert(#demo == 12 and demo[5] == "demoted" and demo[1] == vector.create(3, 4, 5, 6) and demo.extra == vector.create(7, 8, 9, 10))
+table.sort(empty, function(lhs, rhs) return lhs.x > rhs.x end)
+assert(empty[1].x >= empty[2].x)
+
+local buf = buffer.create(8)
+buffer.writeu32(buf, 0, 0x00000001)
+buffer.writeu32(buf, 4, 0xfff80000)
+local holeNan = buffer.readf64(buf, 0)
+local nanVec = vector.create(holeNan, 2, 3, 4)
+local nanArr = table.create(8, vector.create(1, 1, 1, 1))
+nanArr[3] = nanVec
+assert(nanArr[3] ~= nil)
+local readBack = nanArr[3]
+buffer.writef64(buf, 0, readBack.x)
+assert(buffer.readu32(buf, 0) == 0x00000001 and buffer.readu32(buf, 4) == 0xfff80000)
+
+local nanArr2 = table.create(8, nanVec)
+assert(nanArr2[8] ~= nil)
+buffer.writef64(buf, 0, nanArr2[8].x)
+assert(buffer.readu32(buf, 0) == 0x00000001 and buffer.readu32(buf, 4) == 0xfff80000)
+
+return d, u2
+)";
+
+        loadNanTagScript(L, "=DenseVecTest", src, useCodegen);
+
+        int status = lua_pcall(L, 0, 2, 0);
+        if (status != 0)
+            FAIL_CHECK(std::string(lua_tostring(L, -1)));
+        REQUIRE(status == 0);
+
+        // 8. C API inspection & mutation on dense arrays (lua_rawgeti, lua_rawget, lua_rawseti, lua_rawset, lua_rawiter)
+        REQUIRE(lua_istable(L, -2));
+        REQUIRE(lua_istable(L, -1));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 2)));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 1)));
+
+        int niter = 0;
+        int iterCount = 0;
+        while ((niter = lua_rawiter(L, -2, niter)) != -1)
+        {
+            iterCount++;
+            lua_pop(L, 2);
+        }
+        CHECK_EQ(iterCount, 23); // 20 dense + label + -1 + hvec
+
+        lua_rawgeti(L, -2, 1);
+        CHECK_EQ(lua_type(L, -1), LUA_TVECTOR);
+        lua_pop(L, 1);
+
+        lua_pushnumber(L, 2);
+        lua_rawget(L, -3);
+        CHECK_EQ(lua_type(L, -1), LUA_TVECTOR);
+        lua_pop(L, 1);
+
+        lua_pushvector3(L, 12, 13, 14);
+        lua_rawseti(L, -3, 3);
+        CHECK(luai_isdensevecarray(hvalue(L->top - 2)));
+
+        lua_pushnumber(L, 4);
+        lua_pushstring(L, "c_demote");
+        lua_rawset(L, -4);
+        CHECK(!luai_isdensevecarray(hvalue(L->top - 2)));
+
+        luaC_validate(L);
+    };
+
+    runDenseCase(false);
+    runDenseCase(true);
+
+    // 9. Exhaustive OOM injection across dense creation, untyped promotion, dense grow, and dense->TableLanes demotion
+    const char* oomSrc = R"(
+local a = table.create(64)
+a[1] = vector.create(1, 2, 3, 4)
+local b = table.create(64, vector.create(2, 3, 4, 5))
+b.extra = vector.create(9, 8, 7, 6)
+b[65] = vector.create(3, 4, 5, 6)
+local c = {}
+for i = 1, 20 do c[i] = vector.create(i, 0, 0, 0) end
+b[1] = "demote"
+c[2] = "demote"
+local d = table.clone(a)
+return d[1].x
+)";
+    std::string oomBc = compileNanTagScript(oomSrc, /*optimizationLevel=*/1);
+
+    for (int k = 1;; ++k)
+    {
+        OomAllocState st;
+        lua_State* L = lua_newstate(oomAlloc, &st);
+        luaL_openlibs(L);
+        loadNanTagBytecode(L, "=DenseOom", oomBc, /*enableCodegen=*/false);
+        st.failAt = k;
+        st.active = true;
+        int status = lua_pcall(L, 0, 1, 0);
+        st.active = false;
+        luaC_validate(L);
+        lua_close(L);
+        CHECK_EQ(st.liveBytes, 0u);
+        if (!st.triggered)
+        {
+            CHECK_EQ(status, 0);
+            break;
+        }
+    }
+}
+#endif
 
 TEST_SUITE_END();
