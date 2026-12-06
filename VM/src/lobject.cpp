@@ -67,6 +67,68 @@ LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
     memcpy(dest, lanes, sizeof(lanes));
 }
 #endif
+
+static constexpr uint32_t luai_fastnodekeytag(int tag)
+{
+    return (tag < LUA_T_COUNT && (((1u << uint32_t(tag)) & LUA_TKEY_SPECIAL_MASK) == 0)) ? luai_encodenantag(tag) : 0u;
+}
+
+alignas(64) const uint32_t luaO_keytt_fast_nantag[16] = {
+    luai_fastnodekeytag(0),
+    luai_fastnodekeytag(1),
+    luai_fastnodekeytag(2),
+    luai_fastnodekeytag(3),
+    luai_fastnodekeytag(4),
+    luai_fastnodekeytag(5),
+    luai_fastnodekeytag(6),
+    luai_fastnodekeytag(7),
+    luai_fastnodekeytag(8),
+    luai_fastnodekeytag(9),
+    luai_fastnodekeytag(10),
+    luai_fastnodekeytag(11),
+    luai_fastnodekeytag(12),
+    luai_fastnodekeytag(13),
+    luai_fastnodekeytag(14),
+    luai_fastnodekeytag(15),
+};
+
+static_assert(
+    luai_fastnodekeytag(LUA_TSTRING) == luai_encodenantag(LUA_TSTRING) && luai_fastnodekeytag(LUA_TNUMBER) == luai_encodenantag(LUA_TNUMBER) &&
+        luai_fastnodekeytag(LUA_TTABLE) == luai_encodenantag(LUA_TTABLE),
+    "Common node key types must use fast NaNTag LUT"
+);
+static_assert(
+    luai_fastnodekeytag(LUA_TBOOLEAN) == 0u && luai_fastnodekeytag(LUA_TFUNCTION) == 0u,
+    "Special node key types must route to luaO_getspecialnodekey"
+);
+#if LUA_NANTAG_INLINE_VEC
+static_assert(luai_fastnodekeytag(LUA_TVECTOR) == 0u, "Inline float vector node keys must route to luaO_getspecialnodekey");
+#elif LUA_VECTOR_DOUBLE == 1
+static_assert(luai_fastnodekeytag(LUA_TVECTOR) == luai_encodenantag(LUA_TVECTOR), "GC double vector node keys must use fast NaNTag LUT");
+#endif
+
+LUAU_NOINLINE void luaO_getspecialnodekey(TValue* out, const LuaNode* node)
+{
+    uint32_t tt = node->key.tt;
+#if LUA_NANTAG_INLINE_VEC
+    if (tt == LUA_TVECTOR)
+    {
+        memcpy(out, node->key.value.p, sizeof(TValue));
+        return;
+    }
+#endif
+    out->value = node->key.value;
+    out->extra[0] = 0;
+    if (tt == LUA_TBOOLEAN)
+    {
+        out->tt.bits = node->key.value.b ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE;
+    }
+    else
+    {
+        LUAU_ASSERT(tt == LUA_TFUNCTION);
+        out->tt.bits = luai_closurenantag(&node->key.value.gc->cl);
+    }
+}
 #else
 const TValue luaO_nilobject_ = {{NULL}, {0}, LUA_TNIL};
 #endif
