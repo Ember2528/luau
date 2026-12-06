@@ -199,6 +199,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::LOAD_DOUBLE:
     case IrCmd::LOAD_INT:
     case IrCmd::LOAD_FLOAT:
+    case IrCmd::LOAD_INLINE_INT:
     case IrCmd::LOAD_TVALUE:
     case IrCmd::CMP_ANY:
     case IrCmd::CMP_TAG:
@@ -224,6 +225,9 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::GET_TYPEOF:
     case IrCmd::NEWCLOSURE:
     case IrCmd::FINDUPVAL:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_OBJECT_CLASS:
         break;

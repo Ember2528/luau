@@ -112,6 +112,8 @@ const char* getCmdName(IrCmd cmd)
         return "LOAD_INT";
     case IrCmd::LOAD_FLOAT:
         return "LOAD_FLOAT";
+    case IrCmd::LOAD_INLINE_INT:
+        return "LOAD_INLINE_INT";
     case IrCmd::LOAD_TVALUE:
         return "LOAD_TVALUE";
     case IrCmd::LOAD_ENV:
@@ -410,6 +412,12 @@ const char* getCmdName(IrCmd cmd)
         return "CHECK_BUFFER_LEN";
     case IrCmd::CHECK_USERDATA_TAG:
         return "CHECK_USERDATA_TAG";
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+        return "CHECK_FAST_UDATA_TAG";
+    case IrCmd::CHECK_FAST_LUD_TAG:
+        return "CHECK_FAST_LUD_TAG";
+    case IrCmd::CHECK_FATHANDLE_KIND:
+        return "CHECK_FATHANDLE_KIND";
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
         return "CHECK_FAST_OBJECT_SLOT";
     case IrCmd::CHECK_OBJECT_CLASS:

@@ -164,6 +164,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::LOAD_DOUBLE:
         return IrValueKind::Double;
     case IrCmd::LOAD_INT:
+    case IrCmd::LOAD_INLINE_INT:
         return IrValueKind::Int;
     case IrCmd::LOAD_FLOAT:
         return IrValueKind::Float;
@@ -357,6 +358,9 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_OBJECT_CLASS:
     case IrCmd::CHECK_CMP_NUM:

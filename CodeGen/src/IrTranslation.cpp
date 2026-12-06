@@ -107,6 +107,14 @@ static LuauBytecodeType getRecordedVmRegType(IrBuilder& build, uint8_t bcType, i
 
 static void checkUserdataWithFeedback(IrBuilder& build, const BytecodeUserdataFeedback& feedback, IrOp fallback, int pcpos)
 {
+    if (build.function.envInfo.isUdataImmutable(feedback.tag))
+    {
+        build.inst(IrCmd::CHECK_FAST_UDATA_TAG, build.vmReg(feedback.reg), build.constInt(feedback.tag), fallback);
+        recordFallbackTagMismatch(build, fallback, build.vmReg(feedback.reg), pcpos, LUA_TUSERDATA);
+        recordFallbackUserdataTag(build, fallback, build.vmReg(feedback.reg), pcpos);
+        return;
+    }
+
     build.loadAndCheckTag(build.vmReg(feedback.reg), LUA_TUSERDATA, fallback);
     recordFallbackTagMismatch(build, fallback, build.vmReg(feedback.reg), pcpos, LUA_TUSERDATA);
 
@@ -784,9 +792,11 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
 
         return;
     }
-    else if (!isUserdataBytecodeType(bcTypes.a) &&
-             (FFlag::LuauCodegenRuntimeFeedback ? !isGenericArithFeedback(recordedA) && vectorB : bcTypes.b == LBC_TYPE_VECTOR) &&
-             (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV))
+    else if (
+        !isUserdataBytecodeType(bcTypes.a) &&
+        (FFlag::LuauCodegenRuntimeFeedback ? !isGenericArithFeedback(recordedA) && vectorB : bcTypes.b == LBC_TYPE_VECTOR) &&
+        (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV)
+    )
     {
         if (FFlag::LuauCodegenRuntimeFeedback)
         {
@@ -870,9 +880,11 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
         translateBinaryNumericFallbackIfRequired(build, fallback, ra, opb, opc, tm, pcpos);
         return;
     }
-    else if ((FFlag::LuauCodegenRuntimeFeedback ? vectorA && !isUserdataBytecodeType(bcTypes.b) && !isGenericArithFeedback(recordedB)
-                                                : bcTypes.a == LBC_TYPE_VECTOR && !isUserdataBytecodeType(bcTypes.b)) &&
-             (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV))
+    else if (
+        (FFlag::LuauCodegenRuntimeFeedback ? vectorA && !isUserdataBytecodeType(bcTypes.b) && !isGenericArithFeedback(recordedB)
+                                           : bcTypes.a == LBC_TYPE_VECTOR && !isUserdataBytecodeType(bcTypes.b)) &&
+        (tm == TM_MUL || tm == TM_DIV || tm == TM_IDIV)
+    )
     {
         if (FFlag::LuauCodegenRuntimeFeedback)
         {
@@ -2066,6 +2078,118 @@ void translateInstGetImport(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::GET_CACHED_IMPORT, build.vmReg(ra), build.vmConst(k), build.constImport(aux), build.constUint(pcpos + 1));
 }
 
+static void emitInlineFieldRead(IrBuilder& build, const VmEnvironmentInfo::InlineFieldEntry& field, int ra, int rb)
+{
+    if (field.kind == 0)
+    {
+        switch (field.fieldType)
+        {
+        case LUA_DFIELD_F32:
+        {
+            IrOp f = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(rb), build.constInt(field.offsetOrBit));
+            IrOp d = build.inst(IrCmd::FLOAT_TO_NUM, f);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_F64:
+        {
+            CODEGEN_ASSERT(field.offsetOrBit == 0);
+            IrOp d = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(rb));
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_I32:
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(field.offsetOrBit), build.constInt(4));
+            IrOp d = build.inst(IrCmd::INT_TO_NUM, v);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_U32:
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(field.offsetOrBit), build.constInt(4));
+            IrOp d = build.inst(IrCmd::UINT_TO_NUM, v);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_U16:
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(field.offsetOrBit), build.constInt(2));
+            IrOp d = build.inst(IrCmd::UINT_TO_NUM, v);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_U8:
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(field.offsetOrBit), build.constInt(1));
+            IrOp d = build.inst(IrCmd::UINT_TO_NUM, v);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            break;
+        }
+        case LUA_DFIELD_BOOL:
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(field.offsetOrBit), build.constInt(1));
+            IrOp b = build.inst(IrCmd::CMP_INT, v, build.constInt(0), build.cond(IrCondition::NotEqual));
+            build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), b);
+            break;
+        }
+        default:
+            CODEGEN_ASSERT(!"Unsupported inline valuetype fieldType");
+            break;
+        }
+        return;
+    }
+
+    // Fat-handle subid bitfield (stored in TValue::extra at byte offset 8)
+    uint32_t bitOffset = field.offsetOrBit;
+    uint32_t bitWidth = field.bitWidth;
+    bool isSigned = field.fieldType != 0;
+
+    if (!isSigned && (bitOffset % 8) == 0 && (bitWidth == 8 || bitWidth == 16 || bitWidth == 32))
+    {
+        int byteWidth = int(bitWidth / 8);
+        int byteOffset = int(offsetof(TValue, extra) + bitOffset / 8);
+        if ((byteOffset % byteWidth) == 0)
+        {
+            IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(byteOffset), build.constInt(byteWidth));
+            IrOp d = build.inst(IrCmd::UINT_TO_NUM, v);
+            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            return;
+        }
+    }
+
+    IrOp v = build.inst(IrCmd::LOAD_INLINE_INT, build.vmReg(rb), build.constInt(int(offsetof(TValue, extra))), build.constInt(4));
+    if (isSigned)
+    {
+        uint32_t lshift = 32u - (bitOffset + bitWidth);
+        if (lshift > 0)
+            v = build.inst(IrCmd::BITLSHIFT_UINT, v, build.constInt(int(lshift)));
+        uint32_t rshift = 32u - bitWidth;
+        if (rshift > 0)
+            v = build.inst(IrCmd::BITARSHIFT_UINT, v, build.constInt(int(rshift)));
+        IrOp d = build.inst(IrCmd::INT_TO_NUM, v);
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
+    else
+    {
+        if (bitOffset > 0)
+            v = build.inst(IrCmd::BITRSHIFT_UINT, v, build.constInt(int(bitOffset)));
+        if (bitWidth < 32u)
+            v = build.inst(IrCmd::BITAND_UINT, v, build.constInt(int((uint32_t(1) << bitWidth) - 1u)));
+        IrOp d = build.inst(IrCmd::UINT_TO_NUM, v);
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), d);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+    }
+}
+
 void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
 {
     int ra = LUAU_INSN_A(*pc);
@@ -2220,15 +2344,26 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
+    SmallVector<const VmEnvironmentInfo::InlineFieldEntry*, 4> inlineMatches;
     SmallVector<const VmEnvironmentInfo::FastObjectMemberEntry*, 4> objectMatches;
-    if (FFlag::DebugLuauUserDefinedClassesRuntime && bcTypes.a != LBC_TYPE_TABLE && build.function.proto &&
-        !build.function.envInfo.fastObjectMembers.empty())
+    if (bcTypes.a != LBC_TYPE_TABLE && build.function.proto)
     {
         const void* keyStr = gco2ts(build.function.proto->k[aux].value.gc);
-        for (const VmEnvironmentInfo::FastObjectMemberEntry& entry : build.function.envInfo.fastObjectMembers)
+        if (!build.function.envInfo.inlineFields.empty())
         {
-            if (entry.namePtr == keyStr && objectMatches.size() < 4)
-                objectMatches.push_back(&entry);
+            for (const VmEnvironmentInfo::InlineFieldEntry& entry : build.function.envInfo.inlineFields)
+            {
+                if (entry.namePtr == keyStr && inlineMatches.size() < 4)
+                    inlineMatches.push_back(&entry);
+            }
+        }
+        if (FFlag::DebugLuauUserDefinedClassesRuntime && !build.function.envInfo.fastObjectMembers.empty())
+        {
+            for (const VmEnvironmentInfo::FastObjectMemberEntry& entry : build.function.envInfo.fastObjectMembers)
+            {
+                if (entry.namePtr == keyStr && objectMatches.size() < 4)
+                    objectMatches.push_back(&entry);
+            }
         }
     }
 
@@ -2258,7 +2393,7 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
-    bool hasNonTableFastPaths = !objectMatches.empty();
+    bool hasNonTableFastPaths = !inlineMatches.empty() || !objectMatches.empty();
     IrOp fallback = build.fallbackBlock(pcpos);
     IrOp nonTableFallback = hasNonTableFastPaths ? build.fallbackBlock(pcpos) : fallback;
 
@@ -2281,6 +2416,20 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
 
     if (hasNonTableFastPaths)
     {
+        for (size_t i = 0; i < inlineMatches.size(); i++)
+        {
+            const VmEnvironmentInfo::InlineFieldEntry& field = *inlineMatches[i];
+            bool isLast = (i + 1 == inlineMatches.size()) && objectMatches.empty();
+            IrOp failBlock = isLast ? fallback : build.fallbackBlock(pcpos);
+            if (field.kind == 0)
+                build.inst(IrCmd::CHECK_FAST_LUD_TAG, build.vmReg(rb), build.constInt(field.tagOrKind), failBlock);
+            else
+                build.inst(IrCmd::CHECK_FATHANDLE_KIND, build.vmReg(rb), build.constInt(field.tagOrKind), failBlock);
+
+            emitInlineFieldRead(build, field, ra, rb);
+            build.inst(IrCmd::JUMP, next);
+            build.beginBlock(failBlock);
+        }
         for (size_t i = 0; i < objectMatches.size(); i++)
         {
             const VmEnvironmentInfo::FastObjectMemberEntry& m = *objectMatches[i];

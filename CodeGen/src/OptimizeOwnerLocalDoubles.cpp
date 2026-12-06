@@ -495,6 +495,9 @@ void optimizeOwnerLocalDoubles(IrFunction& function)
                         setRegHint(checkedReg, tag == LUA_TVECTOR ? kHintVec : kHintNonVec);
                     break;
                 }
+                case IrCmd::CHECK_FAST_UDATA_TAG:
+                case IrCmd::CHECK_FAST_LUD_TAG:
+                case IrCmd::CHECK_FATHANDLE_KIND:
                 case IrCmd::CHECK_FAST_OBJECT_SLOT:
                 case IrCmd::CHECK_OBJECT_CLASS:
                 {

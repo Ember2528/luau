@@ -1912,6 +1912,8 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             state.substituteOrRecordVmRegLoad(inst);
         }
         break;
+    case IrCmd::LOAD_INLINE_INT:
+        break;
     case IrCmd::LOAD_TVALUE:
         if (OP_A(inst).kind == IrOpKind::VmReg)
         {
@@ -2027,10 +2029,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT &&
-                    (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA && value != LUA_TOBJECT && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA && value != LUA_TOBJECT)
 #endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)
@@ -2279,7 +2282,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
             )
                 canSplitTvalueStore = true;
-            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TOBJECT && isGCO(tag) && value.kind == IrOpKind::Inst)
+            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TUSERDATA && tag != LUA_TOBJECT && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2704,6 +2707,90 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
 
         if (int(state.useradataTagCache.size()) < FInt::LuauCodeGenReuseUdataTagLimit)
             state.useradataTagCache.push_back(index);
+        break;
+    }
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    {
+        uint8_t utag = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TUSERDATA)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TUSERDATA);
+        if (knownFast == utag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TUSERDATA, utag);
+        break;
+    }
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    {
+        uint8_t ltag = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TLIGHTUSERDATA)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TLIGHTUSERDATA);
+        if (knownFast == ltag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TLIGHTUSERDATA, ltag);
+        break;
+    }
+    case IrCmd::CHECK_FATHANDLE_KIND:
+    {
+        uint8_t subtag = uint8_t(128 + function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TUSERDATA)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TUSERDATA);
+        if (knownFast == subtag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TUSERDATA, subtag);
         break;
     }
     case IrCmd::CHECK_FAST_OBJECT_SLOT:

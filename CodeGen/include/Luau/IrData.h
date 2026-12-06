@@ -72,6 +72,12 @@ enum class IrCmd : uint8_t
     // B: int (offset from the start of TValue)
     LOAD_FLOAT,
 
+    // Load an unsigned/raw integer field (1=u8, 2=u16, 4=u32/i32) from inline TValue payload/extra (offset 0..11)
+    // A: Rn
+    // B: int (byte offset from the start of TValue, aligned to width, offset + width <= 12)
+    // C: int (byte width: 1, 2, or 4)
+    LOAD_INLINE_INT,
+
     // Load a TValue from memory
     // A: Rn or Kn or pointer (TValue)
     // B: int/none (optional 'A' pointer offset)
@@ -789,6 +795,27 @@ enum class IrCmd : uint8_t
     // C: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_USERDATA_TAG,
+
+    // Fused guard checking both LUA_TUSERDATA and an immutable fast userdata tag via NaNTag bits
+    // A: Rn
+    // B: int (tag)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_FAST_UDATA_TAG,
+
+    // Fused guard checking both LUA_TLIGHTUSERDATA and a fast inline value userdata tag (0..31) via NaNTag bits
+    // A: Rn
+    // B: int (tag 0..31)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_FAST_LUD_TAG,
+
+    // Fused guard checking both LUA_TUSERDATA and a GC-rooted fat handle kind (0..7) via NaNTag bits
+    // A: Rn
+    // B: int (kind 0..7)
+    // C: block/vmexit/undef
+    // When undef is specified instead of a block, execution is aborted on check failure
+    CHECK_FATHANDLE_KIND,
 
     // Fused guard checking both LUA_TOBJECT and a fast LuauClass slot (0..7) via NaNTag bits
     // A: Rn
@@ -1685,6 +1712,18 @@ struct VmExitSyncInfo
 
 struct VmEnvironmentInfo
 {
+    static constexpr int kUdataTagLimit = 128;
+
+    struct InlineFieldEntry
+    {
+        const void* namePtr = nullptr; // interned TString* pointer identity
+        uint8_t kind = 0;              // 0 = valuetype (fast lud), 1 = fathandle subid bitfield
+        uint8_t tagOrKind = 0;         // fast lud tag (0..31) or fathandle kind (0..7)
+        uint8_t fieldType = 0;         // lua_DirectFieldType or (0=unsigned, 1=signed)
+        uint8_t offsetOrBit = 0;       // byte offset (0..11) or bit offset (0..31)
+        uint8_t bitWidth = 0;          // bit width (1..32) for fathandle subid
+    };
+
     struct FastObjectMemberEntry
     {
         const void* namePtr = nullptr; // interned TString* pointer identity
@@ -1694,7 +1733,33 @@ struct VmEnvironmentInfo
 
     bool hasPcall = false;
     bool hasXpcall = false;
+    bool hasImmutableUdata = false;
+    uint8_t udataFastSlot[kUdataTagLimit] = {};
+    uint8_t udataImmutable[kUdataTagLimit] = {};
+    uint8_t udataCaps[kUdataTagLimit] = {};
+    std::vector<InlineFieldEntry> inlineFields;
     std::vector<FastObjectMemberEntry> fastObjectMembers;
+
+    VmEnvironmentInfo()
+    {
+        memset(udataFastSlot, 0xff, sizeof(udataFastSlot));
+    }
+
+    bool isUdataImmutable(int utag) const
+    {
+        return unsigned(utag) < unsigned(kUdataTagLimit) && udataImmutable[utag] != 0;
+    }
+
+    void setUdataImmutable(int utag, uint8_t fastSlot = 0xff, uint8_t caps = 0)
+    {
+        if (unsigned(utag) < unsigned(kUdataTagLimit))
+        {
+            hasImmutableUdata = true;
+            udataImmutable[utag] = 1;
+            udataFastSlot[utag] = fastSlot;
+            udataCaps[utag] = caps;
+        }
+    }
 };
 
 struct IrFunction

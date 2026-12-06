@@ -7,6 +7,7 @@
 
 #include "lbuiltins.h"
 #include "lbytecode.h"
+#include "lclass.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"
@@ -69,6 +70,38 @@ namespace Luau
 {
 namespace CodeGen
 {
+
+static LUAU_NOINLINE void callFastLudDirectFieldAliased(lua_UserdataDirectFieldGet fn, const TValue* rb, void* resultarg)
+{
+    TValue vcopy = *rb;
+    fn(&vcopy.value, resultarg);
+}
+
+static LUAU_NOINLINE void invokeDirectAccessLud(
+    lua_UserdataDirectAccess fn,
+    lua_State* L,
+    const TValue* self,
+    int atom,
+    uint16_t* cachedslot,
+    int utag
+)
+{
+    TValue vcopy = *self;
+    fn(L, &vcopy.value, atom, cachedslot, utag);
+}
+
+static LUAU_NOINLINE int invokeDirectNamecallLud(
+    lua_UserdataDirectNamecall fn,
+    lua_State* L,
+    const TValue* self,
+    int atom,
+    uint16_t* cachedslot,
+    int utag
+)
+{
+    TValue vcopy = *self;
+    return fn(L, &vcopy.value, atom, cachedslot, utag);
+}
 
 #if LUA_VECTOR_DOUBLE == 1
 static LUAU_NOINLINE bool forgLoopNodeIterSlow(lua_State* L, TValue* ra, const LuaNode* n)
@@ -567,17 +600,17 @@ Closure* callNamecall(lua_State* L, const Instruction* pc, StkId base, TValue* k
         StkId ra = VM_REG(LUAU_INSN_A(insn));
         StkId rb = VM_REG(LUAU_INSN_B(insn));
 
-        if (ttisuserdata(rb))
+        if (ttisrealuserdata(rb) || (ttisfastlud(rb) && L->global->ext))
         {
-            int utag = uvalue(rb)->tag;
-            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
+            bool isLud = ttisfastlud(rb);
+            int utag = isLud ? fastludtag(rb) : userdatatag(rb);
+            lua_UdataDirectAccessData& udatadirect = isLud ? L->global->ext->luddirect[utag] : L->global->udatadirect[utag];
             lua_UserdataDirectNamecall onudatanamecall = udatadirect.namecall;
             TValue* tm = &udatadirect.namecalltm;
 
             if (LUAU_LIKELY(onudatanamecall != nullptr && !ttisnil(tm)))
             {
                 TString* name = tsvalue(VM_KV(kidx));
-                void* udata = uvalue(rb)->data;
 
                 // note: order of copies allows rb to alias ra+1 or ra
                 setobj2s(L, ra + 1, rb);
@@ -597,7 +630,8 @@ Closure* callNamecall(lua_State* L, const Instruction* pc, StkId base, TValue* k
                 LUAU_ASSERT(name->atom >= 0);
 
                 uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
-                int results = onudatanamecall(L, udata, name->atom, &cachedslot, utag);
+                int results = LUAU_UNLIKELY(isLud) ? invokeDirectNamecallLud(onudatanamecall, L, L->base, name->atom, &cachedslot, utag)
+                                                   : onudatanamecall(L, uvalue(L->base)->data, name->atom, &cachedslot, utag);
 
                 // update cached slot if instruction didn't deoptimize
                 if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*namecallpc) == LOP_NAMECALLUDATA)
@@ -724,84 +758,329 @@ const Instruction* executeSETGLOBAL(lua_State* L, const Instruction* pc, StkId b
     return pc;
 }
 
+static LUAU_NOINLINE const Instruction* executeGETUDATAKS(lua_State* L, const Instruction* pc, StkId base, TValue* k, Instruction insn, uint32_t aux)
+{
+    uint32_t kidx = LUAU_INSN_AUX_KV16(aux);
+    StkId rb = VM_REG(LUAU_INSN_B(insn));
+    TValue* kv = VM_KV(kidx);
+    LUAU_ASSERT(ttisstring(kv));
+
+    if (LUAU_LIKELY(ttisrealuserdata(rb) || (ttisfastlud(rb) && L->global->ext)))
+    {
+        bool isLud = ttisfastlud(rb);
+        int utag = isLud ? fastludtag(rb) : userdatatag(rb);
+        lua_UdataDirectAccessData& udatadirect = isLud ? L->global->ext->luddirect[utag] : L->global->udatadirect[utag];
+        lua_UserdataDirectAccess onudataindex = udatadirect.index;
+        TValue* tm = &udatadirect.indextm;
+
+        if (LUAU_LIKELY(onudataindex != nullptr && !ttisnil(tm)))
+        {
+            // note: it's safe to push arguments past top for complicated reasons (see top of the file)
+            LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
+            StkId top = L->top;
+            setobj2s(L, top + 0, tm);
+            setobj2s(L, top + 1, rb);
+            setobj2s(L, top + 2, kv);
+            L->top += 3;
+
+            L->ci->savedpc = pc;
+
+            ++L->nCcalls;
+
+            if (L->nCcalls >= LUAI_MAXCCALLS)
+                luaD_checkCstack(L);
+
+            luau_setupcci(L, 1, top);
+
+            uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
+            if (LUAU_UNLIKELY(isLud))
+                invokeDirectAccessLud(onudataindex, L, L->base, tsvalue(kv)->atom, &cachedslot, utag);
+            else
+                onudataindex(L, uvalue(L->base)->data, tsvalue(kv)->atom, &cachedslot, utag);
+
+            // update cached slot if instruction didn't deoptimize
+            if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(pc - 2)) == LOP_GETUDATAKS)
+                VM_PATCH_AUX_SLOT(pc - 1, kidx, cachedslot);
+
+            // ci is our callinfo, cip is our parent
+            CallInfo* ci = L->ci;
+            CallInfo* cip = ci - 1;
+
+            L->ci = cip;
+            L->base = cip->base;
+            --L->nCcalls;
+
+            // stack may have been reallocated, so we need to refresh base ptr
+            base = L->base;
+            StkId ra = VM_REG(LUAU_INSN_A(insn));
+
+            // grab result while L->top is still pointed to the previous function frame
+            setobj2s(L, ra, L->top - 1);
+
+            // then update top
+            L->top = cip->top;
+
+            return pc;
+        }
+    }
+
+    // Slow path - backpatch and dispatch to regular table access
+    VM_PATCH_OP(pc - 2, LOP_GETTABLEKS);
+    VM_PATCH_AUX_SLOT(pc - 1, kidx, 0);
+    return executeGETTABLEKS(L, pc - 2, base, k);
+}
+
+static LUAU_NOINLINE const Instruction* executeGETTABLEKSNonTable(
+    lua_State* L,
+    const Instruction* pc,
+    Instruction insn,
+    StkId ra,
+    StkId rb,
+    TValue* kv
+)
+{
+    // fast-path: registered direct field handler
+    if (ttisfathandle(rb))
+    {
+        LuauExtState* ext = L->global->ext;
+        LuaTable* dispatch = ext ? ext->fathandledirectfields[fathandlekind(rb)] : nullptr;
+        if (dispatch)
+        {
+            int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
+            LuaNode* n = &dispatch->node[slot];
+
+#if LUA_VECTOR_DOUBLE == 1
+            DirectFieldResult dfr{L, ra};
+            void* resultarg = &dfr;
+#else
+            void* resultarg = ra;
+#endif
+
+            if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
+            {
+                const TValue* fval = gval(n);
+                if (ttisnumber(fval))
+                {
+                    luai_evalinlinefathandlefield(fathandlesubid(rb), ra, uint32_t(nvalue(fval)));
+                    return pc;
+                }
+                void* ownerdata = luai_fathandleownerdata(rb);
+                uint32_t subid = fathandlesubid(rb);
+                lua_FatHandleDirectFieldGet fn = reinterpret_cast<lua_FatHandleDirectFieldGet>(pvalue(fval));
+                fn(ownerdata, subid, resultarg);
+                return pc;
+            }
+
+            const TValue* fptr = luaH_getstr(dispatch, tsvalue(kv));
+            if (!ttisnil(fptr))
+            {
+                VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
+                if (ttisnumber(fptr))
+                {
+                    luai_evalinlinefathandlefield(fathandlesubid(rb), ra, uint32_t(nvalue(fptr)));
+                    return pc;
+                }
+                void* ownerdata = luai_fathandleownerdata(rb);
+                uint32_t subid = fathandlesubid(rb);
+                lua_FatHandleDirectFieldGet fn = reinterpret_cast<lua_FatHandleDirectFieldGet>(pvalue(fptr));
+                fn(ownerdata, subid, resultarg);
+                return pc;
+            }
+        }
+
+        // fall through to slow path
+    }
+    else if (ttisuserdata(rb))
+    {
+        LuaTable* dispatch =
+            (ttisimmudata(rb) && (udataextracaps(rb) & LUA_UDATA_CAP_NO_DIRECT_FIELDS)) ? nullptr : L->global->udatadirectfields[userdatatag(rb)];
+        if (dispatch)
+        {
+            int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
+            LuaNode* n = &dispatch->node[slot];
+
+#if LUA_VECTOR_DOUBLE == 1
+            DirectFieldResult dfr{L, ra};
+            void* resultarg = &dfr;
+#else
+            void* resultarg = ra;
+#endif
+
+            if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
+            {
+                lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(gval(n)));
+                fn(uvalue(rb)->data, resultarg);
+                return pc;
+            }
+
+            const TValue* fptr = luaH_getstr(dispatch, tsvalue(kv));
+            if (!ttisnil(fptr))
+            {
+                // cache slot for future lookups
+                VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
+                lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fptr));
+                fn(uvalue(rb)->data, resultarg);
+                return pc;
+            }
+        }
+
+        // fall through to slow path
+    }
+    else if (ttisfastlud(rb))
+    {
+        LuauExtState* ext = L->global->ext;
+        LuaTable* dispatch = ext ? ext->luddirectfields[fastludtag(rb)] : nullptr;
+        if (dispatch)
+        {
+            int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
+            LuaNode* n = &dispatch->node[slot];
+
+#if LUA_VECTOR_DOUBLE == 1
+            DirectFieldResult dfr{L, ra};
+            void* resultarg = &dfr;
+#else
+            void* resultarg = ra;
+#endif
+
+            if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
+            {
+                const TValue* fval = gval(n);
+                if (ttisnumber(fval))
+                {
+                    luai_evalinlinevaluetypefield(rb, ra, uint32_t(nvalue(fval)));
+                    return pc;
+                }
+                lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fval));
+                if (LUAU_LIKELY(ra != rb))
+                    fn(&rb->value, resultarg);
+                else
+                    callFastLudDirectFieldAliased(fn, rb, resultarg);
+                return pc;
+            }
+
+            const TValue* fptr = luaH_getstr(dispatch, tsvalue(kv));
+            if (!ttisnil(fptr))
+            {
+                // cache slot for future lookups
+                VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
+                if (ttisnumber(fptr))
+                {
+                    luai_evalinlinevaluetypefield(rb, ra, uint32_t(nvalue(fptr)));
+                    return pc;
+                }
+                lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fptr));
+                if (LUAU_LIKELY(ra != rb))
+                    fn(&rb->value, resultarg);
+                else
+                    callFastLudDirectFieldAliased(fn, rb, resultarg);
+                return pc;
+            }
+        }
+
+        // fall through to slow path
+    }
+
+    // fast-path: user data or inline value userdata with C __index TM
+    const TValue* fn = 0;
+    LuaTable* mt =
+        ttisuserdata(rb) ? luai_udatametatable(L, rb) : (ttisfastlud(rb) && L->global->ext ? L->global->ext->ludmt[fastludtag(rb)] : nullptr);
+    if (mt && (fn = fasttm(L, mt, TM_INDEX)) && iscfunction(fn))
+    {
+        // note: it's safe to push arguments past top for complicated reasons (see top of the file)
+        LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
+        StkId top = L->top;
+        setobj2s(L, top + 0, fn);
+        setobj2s(L, top + 1, rb);
+        setobj2s(L, top + 2, kv);
+        L->top = top + 3;
+
+        L->cachedslot = LUAU_INSN_C(insn);
+        L->ci->savedpc = pc;
+        luaV_callTM(L, 2, LUAU_INSN_A(insn));
+        // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
+        VM_PATCH_C(pc - 2, L->cachedslot);
+        return pc;
+    }
+    else if (ttisvector(rb))
+    {
+        // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
+        const char* name = getstr(tsvalue(kv));
+        int ic = (name[0] | ' ') - 'x';
+
+#if LUA_VECTOR_SIZE == 4
+        // 'w' is before 'x' in ascii, so ic is -1 when indexing with 'w'
+        if (ic == -1)
+            ic = 3;
+#endif
+
+        if (unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0')
+        {
+            const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
+            setnvalue(ra, v[ic]);
+            return pc;
+        }
+
+        fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
+
+        if (fn && iscfunction(fn))
+        {
+            // note: it's safe to push arguments past top for complicated reasons (see top of the file)
+            LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
+            StkId top = L->top;
+            setobj2s(L, top + 0, fn);
+            setobj2s(L, top + 1, rb);
+            setobj2s(L, top + 2, kv);
+            L->top = top + 3;
+
+            L->cachedslot = LUAU_INSN_C(insn);
+            L->ci->savedpc = pc;
+            luaV_callTM(L, 2, LUAU_INSN_A(insn));
+            // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
+            VM_PATCH_C(pc - 2, L->cachedslot);
+            return pc;
+        }
+
+        // fall through to slow path
+    }
+    else if (LUAU_UNLIKELY(FFlag::DebugLuauUserDefinedClassesRuntime && ttisobject(rb)))
+    {
+        uint8_t slot = LUAU_INSN_C(insn);
+        LuauObject* inst = objectvalue(rb);
+        if (LUAU_LIKELY(slot < luaR_offsettomemberlength(inst->lclass) && tsvalue(kv) == inst->lclass->offsettomember[slot]))
+        {
+            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, slot));
+            return pc;
+        }
+        else
+        {
+            const TValue* offset = luaH_getstr(inst->lclass->memberstooffset, tsvalue(kv));
+            if (ttisnil(offset))
+                luaG_missingmembererror(L, rb, kv);
+            const uint32_t offsetnum = uint32_t(nvalue(offset));
+            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
+            VM_PATCH_C(pc - 2, offsetnum);
+            return pc;
+        }
+    }
+
+    // slow-path, may invoke Lua calls via __index metamethod
+    L->ci->savedpc = pc;
+    luaV_gettable(L, rb, kv, ra);
+    return pc;
+}
+
 const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId base, TValue* k)
 {
     [[maybe_unused]] Closure* cl = clvalue(L->ci->func);
     Instruction insn = *pc++;
     int op = LUAU_INSN_OP(insn);
-    StkId ra = VM_REG(LUAU_INSN_A(insn));
-    StkId rb = VM_REG(LUAU_INSN_B(insn));
     uint32_t aux = *pc++;
 
-    if (FFlag::LuauCodegenUserdataDirect && op == LOP_GETUDATAKS)
-    {
-        uint32_t kidx = LUAU_INSN_AUX_KV16(aux);
-        TValue* kv = VM_KV(kidx);
-        LUAU_ASSERT(ttisstring(kv));
+    if (LUAU_UNLIKELY(FFlag::LuauCodegenUserdataDirect && op == LOP_GETUDATAKS))
+        return executeGETUDATAKS(L, pc, base, k, insn, aux);
 
-        if (LUAU_LIKELY(ttisuserdata(rb)))
-        {
-            int utag = uvalue(rb)->tag;
-            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
-            lua_UserdataDirectAccess onudataindex = udatadirect.index;
-            TValue* tm = &udatadirect.indextm;
-
-            if (LUAU_LIKELY(onudataindex != nullptr && !ttisnil(tm)))
-            {
-                void* udata = uvalue(rb)->data;
-
-                // note: it's safe to push arguments past top for complicated reasons (see top of the file)
-                LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
-                StkId top = L->top;
-                setobj2s(L, top + 0, tm);
-                setobj2s(L, top + 1, rb);
-                setobj2s(L, top + 2, kv);
-                L->top += 3;
-
-                L->ci->savedpc = pc;
-
-                ++L->nCcalls;
-
-                if (L->nCcalls >= LUAI_MAXCCALLS)
-                    luaD_checkCstack(L);
-
-                luau_setupcci(L, 1, top);
-
-                uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
-                onudataindex(L, udata, tsvalue(kv)->atom, &cachedslot, utag);
-
-                // update cached slot if instruction didn't deoptimize
-                if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(pc - 2)) == LOP_GETUDATAKS)
-                    VM_PATCH_AUX_SLOT(pc - 1, kidx, cachedslot);
-
-                // ci is our callinfo, cip is our parent
-                CallInfo* ci = L->ci;
-                CallInfo* cip = ci - 1;
-
-                L->ci = cip;
-                L->base = cip->base;
-                --L->nCcalls;
-
-                // stack may have been reallocated, so we need to refresh base ptr
-                base = L->base;
-                ra = VM_REG(LUAU_INSN_A(insn));
-
-                // grab result while L->top is still pointed to the previous function frame
-                setobj2s(L, ra, L->top - 1);
-
-                // then update top
-                L->top = cip->top;
-
-                return pc;
-            }
-        }
-
-        // Slow path - backpatch and dispatch to regular table access
-        VM_PATCH_OP(pc - 2, LOP_GETTABLEKS);
-        VM_PATCH_AUX_SLOT(pc - 1, kidx, 0);
-        aux = kidx;
-    }
-
+    StkId ra = VM_REG(LUAU_INSN_A(insn));
+    StkId rb = VM_REG(LUAU_INSN_B(insn));
     TValue* kv = FFlag::LuauCodegenUserdataDirect ? VM_KV(aux) : VM_KV(op == LOP_GETUDATAKS ? LUAU_INSN_AUX_KV16(aux) : aux);
     LUAU_ASSERT(ttisstring(kv));
 
@@ -838,130 +1117,25 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
             return pc;
         }
     }
-    else
+#if LUA_VECTOR_DOUBLE == 0
+    if (ttisvector(rb))
     {
-        // fast-path: registered direct field handler
-        if (ttisuserdata(rb))
-        {
-            LuaTable* dispatch = L->global->udatadirectfields[uvalue(rb)->tag];
-            if (dispatch)
-            {
-                int slot = LUAU_INSN_C(insn) & dispatch->nodemask8;
-                LuaNode* n = &dispatch->node[slot];
-
-#if LUA_VECTOR_DOUBLE == 1
-                DirectFieldResult dfr{L, ra};
-                void* resultarg = &dfr;
-#else
-                void* resultarg = ra;
+        const char* name = getstr(tsvalue(kv));
+        int ic = (name[0] | ' ') - 'x';
+#if LUA_VECTOR_SIZE == 4
+        if (ic == -1)
+            ic = 3;
 #endif
-
-                if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
-                {
-                    lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(gval(n)));
-                    fn(uvalue(rb)->data, resultarg);
-                    return pc;
-                }
-
-                const TValue* fptr = luaH_getstr(dispatch, tsvalue(kv));
-                if (!ttisnil(fptr))
-                {
-                    // cache slot for future lookups
-                    VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
-                    lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fptr));
-                    fn(uvalue(rb)->data, resultarg);
-                    return pc;
-                }
-            }
-
-            // fall through to slow path
-        }
-
-        // fast-path: user data with C __index TM
-        const TValue* fn = 0;
-        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && iscfunction(fn))
+        if (LUAU_LIKELY(unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0'))
         {
-            // note: it's safe to push arguments past top for complicated reasons (see top of the file)
-            LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
-            StkId top = L->top;
-            setobj2s(L, top + 0, fn);
-            setobj2s(L, top + 1, rb);
-            setobj2s(L, top + 2, kv);
-            L->top = top + 3;
-
-            L->cachedslot = LUAU_INSN_C(insn);
-            VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
-            // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
-            VM_PATCH_C(pc - 2, L->cachedslot);
+            const LUA_VECTOR_TYPE* v = vvalue(rb);
+            setnvalue(ra, v[ic]);
             return pc;
         }
-        else if (ttisvector(rb))
-        {
-            // fast-path: quick case-insensitive comparison with "X"/"Y"/"Z"
-            const char* name = getstr(tsvalue(kv));
-            int ic = (name[0] | ' ') - 'x';
-
-#if LUA_VECTOR_SIZE == 4
-            // 'w' is before 'x' in ascii, so ic is -1 when indexing with 'w'
-            if (ic == -1)
-                ic = 3;
+    }
 #endif
 
-            if (unsigned(ic) < LUA_VECTOR_SIZE && name[1] == '\0')
-            {
-                const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
-                setnvalue(ra, v[ic]);
-                return pc;
-            }
-
-            fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
-
-            if (fn && iscfunction(fn))
-            {
-                // note: it's safe to push arguments past top for complicated reasons (see top of the file)
-                LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
-                StkId top = L->top;
-                setobj2s(L, top + 0, fn);
-                setobj2s(L, top + 1, rb);
-                setobj2s(L, top + 2, kv);
-                L->top = top + 3;
-
-                L->cachedslot = LUAU_INSN_C(insn);
-                VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
-                // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
-                VM_PATCH_C(pc - 2, L->cachedslot);
-                return pc;
-            }
-
-            // fall through to slow path
-        }
-        else if (LUAU_UNLIKELY(FFlag::DebugLuauUserDefinedClassesRuntime && ttisobject(rb)))
-        {
-            uint8_t slot = LUAU_INSN_C(insn);
-            LuauObject* inst = objectvalue(rb);
-            if (LUAU_LIKELY(slot < luaR_offsettomemberlength(inst->lclass) && tsvalue(kv) == inst->lclass->offsettomember[slot]))
-            {
-                setobj2s(L, ra, luaR_lookupmemberatoffset(inst, slot));
-                return pc;
-            }
-            else
-            {
-                const TValue* offset = luaH_getstr(inst->lclass->memberstooffset, tsvalue(kv));
-                if (ttisnil(offset))
-                    luaG_missingmembererror(L, rb, kv);
-                const uint32_t offsetnum = uint32_t(nvalue(offset));
-                setobj2s(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
-                VM_PATCH_C(pc - 2, offsetnum);
-                return pc;
-            }
-        }
-
-        // fall through to slow path
-    }
-
-    // slow-path, may invoke Lua calls via __index metamethod
-    VM_PROTECT(luaV_gettable(L, rb, kv, ra));
-    return pc;
+    return executeGETTABLEKSNonTable(L, pc, insn, ra, rb, kv);
 }
 
 const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId base, TValue* k)
@@ -979,17 +1153,16 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
         TValue* kv = VM_KV(kidx);
         LUAU_ASSERT(ttisstring(kv));
 
-        if (LUAU_LIKELY(ttisuserdata(rb)))
+        if (LUAU_LIKELY(ttisrealuserdata(rb) || (ttisfastlud(rb) && L->global->ext)))
         {
-            int utag = uvalue(rb)->tag;
-            lua_UdataDirectAccessData& udatadirect = L->global->udatadirect[utag];
+            bool isLud = ttisfastlud(rb);
+            int utag = isLud ? fastludtag(rb) : userdatatag(rb);
+            lua_UdataDirectAccessData& udatadirect = isLud ? L->global->ext->luddirect[utag] : L->global->udatadirect[utag];
             lua_UserdataDirectAccess onudatanewindex = udatadirect.newindex;
             TValue* tm = &udatadirect.newindextm;
 
             if (LUAU_LIKELY(onudatanewindex != nullptr && !ttisnil(tm)))
             {
-                void* udata = uvalue(rb)->data;
-
                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                 LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
                 StkId top = L->top;
@@ -1009,7 +1182,10 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
                 luau_setupcci(L, 0, top);
 
                 uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
-                onudatanewindex(L, udata, tsvalue(kv)->atom, &cachedslot, utag);
+                if (LUAU_UNLIKELY(isLud))
+                    invokeDirectAccessLud(onudatanewindex, L, L->base, tsvalue(kv)->atom, &cachedslot, utag);
+                else
+                    onudatanewindex(L, uvalue(L->base)->data, tsvalue(kv)->atom, &cachedslot, utag);
 
                 // update cached slot if instruction didn't deoptimize
                 if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(pc - 2)) == LOP_SETUDATAKS)
@@ -1069,9 +1245,11 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
     }
     else
     {
-        // fast-path: user data with C __newindex TM
+        // fast-path: user data or inline value userdata with C __newindex TM
         const TValue* fn = 0;
-        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && iscfunction(fn))
+        LuaTable* mt =
+            ttisuserdata(rb) ? luai_udatametatable(L, rb) : (ttisfastlud(rb) && L->global->ext ? L->global->ext->ludmt[fastludtag(rb)] : nullptr);
+        if (mt && (fn = fasttm(L, mt, TM_NEWINDEX)) && iscfunction(fn))
         {
             // note: it's safe to push arguments past top for complicated reasons (see top of the file)
             LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
@@ -1126,7 +1304,7 @@ const Instruction* executeNAMECALL(lua_State* L, const Instruction* pc, StkId ba
     }
     else
     {
-        LuaTable* mt = ttisuserdata(rb) ? uvalue(rb)->metatable : L->global->mt[ttype(rb)];
+        LuaTable* mt = ttisuserdata(rb) ? luai_udatametatable(L, rb) : (ttisfastlud(rb) ? luai_ludmetatable(L, rb) : L->global->mt[ttype(rb)]);
         const TValue* tmi = 0;
 
         // fast-path: metatable with __namecall
@@ -1245,7 +1423,10 @@ const Instruction* executeFORGPREP(lua_State* L, const Instruction* pc, StkId ba
     }
     else
     {
-        LuaTable* mt = ttistable(ra) ? hvalue(ra)->metatable : ttisuserdata(ra) ? uvalue(ra)->metatable : cast_to(LuaTable*, NULL);
+        LuaTable* mt = LUAU_LIKELY(ttistable(ra))            ? hvalue(ra)->metatable
+                       : ttisuserdata(ra)                    ? luai_udatametatable(L, ra)
+                       : (ttisfastlud(ra) && L->global->ext) ? L->global->ext->ludmt[fastludtag(ra)]
+                                                             : cast_to(LuaTable*, NULL);
 
         if (const TValue* fn = fasttm(L, mt, TM_ITER))
         {

@@ -6,6 +6,7 @@
 #include "EmitCommon.h"
 
 #include "lobject.h"
+#include "lstate.h"
 #include "ltm.h"
 
 // MS x64 ABI reminder:
@@ -204,6 +205,119 @@ inline void emitTestFuncTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, Opera
     build.cmp(tmp, int32_t(LUA_NANTAG_LCLOSURE));
 }
 
+// Jumps to target iff src represents LUA_TLIGHTUSERDATA (generic LUA_NANTAG_LUD or fast 0xffffffa0..0xffffffbf).
+inline void emitJumpIfLudTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, RegisterX64 tmp2, OperandX64 src, Label& target)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword && tmp2.size == SizeX64::dword && tmp != tmp2);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.jcc(ConditionX64::Below, target);
+    build.cmp(tmp, int32_t(LUA_NANTAG_LUD));
+    build.jcc(ConditionX64::Equal, target);
+}
+
+// Jumps to target iff src does NOT represent LUA_TLIGHTUSERDATA.
+inline void emitJumpIfNotLudTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, RegisterX64 tmp2, OperandX64 src, Label& target)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword && tmp2.size == SizeX64::dword && tmp != tmp2);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    Label isLud;
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.jcc(ConditionX64::Below, isLud);
+    build.cmp(tmp, int32_t(LUA_NANTAG_LUD));
+    build.jcc(ConditionX64::NotEqual, target);
+    build.setLabel(isLud);
+}
+
+// Sets zeroed dst (dword) to 1 iff (src is LUA_TLIGHTUSERDATA) == equal.
+inline void emitCmpLudTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp1, RegisterX64 tmp2, OperandX64 src, bool equal)
+{
+    CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp1.size == SizeX64::dword && tmp2.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp1)
+        build.mov(tmp1, src);
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp1) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.setcc(ConditionX64::Below, byteReg(tmp2));
+    build.cmp(tmp1, int32_t(LUA_NANTAG_LUD));
+    build.setcc(ConditionX64::Equal, byteReg(dst));
+    build.or_(byteReg(dst), byteReg(tmp2));
+    if (!equal)
+        build.xor_(dst, 1);
+}
+
+// Jumps to target iff src represents LUA_TUSERDATA (LUA_NANTAG_USERDATA, LUA_NANTAG_UDATA_EXTRA, or ext udata slots).
+// Preserves tmp (loaded with src); clobbers tmp2.
+inline void emitJumpIfUdataTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, RegisterX64 tmp2, OperandX64 src, Label& target)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword && tmp2.size == SizeX64::dword && tmp != tmp2);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_EXT_UDATA_COUNT));
+    build.jcc(ConditionX64::Below, target);
+    build.mov(tmp2, tmp);
+    build.and_(tmp2, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp2, int32_t(LUA_NANTAG_USERDATA));
+    build.jcc(ConditionX64::Equal, target);
+}
+
+// Jumps to target iff src does NOT represent LUA_TUSERDATA.
+// Preserves tmp (loaded with src); clobbers tmp2.
+inline void emitJumpIfNotUdataTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, RegisterX64 tmp2, OperandX64 src, Label& target)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword && tmp2.size == SizeX64::dword && tmp != tmp2);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    Label isUdata;
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_EXT_UDATA_COUNT));
+    build.jcc(ConditionX64::Below, isUdata);
+    build.mov(tmp2, tmp);
+    build.and_(tmp2, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp2, int32_t(LUA_NANTAG_USERDATA));
+    build.jcc(ConditionX64::NotEqual, target);
+    build.setLabel(isUdata);
+}
+
+// Jumps to target iff src does NOT represent a real heap Udata (excludes GC-rooted fat handles 0xfffffff0..0xfffffff7).
+// Preserves tmp (loaded with src); clobbers tmp2.
+inline void emitJumpIfNotRealUdataTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, RegisterX64 tmp2, OperandX64 src, Label& target)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword && tmp2.size == SizeX64::dword && tmp != tmp2);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    Label isUdata;
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_FAST_UDATA_COUNT));
+    build.jcc(ConditionX64::Below, isUdata);
+    build.mov(tmp2, tmp);
+    build.and_(tmp2, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp2, int32_t(LUA_NANTAG_USERDATA));
+    build.jcc(ConditionX64::NotEqual, target);
+    build.setLabel(isUdata);
+}
+
+// Sets zeroed dst (dword) to 1 iff (src is LUA_TUSERDATA) == equal.
+inline void emitCmpUdataTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp1, RegisterX64 tmp2, OperandX64 src, bool equal)
+{
+    CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp1.size == SizeX64::dword && tmp2.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp1)
+        build.mov(tmp1, src);
+    build.lea(qwordReg(tmp2), addr[qwordReg(tmp1) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+    build.cmp(tmp2, int32_t(LUA_NANTAG_EXT_UDATA_COUNT));
+    build.setcc(ConditionX64::Below, byteReg(tmp2));
+    build.and_(tmp1, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp1, int32_t(LUA_NANTAG_USERDATA));
+    build.setcc(ConditionX64::Equal, byteReg(dst));
+    build.or_(byteReg(dst), byteReg(tmp2));
+    if (!equal)
+        build.xor_(dst, 1);
+}
+
 // Jumps to target iff src represents LUA_TOBJECT (LUA_NANTAG_OBJECT or fast class slots 0xfffffff8..0xffffffff).
 // Preserves tmp (loaded with src).
 inline void emitJumpIfObjectTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src, Label& target)
@@ -247,46 +361,72 @@ inline void emitCmpObjectTagX64(AssemblyBuilderX64& build, RegisterX64 dst, Regi
         build.xor_(dst, 1);
 }
 
+// Computes (uint64_t(tt) << 32) | uint64_t(extra) for Udata* ptr into dstQ (qword), clobbering tmpQ (qword).
+inline void emitLoadUdataTagAndExtraX64(AssemblyBuilderX64& build, RegisterX64 dstQ, RegisterX64 tmpQ, RegisterX64 ptr)
+{
+    CODEGEN_ASSERT(dstQ.size == SizeX64::qword && tmpQ.size == SizeX64::qword && ptr.size == SizeX64::qword);
+    CODEGEN_ASSERT(dstQ != tmpQ && dstQ != ptr && tmpQ != ptr);
+    Label isMutable, lenOk, done;
+    build.test(byte[ptr + offsetof(Udata, marked)], UDATA_IMMUTABLE_MASK);
+    build.jcc(ConditionX64::Zero, isMutable);
+
+    build.mov(tmpQ, qword[rState + offsetof(lua_State, global)]);
+    build.mov(tmpQ, qword[tmpQ + int32_t(offsetof(global_State, ext))]);
+    build.movzx(dwordReg(dstQ), byte[ptr + offsetof(Udata, tag)]);
+    static_assert(offsetof(LuauExtState, udataimmpack) == 0, "LuauExtState::udataimmpack must sit at offset 0");
+    build.mov(dstQ, qword[tmpQ + dstQ * 8]);
+    build.mov(dwordReg(tmpQ), dword[ptr + offsetof(Udata, len)]);
+    build.cmp(dwordReg(tmpQ), 0xffff);
+    build.jcc(ConditionX64::BelowEqual, lenOk);
+    build.mov(dwordReg(tmpQ), 0xffff);
+    build.setLabel(lenOk);
+    build.shl(dwordReg(tmpQ), 16);
+    build.or_(dstQ, tmpQ);
+    build.jmp(done);
+
+    build.setLabel(isMutable);
+    build.mov(dwordReg(dstQ), int32_t(LUA_NANTAG_USERDATA));
+    build.shl(dstQ, 32);
+    build.setLabel(done);
+}
+
 // Sets BelowEqual iff src is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
 inline void emitTestFalsyTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
 {
-#if LUA_VECTOR_DOUBLE == 0
+#if LUA_VECTOR_DOUBLE == 1
+    (void)tmp;
+    build.cmp(src, int32_t(LUA_NANTAG_FALSE));
+#else
     CODEGEN_ASSERT(tmp.size == SizeX64::dword);
     if (src.cat != CategoryX64::reg || src.base != tmp)
         build.mov(tmp, src);
     build.sub(tmp, int32_t(LUA_NANTAG_BASE));
     build.cmp(tmp, 1);
-#else
-    (void)tmp;
-    build.cmp(src, int32_t(LUA_NANTAG_FALSE));
 #endif
 }
 
-// Decodes an encoded NaN-tag word in dst in-place to a 0..15 base lua_Type value, clobbering tmp.
-inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp)
+// Decodes an encoded NaN-tag word in raw into dst (0..15 base lua_Type), clobbering tmp. raw is preserved.
+inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 raw, RegisterX64 tmp)
 {
-    CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp.size == SizeX64::dword && dst != tmp);
+    CODEGEN_ASSERT(dst.size == SizeX64::dword && raw.size == SizeX64::dword && tmp.size == SizeX64::dword);
+    CODEGEN_ASSERT(dst != raw && tmp != raw && dst != tmp);
+    build.mov(dst, raw);
+    build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
+    build.lea(qwordReg(tmp), addr[qwordReg(raw) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+    build.cmp(tmp, int32_t(LUA_NANTAG_EXT_UDATA_COUNT));
+    build.mov(tmp, LUA_TUSERDATA);
+    build.cmov(ConditionX64::Below, dst, tmp);
+    build.cmp(raw, int32_t(LUA_NANTAG_FAST_OBJECT_BASE));
+    build.mov(tmp, LUA_TOBJECT);
+    build.cmov(ConditionX64::AboveEqual, dst, tmp);
+    build.lea(qwordReg(tmp), addr[qwordReg(raw) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+    build.cmp(tmp, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+    build.mov(tmp, LUA_TLIGHTUSERDATA);
+    build.cmov(ConditionX64::Below, dst, tmp);
 #if LUA_VECTOR_DOUBLE == 0
-    RegisterX64 raw = dst;
-    Label done;
     build.cmp(raw, int32_t(LUA_NANTAG_BASE));
-    build.jcc(ConditionX64::AboveEqual, done);
-    build.mov(dst, LUA_TVECTOR);
-    Label finish;
-    build.jmp(finish);
-    build.setLabel(done);
-    build.mov(tmp, raw);
-    build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
-    build.cmp(tmp, int32_t(LUA_NANTAG_FAST_OBJECT_BASE));
-    build.mov(tmp, LUA_TOBJECT);
-    build.cmov(ConditionX64::AboveEqual, dst, tmp);
-    build.setLabel(finish);
-#else
-    build.mov(tmp, dst);
-    build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
-    build.cmp(tmp, int32_t(LUA_NANTAG_FAST_OBJECT_BASE));
-    build.mov(tmp, LUA_TOBJECT);
-    build.cmov(ConditionX64::AboveEqual, dst, tmp);
+    build.mov(tmp, LUA_TVECTOR);
+    build.cmov(ConditionX64::Below, dst, tmp);
 #endif
 }
 

@@ -30,6 +30,7 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::LOAD_DOUBLE:
     case IrCmd::LOAD_INT:
     case IrCmd::LOAD_FLOAT:
+    case IrCmd::LOAD_INLINE_INT:
     case IrCmd::LOAD_TVALUE:
         // Constants are immutable
         if (FFlag::LuauCodegenSinkConstantLoads && OP_A(inst).kind == IrOpKind::VmConst)
@@ -982,7 +983,8 @@ static bool tryReplaceValueWithFullStore(
         }
         else if (
             prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.knownTag != LUA_TBOOLEAN &&
-            regInfo.knownTag != LUA_TFUNCTION && regInfo.knownTag != LUA_TOBJECT && regInfo.tagInstIdx == kInvalidInstIdx
+            regInfo.knownTag != LUA_TLIGHTUSERDATA && regInfo.knownTag != LUA_TFUNCTION && regInfo.knownTag != LUA_TUSERDATA &&
+            regInfo.knownTag != LUA_TOBJECT && regInfo.tagInstIdx == kInvalidInstIdx
         )
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
@@ -1497,6 +1499,13 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::CHECK_USERDATA_TAG:
         state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+        visitVmRegDefsUses(state, function, inst);
+        // UDATA_EXTRA lowering has two jumps to fail, so disallow ExitSync record generation here
+        state.checkLiveIns(OP_C(inst), index, false);
+        break;
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_OBJECT_CLASS:
         visitVmRegDefsUses(state, function, inst);
@@ -1885,7 +1894,8 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
-            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TOBJECT)
+            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TBOOLEAN &&
+                regStore.expectedTag != LUA_TLIGHTUSERDATA && regStore.expectedTag != LUA_TUSERDATA && regStore.expectedTag != LUA_TOBJECT)
             {
                 for (auto& record : regStore.stores)
                 {

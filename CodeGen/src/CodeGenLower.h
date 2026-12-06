@@ -104,6 +104,7 @@ void optimizeOwnerLocalDoubles(IrFunction& function);
 void annotateKnownVectorStores(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 #endif
 void optimizeTagTruthiness(IrFunction& function);
+void optimizeFastUdataOps(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 
 inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L)
@@ -111,8 +112,22 @@ inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L)
     VmEnvironmentInfo envInfo;
     envInfo.hasPcall = L->global->builtinPcall != nullptr;
     envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    envInfo.hasImmutableUdata = L->global->hasimmutableudata;
+    static_assert(VmEnvironmentInfo::kUdataTagLimit == LUA_UTAG_LIMIT, "VmEnvironmentInfo udata tag limit mismatch");
     if (LuauExtState* ext = L->global->ext)
     {
+        memcpy(envInfo.udataFastSlot, ext->udatafastslot, sizeof(envInfo.udataFastSlot));
+        memcpy(envInfo.udataImmutable, ext->udataimmutable, sizeof(envInfo.udataImmutable));
+        memcpy(envInfo.udataCaps, ext->udatacaps, sizeof(envInfo.udataCaps));
+        if (ext->inlinefieldcount > 0)
+        {
+            envInfo.inlineFields.reserve(ext->inlinefieldcount);
+            for (uint8_t i = 0; i < ext->inlinefieldcount; i++)
+            {
+                const LuauInlineFieldDesc& d = ext->inlinefields[i];
+                envInfo.inlineFields.push_back({d.name, d.kind, d.tagorkind, d.fieldtype, d.offsetorbit, d.bitwidth});
+            }
+        }
         if (FFlag::DebugLuauUserDefinedClassesRuntime)
         {
             for (uint8_t slot = 0; slot < LUA_OBJECT_FAST_SLOTS; slot++)
@@ -494,6 +509,7 @@ inline bool lowerFunction(
     optimizeOwnerLocalDoubles(ir.function);
 #endif
     optimizeTagTruthiness(ir.function);
+    optimizeFastUdataOps(ir.function);
 
     markDeadStoresInBlockChains(ir);
 

@@ -47,6 +47,11 @@ static bool canInterfereWithMemoryTag(IrCmd cmd)
         case IrCmd::CHECK_NODE_VALUE:
         case IrCmd::CHECK_BUFFER_LEN:
         case IrCmd::CHECK_USERDATA_TAG:
+        case IrCmd::CHECK_FAST_UDATA_TAG:
+        case IrCmd::CHECK_FAST_LUD_TAG:
+        case IrCmd::CHECK_FATHANDLE_KIND:
+        case IrCmd::CHECK_FAST_OBJECT_SLOT:
+        case IrCmd::CHECK_OBJECT_CLASS:
         case IrCmd::CHECK_CMP_NUM:
         case IrCmd::CHECK_CMP_INT:
         case IrCmd::CHECK_CMP_INT64:
@@ -94,6 +99,37 @@ static uint64_t getDoubleBits(double value)
     return result;
 }
 #endif
+
+static bool tryGetStaticUdataTagAndExtra(IrFunction& function, IrOp ptrOp, uint32_t& outTagBits, uint32_t& outExtra)
+{
+    if (!function.envInfo.hasImmutableUdata)
+    {
+        outTagBits = LUA_NANTAG_USERDATA;
+        outExtra = 0;
+        return true;
+    }
+    if (ptrOp.kind == IrOpKind::Inst)
+    {
+        IrInst& ptrInst = function.instOp(ptrOp);
+        if (ptrInst.cmd == IrCmd::NEW_USERDATA)
+        {
+            int size = function.intOp(OP_A(ptrInst));
+            int utag = function.intOp(OP_B(ptrInst));
+            if (function.envInfo.isUdataImmutable(utag))
+            {
+                uint8_t slot = function.envInfo.udataFastSlot[utag];
+                outTagBits = slot < LUA_UTAG_FAST_SLOTS ? (LUA_NANTAG_FAST_UDATA_BASE | uint32_t(slot)) : LUA_NANTAG_UDATA_EXTRA;
+                uint32_t clamped = uint32_t(size) >= 0xffffu ? 0xffffu : uint32_t(size);
+                outExtra = (clamped << 16) | (uint32_t(function.envInfo.udataCaps[utag]) << 8) | uint32_t(utag);
+                return true;
+            }
+            outTagBits = LUA_NANTAG_USERDATA;
+            outExtra = 0;
+            return true;
+        }
+    }
+    return false;
+}
 
 IrLoweringX64::IrLoweringX64(LogBuilder* logger, AssemblyBuilderX64& build, ModuleHelpers& helpers, IrFunction& function, LoweringStats* stats)
     : logger(logger)
@@ -198,6 +234,23 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         else
             CODEGEN_ASSERT(!"Unsupported instruction form");
         break;
+    case IrCmd::LOAD_INLINE_INT:
+    {
+        static_assert(offsetof(TValue, value) == 0 && offsetof(TValue, extra) == 8, "LOAD_INLINE_INT expects value at 0 and extra at 8");
+        inst.regX64 = regs.allocReg(SizeX64::dword, index);
+        int offset = intOp(OP_B(inst));
+        int width = intOp(OP_C(inst));
+        int disp = vmRegOp(OP_A(inst)) * int(sizeof(TValue)) + offset;
+        if (width == 1)
+            build.movzx(inst.regX64, byte[rBase + disp]);
+        else if (width == 2)
+            build.movzx(inst.regX64, word[rBase + disp]);
+        else if (width == 4)
+            build.mov(inst.regX64, dword[rBase + disp]);
+        else
+            CODEGEN_ASSERT(!"Unsupported LOAD_INLINE_INT width");
+        break;
+    }
     case IrCmd::LOAD_TVALUE:
     {
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
@@ -386,6 +439,25 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                     build.vmovups(xmmword[regOp(OP_A(inst))], tmp.reg);
                 else
                     build.vmovups(luauReg(vmRegOp(OP_A(inst))), tmp.reg);
+                break;
+            }
+            if (tagOp(OP_B(inst)) == LUA_TUSERDATA && function.envInfo.hasImmutableUdata)
+            {
+                ScopedRegX64 ptr{regs, SizeX64::qword};
+                ScopedRegX64 packQ{regs, SizeX64::qword};
+                ScopedRegX64 tmpQ{regs, SizeX64::qword};
+                if (OP_A(inst).kind == IrOpKind::Inst)
+                {
+                    build.mov(ptr.reg, qword[regOp(OP_A(inst)) + offsetof(TValue, value)]);
+                    emitLoadUdataTagAndExtraX64(build, packQ.reg, tmpQ.reg, ptr.reg);
+                    build.mov(qword[regOp(OP_A(inst)) + offsetof(TValue, extra)], packQ.reg);
+                }
+                else
+                {
+                    build.mov(ptr.reg, luauRegValue(vmRegOp(OP_A(inst))));
+                    emitLoadUdataTagAndExtraX64(build, packQ.reg, tmpQ.reg, ptr.reg);
+                    build.mov(qword[rBase + vmRegOp(OP_A(inst)) * sizeof(TValue) + offsetof(TValue, extra)], packQ.reg);
+                }
                 break;
             }
 #if LUA_VECTOR_DOUBLE == 0
@@ -604,7 +676,30 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             else if (isGCO(tag) || (LUA_VECTOR_DOUBLE == 1 && tag == LUA_TVECTOR))
             {
                 build.vmovq(xtmp.reg, qwordReg(regOp(OP_C(inst))));
-                build.vpinsrd(xtmp.reg, xtmp.reg, build.i32(encodeTagImm(tag)), 3);
+                if (tag == LUA_TUSERDATA)
+                {
+                    uint32_t staticBits = 0;
+                    uint32_t staticExtra = 0;
+                    if (tryGetStaticUdataTagAndExtra(function, OP_C(inst), staticBits, staticExtra))
+                    {
+                        if (staticBits != LUA_NANTAG_USERDATA)
+                            build.vpinsrd(xtmp.reg, xtmp.reg, build.i32(int32_t(staticExtra)), 2);
+                        build.vpinsrd(xtmp.reg, xtmp.reg, build.i32(int32_t(staticBits)), 3);
+                    }
+                    else
+                    {
+                        ScopedRegX64 packQ{regs, SizeX64::qword};
+                        ScopedRegX64 tmpQ{regs, SizeX64::qword};
+                        emitLoadUdataTagAndExtraX64(build, packQ.reg, tmpQ.reg, regOp(OP_C(inst)));
+                        build.vpinsrd(xtmp.reg, xtmp.reg, dwordReg(packQ.reg), 2);
+                        build.shr(packQ.reg, 32);
+                        build.vpinsrd(xtmp.reg, xtmp.reg, dwordReg(packQ.reg), 3);
+                    }
+                }
+                else
+                {
+                    build.vpinsrd(xtmp.reg, xtmp.reg, build.i32(encodeTagImm(tag)), 3);
+                }
             }
             else
             {
@@ -656,7 +751,36 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else if (isGCO(tagOp(OP_B(inst))) || (LUA_VECTOR_DOUBLE == 1 && tagOp(OP_B(inst)) == LUA_TVECTOR))
         {
-            build.mov(tagLhs, encodeTagImm(tagOp(OP_B(inst))));
+            if (tagOp(OP_B(inst)) == LUA_TUSERDATA)
+            {
+                uint32_t staticBits = 0;
+                uint32_t staticExtra = 0;
+                if (tryGetStaticUdataTagAndExtra(function, OP_C(inst), staticBits, staticExtra))
+                {
+                    if (staticBits != LUA_NANTAG_USERDATA)
+                    {
+                        OperandX64 extraLhs = OP_A(inst).kind == IrOpKind::Inst
+                                                  ? dword[regOp(OP_A(inst)) + offsetof(TValue, extra) + addrOffset]
+                                                  : dword[rBase + vmRegOp(OP_A(inst)) * sizeof(TValue) + offsetof(TValue, extra)];
+                        build.mov(extraLhs, int32_t(staticExtra));
+                    }
+                    build.mov(tagLhs, int32_t(staticBits));
+                }
+                else
+                {
+                    ScopedRegX64 packQ{regs, SizeX64::qword};
+                    ScopedRegX64 tmpQ{regs, SizeX64::qword};
+                    emitLoadUdataTagAndExtraX64(build, packQ.reg, tmpQ.reg, regOp(OP_C(inst)));
+                    OperandX64 hiLhs = OP_A(inst).kind == IrOpKind::Inst
+                                           ? qword[regOp(OP_A(inst)) + offsetof(TValue, extra) + addrOffset]
+                                           : qword[rBase + vmRegOp(OP_A(inst)) * sizeof(TValue) + offsetof(TValue, extra)];
+                    build.mov(hiLhs, packQ.reg);
+                }
+            }
+            else
+            {
+                build.mov(tagLhs, encodeTagImm(tagOp(OP_B(inst))));
+            }
             OperandX64 valueLhs = OP_A(inst).kind == IrOpKind::Inst ? qword[regOp(OP_A(inst)) + offsetof(TValue, value) + addrOffset]
                                                                     : luauRegValue(vmRegOp(OP_A(inst)));
             build.mov(valueLhs, regOp(OP_C(inst)));
@@ -1530,6 +1654,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.vpextrd(tmp.reg, regOp(OP_A(inst)), 3);
         emitTestFalsyTagX64(build, tmp.reg, tmp.reg);
         build.jcc(ConditionX64::Above, exit); // Keep lhs if 'A' is truthy
+
         build.vmovaps(inst.regX64, c);
 
         build.setLabel(exit);
@@ -1780,20 +1905,41 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.jcc(ConditionX64::Equal, doCall);
 
 #if LUA_VECTOR_DOUBLE == 0
-            Label checkObject;
+            Label checkUdata;
             // Two vectors with different w lanes have different raw tt words and still need luaV_equalval (e.g. +0.0 vs -0.0).
             emitTestVectorTagX64(build, tmp.reg);
-            build.jcc(ConditionX64::AboveEqual, checkObject);
+            build.jcc(ConditionX64::AboveEqual, checkUdata);
 
             emitTestVectorTagX64(build, memRegTagOp(OP_B(inst)));
             build.jcc(ConditionX64::Below, doCall);
+            build.jmp(skip);
+
+            build.setLabel(checkUdata);
+#endif
+            Label checkObject, checkLud;
+            // Two userdata values with distinct fast/extra/generic tags may still share a metatable with __eq.
+            {
+                ScopedRegX64 tmp2{regs, SizeX64::dword};
+                emitJumpIfNotUdataTagX64(build, tmp.reg, tmp2.reg, tmp.reg, checkObject);
+                emitJumpIfUdataTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(OP_B(inst)), doCall);
+                build.jmp(skip);
+            }
 
             build.setLabel(checkObject);
-#endif
             // Two LuauObject instances with distinct fast/generic class slots may share an inherited __eq metamethod.
-            emitJumpIfNotObjectTagX64(build, tmp.reg, tmp.reg, skip);
+            emitJumpIfNotObjectTagX64(build, tmp.reg, tmp.reg, checkLud);
             emitJumpIfObjectTagX64(build, tmp.reg, memRegTagOp(OP_B(inst)), doCall);
             build.jmp(skip);
+
+            build.setLabel(checkLud);
+            // Two fast inline value userdata with distinct tags may still share a metatable with __eq.
+            build.sub(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_BASE));
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.jcc(ConditionX64::AboveEqual, skip);
+            build.mov(tmp.reg, memRegTagOp(OP_B(inst)));
+            build.sub(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_BASE));
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.jcc(ConditionX64::AboveEqual, skip);
 
             build.setLabel(doCall);
         }
@@ -1863,6 +2009,18 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             ScopedRegX64 tmp{regs, SizeX64::dword};
             emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             build.setcc(condX64, byteReg(inst.regX64));
+        }
+        else if (ctag == LUA_TLIGHTUSERDATA)
+        {
+            ScopedRegX64 tmp1{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            emitCmpLudTagX64(build, inst.regX64, tmp1.reg, tmp2.reg, memRegTagOp(OP_A(inst)), cond == IrCondition::Equal);
+        }
+        else if (ctag == LUA_TUSERDATA)
+        {
+            ScopedRegX64 tmp1{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            emitCmpUdataTagX64(build, inst.regX64, tmp1.reg, tmp2.reg, memRegTagOp(OP_A(inst)), cond == IrCondition::Equal);
         }
         else if (ctag == LUA_TOBJECT)
         {
@@ -2072,6 +2230,36 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 emitTestFuncTagX64(build, tmp.reg, memRegTagOp(other));
                 emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
             }
+            else if (ctag == LUA_TLIGHTUSERDATA)
+            {
+                ScopedRegX64 tmp{regs, SizeX64::dword};
+                ScopedRegX64 tmp2{regs, SizeX64::dword};
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfLudTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotLudTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
+            }
+            else if (ctag == LUA_TUSERDATA)
+            {
+                ScopedRegX64 tmp{regs, SizeX64::dword};
+                ScopedRegX64 tmp2{regs, SizeX64::dword};
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfUdataTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotUdataTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(other), labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
+            }
             else if (ctag == LUA_TOBJECT)
             {
                 ScopedRegX64 tmp{regs, SizeX64::dword};
@@ -2097,14 +2285,13 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.cmp(memRegTagOp(OP_A(inst)), regOp(OP_B(inst)));
             build.jcc(ConditionX64::Equal, labelOp(OP_C(inst)));
 
+            ScopedRegX64 rawA{regs, SizeX64::dword};
             ScopedRegX64 decA{regs, SizeX64::dword};
-            ScopedRegX64 decB{regs, SizeX64::dword};
             ScopedRegX64 tmp{regs, SizeX64::dword};
-            build.mov(decA.reg, memRegTagOp(OP_A(inst)));
-            emitDecodeTagX64(build, decA.reg, tmp.reg);
-            build.mov(decB.reg, regOp(OP_B(inst)));
-            emitDecodeTagX64(build, decB.reg, tmp.reg);
-            build.cmp(decA.reg, decB.reg);
+            build.mov(rawA.reg, memRegTagOp(OP_A(inst)));
+            emitDecodeTagX64(build, decA.reg, rawA.reg, tmp.reg);
+            emitDecodeTagX64(build, rawA.reg, regOp(OP_B(inst)), tmp.reg);
+            build.cmp(decA.reg, rawA.reg);
             emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
         }
         break;
@@ -2959,6 +3146,39 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitTestFuncTagX64(build, tmp.reg, memRegTagOp(OP_A(inst)));
             jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         }
+        else if (ctag == LUA_TLIGHTUSERDATA)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            OperandX64 src = memRegTagOp(OP_A(inst));
+            if (src.cat != CategoryX64::reg || src.base != tmp.reg)
+                build.mov(tmp.reg, src);
+            Label isLud;
+            build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+            build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.jcc(ConditionX64::Below, isLud);
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_LUD));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+            build.setLabel(isLud);
+        }
+        else if (ctag == LUA_TUSERDATA)
+        {
+            // CHECK_TAG(..., LUA_TUSERDATA) guards real heap Udata* consumers (CHECK_USERDATA_TAG / host userdata hooks),
+            // so exclude GC-rooted fat handles (0xfffffff0..0xfffffff7) whose owner may not be a Udata*.
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            OperandX64 src = memRegTagOp(OP_A(inst));
+            if (src.cat != CategoryX64::reg || src.base != tmp.reg)
+                build.mov(tmp.reg, src);
+            Label isUdata;
+            build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+            build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_UDATA_COUNT));
+            build.jcc(ConditionX64::Below, isUdata);
+            build.and_(tmp.reg, ~int32_t(LUA_NANTAG_SUB_BIT));
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_USERDATA));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+            build.setLabel(isUdata);
+        }
         else if (ctag == LUA_TOBJECT)
         {
             ScopedRegX64 tmp{regs, SizeX64::dword};
@@ -3210,6 +3430,44 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         break;
     }
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    {
+        int tag = intOp(OP_B(inst));
+        CODEGEN_ASSERT(function.envInfo.isUdataImmutable(tag));
+        uint8_t slot = function.envInfo.udataFastSlot[tag];
+        if (slot < LUA_UTAG_FAST_SLOTS)
+        {
+            build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_FAST_UDATA_BASE | uint32_t(slot)));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        }
+        else
+        {
+            Label fresh;
+            Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+            build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_UDATA_EXTRA));
+            build.jcc(ConditionX64::NotEqual, fail);
+            build.cmp(byte[rBase + vmRegOp(OP_A(inst)) * sizeof(TValue) + offsetof(TValue, extra)], int32_t(tag));
+            build.jcc(ConditionX64::NotEqual, fail);
+            finalizeTargetLabel(OP_C(inst), index, fresh);
+        }
+        break;
+    }
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    {
+        int tag = intOp(OP_B(inst));
+        CODEGEN_ASSERT(unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag)));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        break;
+    }
+    case IrCmd::CHECK_FATHANDLE_KIND:
+    {
+        int kind = intOp(OP_B(inst));
+        CODEGEN_ASSERT(unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_FATHANDLE_BASE | uint32_t(kind)));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        break;
+    }
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     {
         int slot = intOp(OP_B(inst));
@@ -3327,8 +3585,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 // Record the tag in the tag mask
                 OperandX64 metadata = dword[tmp.reg + uint32_t(function.proto->sizecode + counterIndex + 1) * 4];
 
-                build.mov(tmp2.reg, luauRegTag(vmRegOp(counter.operand)));
-                emitDecodeTagX64(build, tmp2.reg, tmp3.reg);
+                ScopedRegX64 rawTag{regs, SizeX64::dword};
+                build.mov(rawTag.reg, luauRegTag(vmRegOp(counter.operand)));
+                emitDecodeTagX64(build, tmp2.reg, rawTag.reg, tmp3.reg);
                 build.mov(tmp3.reg, metadata);
                 build.bts(tmp3.reg, tmp2.reg);
                 build.mov(metadata, tmp3.reg);
@@ -3344,9 +3603,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
                 Label skip, compare;
 
-                // Make sure it's actually a userdata type and count a hit if it is
-                build.cmp(luauRegTag(vmRegOp(counter.operand)), encodeTagImm(LUA_TUSERDATA));
-                build.jcc(ConditionX64::NotEqual, skip);
+                // Make sure it's actually a real heap userdata type (not a fat handle) and count a hit if it is
+                {
+                    ScopedRegX64 tmp3{regs, SizeX64::dword};
+                    emitJumpIfNotRealUdataTagX64(build, tmp2.reg, tmp3.reg, luauRegTag(vmRegOp(counter.operand)), skip);
+                }
 
                 // Increment counter (32 bit)
                 build.inc(dword[tmp.reg + uint32_t(function.proto->sizecode + counterIndex) * 4]);
@@ -3879,18 +4140,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (OP_A(inst).kind == IrOpKind::Inst)
         {
-#if LUA_VECTOR_DOUBLE == 0
             ScopedRegX64 tmp1{regs, SizeX64::dword};
             ScopedRegX64 tmp2{regs, SizeX64::dword};
-            build.mov(tmp1.reg, regOp(OP_A(inst)));
-            emitDecodeTagX64(build, tmp1.reg, tmp2.reg);
+            emitDecodeTagX64(build, tmp1.reg, regOp(OP_A(inst)), tmp2.reg);
             build.mov(inst.regX64, qword[inst.regX64 + qwordReg(tmp1.reg) * sizeof(TString*) + offsetof(global_State, ttname)]);
-#else
-            ScopedRegX64 tmp{regs, SizeX64::dword};
-            build.mov(tmp.reg, regOp(OP_A(inst)));
-            build.and_(tmp.reg, int32_t(LUA_NANTAG_DECODE_MASK));
-            build.mov(inst.regX64, qword[inst.regX64 + qwordReg(tmp.reg) * sizeof(TString*) + offsetof(global_State, ttname)]);
-#endif
         }
         else if (OP_A(inst).kind == IrOpKind::Constant)
             build.mov(inst.regX64, qword[inst.regX64 + tagOp(OP_A(inst)) * sizeof(TString*) + offsetof(global_State, ttname)]);
