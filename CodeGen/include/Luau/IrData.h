@@ -543,6 +543,13 @@ enum class IrCmd : uint8_t
     // A: float
     FLOAT_TO_VEC,
 
+    // Packs four float components into a vector TValue register (LUA_NANTAG_INLINE_VEC)
+    // A: float
+    // B: float
+    // C: float
+    // D: float
+    BUILD_VEC,
+
     // Adds VECTOR type tag to a vector, preserving X/Y/Z components
     // A: TValue
     TAG_VECTOR,

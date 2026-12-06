@@ -83,6 +83,9 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
     ));
 }
 
+#if LUA_NANTAG_INLINE_VEC
+void optimizeInlineVectorTags(IrFunction& function);
+#endif
 #if LUA_NANTAG
 void optimizeTagTruthiness(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
@@ -444,6 +447,9 @@ inline bool lowerFunction(
         }
     }
 
+#if LUA_NANTAG_INLINE_VEC
+    optimizeInlineVectorTags(ir.function);
+#endif
 #if LUA_NANTAG
     optimizeTagTruthiness(ir.function);
 #endif

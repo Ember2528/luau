@@ -835,10 +835,17 @@ static BuiltinImplResult translateBuiltinBit32Replace(IrBuilder& build, int npar
 
 [[maybe_unused]] static void emitStoreVectorComponents(IrBuilder& build, int ra, IrOp x, IrOp y, IrOp z, IrOp w, bool tagW)
 {
+#if LUA_NANTAG_INLINE_VEC
+    IrOp vec = build.inst(IrCmd::BUILD_VEC, x, y, z, w);
+    if (tagW)
+        vec = build.inst(IrCmd::TAG_VECTOR, vec);
+    build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), vec);
+#else
     (void)w;
     (void)tagW;
     build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), x, y, z);
     build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+#endif
 }
 
 static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
@@ -870,9 +877,6 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
 #if LUA_VECTOR_SIZE == 4 && (LUA_VECTOR_DOUBLE == 1 || LUA_NANTAG)
     else if (nparams >= 4)
     {
-        if constexpr (LUA_VECTOR_DOUBLE == 0)
-            return {BuiltinImplType::None, -1};
-
         // FASTCALL only customizes the first three operands; the fourth uses a contiguous argument register.
         CODEGEN_ASSERT(args == build.vmReg(arg + 1) && arg3 == build.vmReg(arg + 2));
         IrOp arg4 = build.vmReg(arg + 3);
@@ -886,7 +890,18 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
         IrOp z = builtinLoadDouble(build, arg3);
         IrOp w = builtinLoadDouble(build, arg4);
 
-        emitStoreNewDoubleVector(build, ra, x, y, z, w);
+        if constexpr (LUA_VECTOR_DOUBLE == 1)
+        {
+            emitStoreNewDoubleVector(build, ra, x, y, z, w);
+        }
+        else
+        {
+            IrOp xf = build.inst(IrCmd::NUM_TO_FLOAT, x);
+            IrOp yf = build.inst(IrCmd::NUM_TO_FLOAT, y);
+            IrOp zf = build.inst(IrCmd::NUM_TO_FLOAT, z);
+            IrOp wf = build.inst(IrCmd::NUM_TO_FLOAT, w);
+            emitStoreVectorComponents(build, ra, xf, yf, zf, wf, /* tagW= */ true);
+        }
     }
 #endif
     else
@@ -1474,9 +1489,6 @@ static BuiltinImplResult translateBuiltinVectorMap1(
     }
     else
     {
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
-        return {BuiltinImplType::None, -1};
-#else
         IrOp x1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(0));
         IrOp y1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(4));
         IrOp z1 = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(8));
@@ -1484,6 +1496,10 @@ static BuiltinImplResult translateBuiltinVectorMap1(
         IrOp xr = build.inst(cmd, x1);
         IrOp yr = build.inst(cmd, y1);
         IrOp zr = build.inst(cmd, z1);
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+        IrOp wr = build.inst(cmd, build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(12)));
+        emitStoreVectorComponents(build, ra, xr, yr, zr, wr, /* tagW= */ true);
+#else
         emitStoreVectorComponents(build, ra, xr, yr, zr, build.constDouble(0.0), /* tagW= */ false);
 #endif
     }
@@ -1507,9 +1523,6 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
     if (nparams != 3 || nresults > 1 || arg1.kind == IrOpKind::Constant || args.kind == IrOpKind::Constant || arg3.kind == IrOpKind::Constant)
         return {BuiltinImplType::None, -1};
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
-    return {BuiltinImplType::None, -1};
-#endif
 
     build.loadAndCheckTag(arg1, LUA_TVECTOR, build.vmExit(pcpos));
     build.loadAndCheckTag(args, LUA_TVECTOR, build.vmExit(pcpos));
@@ -1595,6 +1608,17 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
         build.beginBlock(block3);
 
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+        IrOp block4 = build.block(IrBlockKind::Internal);
+        IrOp w = build.inst(IrCmd::LOAD_FLOAT, arg1, build.constInt(12));
+        IrOp wmin = build.inst(IrCmd::LOAD_FLOAT, args, build.constInt(12));
+        IrOp wmax = build.inst(IrCmd::LOAD_FLOAT, arg3, build.constInt(12));
+
+        build.inst(IrCmd::JUMP_CMP_FLOAT, wmin, wmax, build.cond(IrCondition::NotLessEqual), fallback, block4);
+
+        build.beginBlock(block4);
+#endif
+
         IrOp xtemp = build.inst(IrCmd::MAX_FLOAT, xmin, x);
         IrOp xclamped = build.inst(IrCmd::MIN_FLOAT, xmax, xtemp);
 
@@ -1603,7 +1627,12 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
         IrOp ztemp = build.inst(IrCmd::MAX_FLOAT, zmin, z);
         IrOp zclamped = build.inst(IrCmd::MIN_FLOAT, zmax, ztemp);
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+        IrOp wclamped = build.inst(IrCmd::MIN_FLOAT, wmax, build.inst(IrCmd::MAX_FLOAT, wmin, w));
+        emitStoreVectorComponents(build, ra, xclamped, yclamped, zclamped, wclamped, /* tagW= */ true);
+#else
         emitStoreVectorComponents(build, ra, xclamped, yclamped, zclamped, build.constDouble(0.0), /* tagW= */ false);
+#endif
     }
 
     return {BuiltinImplType::UsesFallback, 1};

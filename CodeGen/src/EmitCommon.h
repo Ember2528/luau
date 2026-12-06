@@ -5,6 +5,8 @@
 #include "Luau/CodeGenCommon.h"
 #include "lobject.h"
 
+#include <string.h>
+
 namespace Luau
 {
 namespace CodeGen
@@ -30,6 +32,16 @@ inline constexpr int32_t encodeBoolTagImm(bool value)
 inline constexpr int32_t encodeTagImm(uint8_t tag)
 {
     return int32_t(tag);
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+// Shared constant-w inline float vector predicate used by OptimizeConstProp and IrAnalysis.
+inline bool isSafeInlineVectorW(float w)
+{
+    uint32_t bits;
+    memcpy(&bits, &w, sizeof(bits));
+    return bits < LUA_NANTAG_BASE;
 }
 #endif
 

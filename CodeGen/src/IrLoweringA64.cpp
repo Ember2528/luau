@@ -2374,6 +2374,14 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
+    case IrCmd::BUILD_VEC:
+#if LUA_NANTAG_INLINE_VEC
+        inst.regA64 = regs.allocReg(KindA64::q, index);
+        packFloat4(inst.regA64, OP_A(inst), OP_B(inst), OP_C(inst), OP_D(inst));
+#else
+        CODEGEN_ASSERT(!"BUILD_VEC is only used under LUA_NANTAG_INLINE_VEC");
+#endif
+        break;
     case IrCmd::TAG_VECTOR:
     {
         inst.regA64 = regs.allocReuse(KindA64::q, index, {OP_A(inst)});
@@ -4672,6 +4680,58 @@ void IrLoweringA64::incrementCounterAt(size_t offset)
     regs.freeTemp(temp1);
     regs.freeTemp(temp2);
 }
+
+#if LUA_NANTAG_INLINE_VEC
+void IrLoweringA64::packFloat4(RegisterA64 dst, IrOp x, IrOp y, IrOp z, IrOp w)
+{
+    auto getConstBits = [&](IrOp op, uint32_t& bits) -> bool
+    {
+        if (op.kind != IrOpKind::Constant)
+            return false;
+        bits = getFloatBits(float(doubleOp(op)));
+        return true;
+    };
+
+    uint32_t bx = 0, by = 0, bz = 0, bw = 0;
+    if (getConstBits(x, bx) && getConstBits(y, by) && getConstBits(z, bz) && getConstBits(w, bw))
+    {
+        if (bx == 0 && by == 0 && bz == 0 && bw == 0)
+        {
+            build.fmov(castReg(KindA64::d, dst), xzr);
+        }
+        else
+        {
+            RegisterA64 temp = regs.allocTemp(KindA64::x);
+            uint32_t vec[4] = {bx, by, bz, bw};
+            build.adr(temp, vec, sizeof(vec));
+            build.ldr(dst, temp);
+            regs.freeTemp(temp);
+        }
+        return;
+    }
+
+    // Parallel NEON pack: dst = [x, y, ?, ?], zw = [z, w, ?, ?], dst = [x, y, z, w].
+    RegisterA64 rx = tempFloat(x);
+    RegisterA64 ry = tempFloat(y);
+    build.zip1_4s(dst, castReg(KindA64::q, rx), castReg(KindA64::q, ry));
+    if (x.kind != IrOpKind::Inst)
+        regs.freeTemp(rx);
+    if (y.kind != IrOpKind::Inst)
+        regs.freeTemp(ry);
+
+    RegisterA64 rz = tempFloat(z);
+    RegisterA64 rw = tempFloat(w);
+    RegisterA64 zw = z.kind != IrOpKind::Inst ? castReg(KindA64::q, rz) : regs.allocTemp(KindA64::q);
+    build.zip1_4s(zw, castReg(KindA64::q, rz), castReg(KindA64::q, rw));
+    build.zip1_2d(dst, dst, zw);
+    if (z.kind != IrOpKind::Inst)
+        regs.freeTemp(rz);
+    else
+        regs.freeTemp(zw);
+    if (w.kind != IrOpKind::Inst)
+        regs.freeTemp(rw);
+}
+#endif
 
 void IrLoweringA64::checkObjectBarrierConditions(RegisterA64 object, RegisterA64 temp, RegisterA64 ra, IrOp raOp, int ratag, Label& skip)
 {

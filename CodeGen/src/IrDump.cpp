@@ -334,6 +334,8 @@ const char* getCmdName(IrCmd cmd)
         return "NUM_TO_FLOAT";
     case IrCmd::FLOAT_TO_VEC:
         return "FLOAT_TO_VEC";
+    case IrCmd::BUILD_VEC:
+        return "BUILD_VEC";
     case IrCmd::TAG_VECTOR:
         return "TAG_VECTOR";
     case IrCmd::UNTAG_VECTOR:
