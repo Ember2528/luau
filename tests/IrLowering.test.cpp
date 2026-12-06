@@ -617,9 +617,6 @@ bb_bytecode_1:
 }
 TEST_CASE_FIXTURE(LoweringFixture, "VectorFloorCeilAbs")
 {
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -628,7 +625,6 @@ local function vecops(a: vector)
     return vector.abs(a), vector.floor(a), vector.ceil(a)
 end
 )"),
-#if LUA_NANTAG
         R"(
 ; function vecops($arg0) line 2
 bb_0:
@@ -650,30 +646,6 @@ bb_bytecode_1:
   INTERRUPT 15u
   RETURN R1, 3i
 )"
-#else
-        R"(
-; function vecops($arg0) line 2
-bb_0:
-  CHECK_TAG R0, tvector, exit(entry)
-  JUMP bb_2
-bb_2:
-  JUMP bb_bytecode_1
-bb_bytecode_1:
-  implicit CHECK_SAFE_ENV exit(0)
-  %7 = LOAD_TVALUE R0, 0i, tvector
-  %8 = ABS_VEC %7
-  %9 = TAG_VECTOR %8
-  STORE_TVALUE R1, %9
-  %16 = FLOOR_VEC %7
-  %17 = TAG_VECTOR %16
-  STORE_TVALUE R2, %17
-  %24 = CEIL_VEC %7
-  %25 = TAG_VECTOR %24
-  STORE_TVALUE R3, %25
-  INTERRUPT 15u
-  RETURN R1, 3i
-)"
-#endif
     );
 }
 
@@ -726,7 +698,6 @@ local function foo()
     end
 end
 )"),
-#if LUA_NANTAG
         R"(
 ; function foo() line 2
 bb_bytecode_0:
@@ -747,28 +718,6 @@ bb_2:
   INTERRUPT 9u
   JUMP bb_bytecode_0
 )"
-#else
-        R"(
-; function foo() line 2
-bb_bytecode_0:
-  SET_SAVEDPC 1u
-  %1 = NEW_TABLE 0u, 0u
-  STORE_POINTER R0, %1
-  STORE_TAG R0, ttable
-  CHECK_GC
-  JUMP bb_2
-bb_2:
-  implicit CHECK_SAFE_ENV exit(3)
-  GET_CACHED_IMPORT R1, K1 (nil), 1073741824u ('_'), 4u
-  SET_SAVEDPC 7u
-  %14 = NEW_TABLE 0u, 0u
-  STORE_POINTER R1, %14
-  STORE_TAG R1, ttable
-  STORE_TAG R0, tnil
-  INTERRUPT 9u
-  JUMP bb_bytecode_0
-)"
-#endif
     );
 }
 
@@ -803,7 +752,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -817,22 +765,6 @@ bb_bytecode_2:
   INTERRUPT 4u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  %0 = LOAD_TAG R0
-  %1 = LOAD_POINTER R0
-  %2 = LOAD_POINTER K0 ('test')
-  %3 = CMP_SPLIT_TVALUE %0, tstring, %1, %2, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %3
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 4u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -846,7 +778,6 @@ local function foo(a: string)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_0:
@@ -864,26 +795,6 @@ bb_bytecode_3:
   INTERRUPT 4u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_0:
-  CHECK_TAG R0, tstring, exit(entry)
-  JUMP bb_4
-bb_4:
-  JUMP bb_bytecode_1
-bb_bytecode_1:
-  %5 = LOAD_POINTER R0
-  %6 = LOAD_POINTER K0 ('test')
-  %7 = CMP_SPLIT_TVALUE tstring, tstring, %5, %6, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %7
-  JUMP bb_bytecode_3
-bb_bytecode_3:
-  INTERRUPT 4u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -897,7 +808,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -909,20 +819,6 @@ bb_bytecode_2:
   INTERRUPT 4u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  %0 = LOAD_TAG R0
-  %1 = CMP_TAG %0, tnil, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %1
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 4u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -936,7 +832,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -967,42 +862,6 @@ bb_bytecode_8:
   INTERRUPT 20u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  SET_SAVEDPC 1u
-  %1 = NEW_TABLE 4u, 0u
-  STORE_POINTER R1, %1
-  STORE_TAG R1, ttable
-  CHECK_GC
-  %5 = LOAD_TAG R0
-  %6 = LOAD_INT R0
-  %7 = CMP_SPLIT_TVALUE %5, tboolean, %6, 1i, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %7
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  %16 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, eq
-  STORE_TAG R3, tboolean
-  STORE_INT R3, %16
-  JUMP bb_bytecode_4
-bb_bytecode_4:
-  %25 = CMP_SPLIT_TVALUE %5, tboolean, %6, 1i, not_eq
-  STORE_TAG R4, tboolean
-  STORE_INT R4, %25
-  JUMP bb_bytecode_6
-bb_bytecode_6:
-  %34 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, not_eq
-  STORE_TAG R5, tboolean
-  STORE_INT R5, %34
-  JUMP bb_bytecode_8
-bb_bytecode_8:
-  SETLIST 18u, R1, R2, 4i, 1u, 4u
-  INTERRUPT 20u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1016,7 +875,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -1039,32 +897,6 @@ bb_bytecode_4:
   INTERRUPT 12u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  SET_SAVEDPC 1u
-  %1 = NEW_TABLE 2u, 0u
-  STORE_POINTER R1, %1
-  STORE_TAG R1, ttable
-  CHECK_GC
-  %5 = LOAD_TAG R0
-  %6 = LOAD_DOUBLE R0
-  %7 = CMP_SPLIT_TVALUE %5, tnumber, %6, 4, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %7
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  %16 = CMP_SPLIT_TVALUE %5, tnumber, %6, 3, not_eq
-  STORE_TAG R3, tboolean
-  STORE_INT R3, %16
-  JUMP bb_bytecode_4
-bb_bytecode_4:
-  SETLIST 10u, R1, R2, 2i, 1u, 2u
-  INTERRUPT 12u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1078,7 +910,6 @@ local function foo(a, b, c)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0, $arg1, $arg2) line 2
 bb_bytecode_0:
@@ -1107,38 +938,6 @@ bb_bytecode_4:
   INTERRUPT 12u
   RETURN R3, 1i
 )"
-#else
-        R"(
-; function foo($arg0, $arg1, $arg2) line 2
-bb_bytecode_0:
-  SET_SAVEDPC 1u
-  %1 = NEW_TABLE 2u, 0u
-  STORE_POINTER R3, %1
-  STORE_TAG R3, ttable
-  CHECK_GC
-  CHECK_TAG R0, tnumber, bb_fallback_5
-  CHECK_TAG R1, tnumber, bb_fallback_5
-  %9 = LOAD_DOUBLE R0
-  %10 = LOAD_DOUBLE R1
-  %11 = CMP_SPLIT_TVALUE tnumber, tnumber, %9, %10, eq
-  STORE_INT R4, %11
-  STORE_TAG R4, tboolean
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  CHECK_TAG R0, tnumber, bb_fallback_6
-  CHECK_TAG R2, tnumber, bb_fallback_6
-  %27 = LOAD_DOUBLE R0
-  %28 = LOAD_DOUBLE R2
-  %29 = CMP_SPLIT_TVALUE tnumber, tnumber, %27, %28, not_eq
-  STORE_INT R5, %29
-  STORE_TAG R5, tboolean
-  JUMP bb_bytecode_4
-bb_bytecode_4:
-  SETLIST 10u, R3, R4, 2i, 1u, undef
-  INTERRUPT 12u
-  RETURN R3, 1i
-)"
-#endif
     );
 }
 
@@ -1152,7 +951,6 @@ local function foo(a: number, b: number, c: number)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0, $arg1, $arg2) line 2
 bb_0:
@@ -1183,40 +981,6 @@ bb_bytecode_5:
   INTERRUPT 12u
   RETURN R3, 1i
 )"
-#else
-        R"(
-; function foo($arg0, $arg1, $arg2) line 2
-bb_0:
-  CHECK_TAG R0, tnumber, exit(entry)
-  CHECK_TAG R1, tnumber, exit(entry)
-  CHECK_TAG R2, tnumber, exit(entry)
-  JUMP bb_6
-bb_6:
-  JUMP bb_bytecode_1
-bb_bytecode_1:
-  SET_SAVEDPC 1u
-  %9 = NEW_TABLE 2u, 0u
-  STORE_POINTER R3, %9
-  STORE_TAG R3, ttable
-  CHECK_GC
-  %17 = LOAD_DOUBLE R0
-  %18 = LOAD_DOUBLE R1
-  %19 = CMP_SPLIT_TVALUE tnumber, tnumber, %17, %18, eq
-  STORE_INT R4, %19
-  STORE_TAG R4, tboolean
-  JUMP bb_bytecode_3
-bb_bytecode_3:
-  %31 = LOAD_DOUBLE R2
-  %32 = CMP_SPLIT_TVALUE tnumber, tnumber, %17, %31, not_eq
-  STORE_INT R5, %32
-  STORE_TAG R5, tboolean
-  JUMP bb_bytecode_5
-bb_bytecode_5:
-  SETLIST 10u, R3, R4, 2i, 1u, 2u
-  INTERRUPT 12u
-  RETURN R3, 1i
-)"
-#endif
     );
 }
 
@@ -1230,7 +994,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -1243,21 +1006,6 @@ bb_bytecode_2:
   INTERRUPT 9u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R0
-  %9 = CMP_TAG %1, tnumber, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %9
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 9u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1271,7 +1019,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -1283,20 +1030,6 @@ bb_bytecode_2:
   INTERRUPT 9u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  %8 = CMP_TAG R0, tnumber, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %8
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 9u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1310,7 +1043,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -1324,22 +1056,6 @@ bb_bytecode_2:
   INTERRUPT 9u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  %1 = GET_TYPEOF R0
-  %7 = LOAD_POINTER K2 ('User')
-  %8 = CMP_SPLIT_TVALUE tstring, tstring, %1, %7, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %8
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 9u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1440,7 +1156,6 @@ local function foo(a)
 end
 )"
                ),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0) line 2
 bb_bytecode_0:
@@ -1466,34 +1181,6 @@ bb_7:
   INTERRUPT 14u
   RETURN R1, 1i
 )"
-#else
-        R"(
-; function foo($arg0) line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R0
-  %2 = GET_TYPE %1
-  STORE_POINTER R3, %2
-  STORE_TAG R3, tstring
-  %9 = CMP_TAG %1, tnumber, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %9
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  CHECK_TRUTHY tboolean, %9, exit(10)
-  JUMP bb_5
-bb_5:
-  CHECK_TAG %1, tnumber, bb_fallback_6
-  %30 = LOAD_DOUBLE R0
-  %31 = ADD_NUM %30, %30
-  STORE_DOUBLE R1, %31
-  STORE_TAG R1, tnumber
-  JUMP bb_7
-bb_7:
-  INTERRUPT 14u
-  RETURN R1, 1i
-)"
-#endif
     );
 }
 
@@ -1872,12 +1559,8 @@ bb_4:
   %35 = MUL_FLOAT %24, %23
   %36 = SUB_FLOAT %34, %35
   STORE_VECTOR R3, %30, %33, %36
-)"
-#if LUA_NANTAG
-        R"(  STORE_TAG R3, tvector
-)"
-#endif
-        R"(  %41 = LOAD_POINTER R0
+  STORE_TAG R3, tvector
+  %41 = LOAD_POINTER R0
   %42 = GET_SLOT_NODE_ADDR %41, 7u, K3 ('b')
   CHECK_SLOT_MATCH %42, K3 ('b'), bb_fallback_5
   %44 = LOAD_TVALUE %42, 0i
@@ -1909,9 +1592,6 @@ bb_6:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLoadFloatPropagation")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -1934,17 +1614,9 @@ bb_bytecode_1:
   %9 = MUL_VEC %6, %8
   %14 = EXTRACT_VEC %9, 0i
   %20 = EXTRACT_VEC %9, 1i
-)"
-#if LUA_NANTAG
-        R"(  %43 = BUILD_VEC %14, %20, %14, 0
+  %43 = BUILD_VEC %14, %20, %14, 0
   STORE_TVALUE R1, %43
-)"
-#else
-        R"(  STORE_VECTOR R1, %14, %20, %14
-  STORE_TAG R1, tvector
-)"
-#endif
-        R"(  INTERRUPT 11u
+  INTERRUPT 11u
   RETURN R1, 1i
 )"
     );
@@ -2306,23 +1978,11 @@ bb_bytecode_2:
   %32 = LOAD_DOUBLE R2
   JUMP_CMP_NUM %23, %32, le, bb_bytecode_3, bb_8
 bb_8:
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R3, tboolean, 0i
+  STORE_SPLIT_TVALUE R3, tboolean, 0i
   JUMP bb_bytecode_4
 bb_bytecode_3:
   STORE_SPLIT_TVALUE R3, tboolean, 1i
-)"
-#else
-        R"(  STORE_INT R3, 0i
-  STORE_TAG R3, tboolean
   JUMP bb_bytecode_4
-bb_bytecode_3:
-  STORE_INT R3, 1i
-  STORE_TAG R3, tboolean
-)"
-#endif
-        R"(  JUMP bb_bytecode_4
 bb_bytecode_4:
   INTERRUPT 11u
   RETURN R3, 1i
@@ -3138,9 +2798,6 @@ bb_linear_11:
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp5")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
 
@@ -3192,9 +2849,7 @@ bb_linear_34:
   %261 = LOAD_DOUBLE R4
   %262 = NUM_TO_FLOAT %260
   %263 = NUM_TO_FLOAT %261
-)"
-#if LUA_NANTAG
-        R"(  %264 = BUILD_VEC %262, %263, 0, 0
+  %264 = BUILD_VEC %262, %263, 0, 0
   %267 = LOAD_TVALUE R1, 0i, tvector
   %268 = MUL_VEC %267, %264
   %271 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
@@ -3230,49 +2885,7 @@ bb_linear_34:
   STORE_DOUBLE R8, %371
   %387 = MUL_NUM %371, %260
   STORE_SPLIT_TVALUE R8, tnumber, %387
-)"
-#else
-        R"(  STORE_VECTOR R2, %262, %263, 0
-  STORE_TAG R2, tvector
-  %267 = LOAD_TVALUE R1, 0i, tvector
-  %268 = LOAD_TVALUE R2, 0i, tvector
-  %269 = MUL_VEC %267, %268
-  %272 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
-  %274 = SUB_VEC %269, %272
-  %277 = FLOOR_VEC %274
-  %281 = CEIL_VEC %274
-  %285 = SUB_VEC %274, %277
-  %286 = TAG_VECTOR %285
-  STORE_TVALUE R4, %286
-  %288 = EXTRACT_VEC %277, 0i
-  %289 = FLOAT_TO_NUM %288
-  STORE_TVALUE R7, %11
-  %302 = MOD_NUM %289, %260
-  STORE_DOUBLE R5, %302
-  STORE_TAG R5, tnumber
-  %306 = EXTRACT_VEC %281, 0i
-  %307 = FLOAT_TO_NUM %306
-  STORE_DOUBLE R7, %307
-  STORE_TVALUE R8, %11
-  %320 = MOD_NUM %307, %260
-  STORE_SPLIT_TVALUE R6, tnumber, %320
-  %324 = EXTRACT_VEC %277, 1i
-  %325 = FLOAT_TO_NUM %324
-  %338 = MOD_NUM %325, %261
-  STORE_DOUBLE R8, %338
-  STORE_TVALUE R9, %11
-  %354 = MUL_NUM %338, %260
-  STORE_DOUBLE R7, %354
-  %358 = EXTRACT_VEC %281, 1i
-  %359 = FLOAT_TO_NUM %358
-  STORE_DOUBLE R9, %359
-  %372 = MOD_NUM %359, %261
-  STORE_DOUBLE R8, %372
-  %388 = MUL_NUM %372, %260
-  STORE_SPLIT_TVALUE R8, tnumber, %388
-)"
-#endif
-        R"(  INTERRUPT 50u
+  INTERRUPT 50u
   RETURN R4, 5i
 )"
     );
@@ -3668,9 +3281,6 @@ bb_linear_9:
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughLocal")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3695,17 +3305,9 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-)"
-#if LUA_NANTAG
-        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  %17 = BUILD_VEC %14, 2, 3, 0
   STORE_TVALUE R2, %17
-)"
-#else
-        R"(  STORE_VECTOR R2, %14, 2, 3
-  STORE_TAG R2, tvector
-)"
-#endif
-        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = LOAD_FLOAT R2, 0i
   %24 = FLOAT_TO_NUM %23
@@ -3730,9 +3332,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughUpvalue")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     // TODO: opportunity - bb_3 and bb_bytecode_1 have only one predecessor, so they should know that the upvalue u0 is already in r2
     CHECK_EQ(
@@ -3760,19 +3359,9 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-)"
-#if LUA_NANTAG
-        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  %17 = BUILD_VEC %14, 2, 3, 0
   SET_UPVALUE U0, %17, tvector
-)"
-#else
-        R"(  STORE_VECTOR R2, %14, 2, 3
-  STORE_TAG R2, tvector
-  %20 = LOAD_TVALUE R2, 0i, tvector
-  SET_UPVALUE U0, %20, tvector
-)"
-#endif
-        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = GET_UPVALUE U0
   STORE_TVALUE R3, %23
@@ -3874,9 +3463,6 @@ bb_bytecode_4:
 TEST_CASE_FIXTURE(LoweringFixture, "ArgumentTypeRefinement")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3897,22 +3483,10 @@ bb_bytecode_0:
    ; exit sync: R5, R3, {}
   %12 = LOAD_DOUBLE R1
   %15 = NUM_TO_FLOAT %12
-)"
-#if LUA_NANTAG
-        R"(  %25 = FLOAT_TO_NUM %15
-  %40 = ADD_NUM %25, 3
-  STORE_SPLIT_TVALUE R2, tnumber, %40
-)"
-#else
-        R"(  STORE_VECTOR R2, 1, %15, 3
-  STORE_TAG R2, tvector
   %25 = FLOAT_TO_NUM %15
   %40 = ADD_NUM %25, 3
-  STORE_DOUBLE R2, %40
-  STORE_TAG R2, tnumber
-)"
-#endif
-        R"(  INTERRUPT 14u
+  STORE_SPLIT_TVALUE R2, tnumber, %40
+  INTERRUPT 14u
   RETURN R2, 1i
 )"
     );
@@ -4945,7 +4519,6 @@ end
 )",
                    /* includeIrTypes */ true
                ),
-#if LUA_NANTAG
         R"(
 ; function foo() line 2
 bb_bytecode_0:
@@ -4960,23 +4533,6 @@ bb_bytecode_0:
   INTERRUPT 5u
   RETURN R0, 5i
 )"
-#else
-        R"(
-; function foo() line 2
-bb_bytecode_0:
-  STORE_TAG R0, tnil
-  STORE_INT R1, 1i
-  STORE_TAG R1, tboolean
-  STORE_DOUBLE R2, 4.75
-  STORE_TAG R2, tnumber
-  %5 = LOAD_TVALUE K1 (1, 2, 4), 0i, tvector
-  STORE_TVALUE R3, %5
-  %7 = LOAD_TVALUE K2 ('test'), 0i, tstring
-  STORE_TVALUE R4, %7
-  INTERRUPT 5u
-  RETURN R0, 5i
-)"
-#endif
     );
 }
 
@@ -4999,16 +4555,8 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %7 = LOAD_DOUBLE R0
   %8 = CMP_SPLIT_TVALUE tnumber, tnumber, %7, %7, not_eq
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R1, tboolean, %8
-)"
-#else
-        R"(  STORE_INT R1, %8
-  STORE_TAG R1, tboolean
-)"
-#endif
-        R"(  INTERRUPT 5u
+  STORE_SPLIT_TVALUE R1, tboolean, %8
+  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -5035,16 +4583,8 @@ bb_bytecode_1:
   %8 = NUM_TO_UINT %7
   %10 = BITAND_UINT %8, 31i
   %11 = CMP_INT %10, 0i, not_eq
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R1, tboolean, %11
-)"
-#else
-        R"(  STORE_INT R1, %11
-  STORE_TAG R1, tboolean
-)"
-#endif
-        R"(  INTERRUPT 7u
+  STORE_SPLIT_TVALUE R1, tboolean, %11
+  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -5053,9 +4593,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32ReplaceDirect")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -5093,18 +4630,9 @@ bb_bytecode_1:
   %96 = UINT_TO_FLOAT %12
   %97 = UINT_TO_FLOAT %23
   %98 = UINT_TO_FLOAT %81
-)"
-#if LUA_NANTAG
-        R"(  %99 = BUILD_VEC %96, %97, %98, 0
+  %99 = BUILD_VEC %96, %97, %98, 0
   STORE_TVALUE R6, %99
-)"
-#else
-        R"(  STORE_VECTOR R5, %96, %97, %98, tvector
-  %102 = LOAD_TVALUE R5, 0i, tvector
-  STORE_TVALUE R6, %102
-)"
-#endif
-        R"(  %107 = FLOAT_TO_NUM %96
+  %107 = FLOAT_TO_NUM %96
   %113 = FLOAT_TO_NUM %97
   %122 = ADD_NUM %107, %113
   STORE_SPLIT_TVALUE R7, tnumber, %122
@@ -5210,16 +4738,8 @@ bb_bytecode_1:
   %7 = LOAD_DOUBLE R0
   %8 = NUM_TO_UINT %7
   %9 = CMP_INT %8, 0i, not_eq
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R1, tboolean, %9
-)"
-#else
-        R"(  STORE_INT R1, %9
-  STORE_TAG R1, tboolean
-)"
-#endif
-        R"(  INTERRUPT 5u
+  STORE_SPLIT_TVALUE R1, tboolean, %9
+  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -5261,9 +4781,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorShuffle1")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     // TODO: opportunity - if we introduce a separate vector shuffle instruction, this can be done in a single shuffle (+/- load and store)
     CHECK_EQ(
@@ -5284,17 +4801,9 @@ bb_bytecode_1:
   %6 = LOAD_FLOAT R0, 8i
   %12 = LOAD_FLOAT R0, 0i
   %18 = LOAD_FLOAT R0, 4i
-)"
-#if LUA_NANTAG
-        R"(  %35 = BUILD_VEC %6, %12, %18, 0
+  %35 = BUILD_VEC %6, %12, %18, 0
   STORE_TVALUE R1, %35
-)"
-#else
-        R"(  STORE_VECTOR R1, %6, %12, %18
-  STORE_TAG R1, tvector
-)"
-#endif
-        R"(  INTERRUPT 10u
+  INTERRUPT 10u
   RETURN R1, 1i
 )"
     );
@@ -5303,9 +4812,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorShuffle2")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -5328,16 +4834,9 @@ bb_bytecode_1:
   %8 = LOAD_FLOAT R0, 0i
   %20 = LOAD_FLOAT R0, 8i
   %42 = LOAD_FLOAT R1, 4i
-)"
-#if LUA_NANTAG
-        R"(  %105 = BUILD_VEC %20, %42, %8, 0
+  %105 = BUILD_VEC %20, %42, %8, 0
   STORE_TVALUE R4, %105
-)"
-#else
-        R"(  STORE_VECTOR R4, %20, %42, %8, tvector
-)"
-#endif
-        R"(  INTERRUPT 30u
+  INTERRUPT 30u
   RETURN R4, 1i
 )"
     );
@@ -5420,9 +4919,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCreateXY")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -5445,17 +4941,9 @@ bb_bytecode_1:
   %7 = ADD_NUM %6, %6
   %17 = NUM_TO_FLOAT %6
   %18 = NUM_TO_FLOAT %7
-)"
-#if LUA_NANTAG
-        R"(  %19 = BUILD_VEC %17, %18, 0, 0
+  %19 = BUILD_VEC %17, %18, 0, 0
   STORE_TVALUE R1, %19
-)"
-#else
-        R"(  STORE_VECTOR R1, %17, %18, 0
-  STORE_TAG R1, tvector
-)"
-#endif
-        R"(  INTERRUPT 7u
+  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -5480,16 +4968,8 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %7 = CMP_ANY R0, R1, eq
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R2, tboolean, %7
-)"
-#else
-        R"(  STORE_INT R2, %7
-  STORE_TAG R2, tboolean
-)"
-#endif
-        R"(  JUMP bb_bytecode_3
+  STORE_SPLIT_TVALUE R2, tboolean, %7
+  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -5515,16 +4995,8 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %5 = CMP_ANY R0, R1, eq
-)"
-#if LUA_NANTAG
-        R"(  STORE_SPLIT_TVALUE R2, tboolean, %5
-)"
-#else
-        R"(  STORE_INT R2, %5
-  STORE_TAG R2, tboolean
-)"
-#endif
-        R"(  JUMP bb_bytecode_3
+  STORE_SPLIT_TVALUE R2, tboolean, %5
+  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -5544,7 +5016,6 @@ local function foo(a, b)
     return x, y, z
 end
 )"),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0, $arg1) line 2
 bb_bytecode_0:
@@ -5570,36 +5041,6 @@ bb_bytecode_2:
   INTERRUPT 15u
   RETURN R2, 3i
 )"
-#else
-        R"(
-; function foo($arg0, $arg1) line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  %1 = LOAD_TAG R1
-  %2 = GET_TYPE %1
-  STORE_POINTER R2, %2
-  STORE_TAG R2, tstring
-  %6 = LOAD_TAG R0
-  %7 = LOAD_INT R0
-  %8 = NOT_ANY %6, %7
-  STORE_INT R4, %8
-  STORE_TAG R4, tboolean
-  SET_SAVEDPC 7u
-  %12 = CMP_ANY R4, R1, eq
-  %13 = SUB_INT 1i, %12
-  STORE_INT R3, %13
-  STORE_TAG R3, tboolean
-  JUMP bb_bytecode_2
-bb_bytecode_2:
-  implicit CHECK_SAFE_ENV exit(10)
-  %21 = LOAD_TAG R1
-  %22 = GET_TYPE %21
-  STORE_POINTER R4, %22
-  STORE_TAG R4, tstring
-  INTERRUPT 15u
-  RETURN R2, 3i
-)"
-#endif
     );
 }
 
@@ -5648,7 +5089,6 @@ local function foo(a: string, b: string, c: {}, d: {})
     return a == b and c == d
 end
 )"),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0, $arg1, $arg2, $arg3) line 2
 bb_0:
@@ -5673,34 +5113,6 @@ bb_bytecode_3:
   INTERRUPT 7u
   RETURN R4, 1i
 )"
-#else
-        R"(
-; function foo($arg0, $arg1, $arg2, $arg3) line 2
-bb_0:
-  CHECK_TAG R0, tstring, exit(entry)
-  CHECK_TAG R1, tstring, exit(entry)
-  CHECK_TAG R2, ttable, exit(entry)
-  CHECK_TAG R3, ttable, exit(entry)
-  JUMP bb_4
-bb_4:
-  JUMP bb_bytecode_1
-bb_bytecode_1:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
-  SET_SAVEDPC 2u
-  %13 = CMP_ANY R0, R1, eq
-  JUMP_CMP_INT %13, 0i, eq, bb_bytecode_3, bb_5
-bb_5:
-  SET_SAVEDPC 4u
-  %16 = CMP_ANY R2, R3, eq
-  STORE_INT R4, %16
-  STORE_TAG R4, tboolean
-  JUMP bb_bytecode_3
-bb_bytecode_3:
-  INTERRUPT 7u
-  RETURN R4, 1i
-)"
-#endif
     );
 }
 
@@ -5712,7 +5124,6 @@ local function foo(a: string, b: string, c: {}, d: {})
     return a > b and c > d
 end
 )"),
-#if LUA_NANTAG
         R"(
 ; function foo($arg0, $arg1, $arg2, $arg3) line 2
 bb_0:
@@ -5742,40 +5153,6 @@ bb_bytecode_3:
   INTERRUPT 7u
   RETURN R4, 1i
 )"
-#else
-        R"(
-; function foo($arg0, $arg1, $arg2, $arg3) line 2
-bb_0:
-  CHECK_TAG R0, tstring, exit(entry)
-  CHECK_TAG R1, tstring, exit(entry)
-  CHECK_TAG R2, ttable, exit(entry)
-  CHECK_TAG R3, ttable, exit(entry)
-  JUMP bb_4
-bb_4:
-  JUMP bb_bytecode_1
-bb_bytecode_1:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
-  SET_SAVEDPC 2u
-  %13 = CMP_ANY R1, R0, lt
-  JUMP_CMP_INT %13, 0i, eq, bb_bytecode_3, bb_5
-bb_5:
-  SET_SAVEDPC 4u
-  %16 = CMP_ANY R3, R2, lt
-  JUMP_CMP_INT %16, 0i, eq, bb_6, bb_bytecode_2
-bb_6:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
-  JUMP bb_bytecode_3
-bb_bytecode_2:
-  STORE_INT R4, 1i
-  STORE_TAG R4, tboolean
-  JUMP bb_bytecode_3
-bb_bytecode_3:
-  INTERRUPT 7u
-  RETURN R4, 1i
-)"
-#endif
     );
 }
 
@@ -7155,7 +6532,6 @@ end
                    1,
                    1
                ),
-#if LUA_NANTAG
         R"(
 ; function f() line 2
 bb_bytecode_0:
@@ -7177,31 +6553,6 @@ bb_bytecode_2:
   INTERRUPT 23u
   RETURN R0, 0i
 )"
-#else
-        R"(
-; function f() line 2
-bb_bytecode_0:
-  implicit CHECK_SAFE_ENV exit(0)
-  FALLBACK_PREPVARARGS 0u, 0i
-  STORE_INT R0, 0i
-  STORE_TAG R0, tboolean
-  JUMP_IF_FALSY R0, bb_bytecode_1, bb_4
-bb_4:
-  INTERRUPT 11u
-  RETURN R0, 0i
-bb_bytecode_1:
-  implicit CHECK_SAFE_ENV exit(12)
-  GET_CACHED_IMPORT R3, K6 (nil), 1078984704u ('_'), 15u
-  CHECK_TAG R3, tnumber, bb_exit_6
-   ; exit sync: R5, R4, R2, R1, {}
-  STORE_INT R0, 0i
-  STORE_TAG R0, tboolean
-  JUMP_IF_FALSY R0, bb_bytecode_2, bb_bytecode_2
-bb_bytecode_2:
-  INTERRUPT 23u
-  RETURN R0, 0i
-)"
-#endif
     );
 }
 
@@ -8493,9 +7844,6 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "LibmIsPure")
 {
     ensureVectorFloat();
-#if !LUA_NANTAG
-    ensureVectorSize3();
-#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -8536,17 +7884,9 @@ bb_bytecode_1:
   %181 = NUM_TO_FLOAT %57
   %182 = NUM_TO_FLOAT %112
   %183 = NUM_TO_FLOAT %167
-)"
-#if LUA_NANTAG
-        R"(  %184 = BUILD_VEC %181, %182, %183, 0
+  %184 = BUILD_VEC %181, %182, %183, 0
   STORE_TVALUE R2, %184
-)"
-#else
-        R"(  STORE_VECTOR R2, %181, %182, %183
-  STORE_TAG R2, tvector
-)"
-#endif
-        R"(  INTERRUPT 52u
+  INTERRUPT 52u
   RETURN R2, 1i
 )"
     );
@@ -8594,17 +7934,9 @@ bb_bytecode_1:
   %104 = NUM_TO_FLOAT %30
   %105 = NUM_TO_FLOAT %60
   %106 = NUM_TO_FLOAT %90
-)"
-#if LUA_NANTAG
-        R"(  %107 = BUILD_VEC %104, %105, %106, 0
+  %107 = BUILD_VEC %104, %105, %106, 0
   STORE_TVALUE R1, %107
-)"
-#else
-        R"(  STORE_VECTOR R1, %104, %105, %106
-  STORE_TAG R1, tvector
-)"
-#endif
-        R"(  INTERRUPT 37u
+  INTERRUPT 37u
   RETURN R1, 1i
 )"
     );
@@ -9455,7 +8787,7 @@ end
 }
 #endif
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 TEST_CASE_FIXTURE(LoweringFixture, "NaNTagBuildVecFusionAndTagVector")
 {
     // 2/3-arg vector.create emits BUILD_VEC with constant safe w = 0 (no STORE_TAG, no TAG_VECTOR),
@@ -9553,7 +8885,6 @@ TEST_CASE_FIXTURE(LoweringFixture, "NaNTagBuildVecFusionAndTagVector")
 }
 #endif
 
-#if LUA_NANTAG
 TEST_CASE_FIXTURE(LoweringFixture, "NaNTagA64LazySpillPreservesLiveCallArg")
 {
     const char* source = R"(
@@ -9592,6 +8923,4 @@ return f()
     CHECK(lenRegion.find("movn        x0,") == std::string::npos);
     CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
-#endif
-
 TEST_SUITE_END();

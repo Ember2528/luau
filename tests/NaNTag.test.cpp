@@ -18,7 +18,6 @@ extern bool codegen;
 
 TEST_SUITE_BEGIN("Conformance");
 
-#if LUA_NANTAG
 using LuauStatePtr = std::unique_ptr<lua_State, void (*)(lua_State*)>;
 
 static LuauStatePtr makeTestState(bool openLibs = true, lua_Alloc alloc = nullptr, void* ud = nullptr)
@@ -176,6 +175,5 @@ return 1
 
     runNanTagScript(L, "=NaNTagClosureSplit", source);
 }
-#endif
 
 TEST_SUITE_END();

@@ -145,9 +145,6 @@
 #define LUA_VECTOR_DOUBLE 0
 #endif
 
-#define LUA_NANTAG 1
-#define LUA_NANTAG_INLINE_VEC (LUA_VECTOR_DOUBLE == 0)
-
 #if LUA_VECTOR_DOUBLE == 1
 #define LUA_VECTOR_TYPE double
 #else
