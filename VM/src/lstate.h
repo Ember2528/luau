@@ -290,6 +290,9 @@ typedef struct global_State
     // per-tag direct field dispatch tables; NULL until first field is registered for that tag
     struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT];
 
+    // lazily allocated opt-in extension tables (NULL until first opt-in registration)
+    struct LuauExtState* ext;
+
     // cached closures for fast protected calls
     struct Closure* builtinPcall;
     struct Closure* builtinXpcall;
@@ -314,7 +317,16 @@ typedef struct global_State
     UpValLanePool upvallanepool;
 #endif
 } global_State;
+
+typedef struct LuauExtState
+{
+    uint8_t nextfastclassslot;
+    uint32_t fastclassids[LUA_OBJECT_FAST_SLOTS];
+    struct LuauClass* fastclasses[LUA_OBJECT_FAST_SLOTS]; // non-owning; cleared in luaR_freeclass
+} LuauExtState;
 // clang-format on
+
+LUAI_FUNC LuauExtState* luaE_ensureextstate(lua_State* L);
 
 /*
 ** `per thread' state

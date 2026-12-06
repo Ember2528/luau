@@ -46,6 +46,16 @@ static_assert(
     luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
     "Split closure NaNTags must decode to LUA_TFUNCTION"
 );
+static_assert(
+    LUA_NANTAG_FAST_OBJECT_BASE == 0xfffffff8u && LUA_NANTAG_FAST_OBJECT_COUNT == LUA_OBJECT_FAST_SLOTS &&
+        (LUA_NANTAG_FAST_OBJECT_BASE | (LUA_NANTAG_FAST_OBJECT_COUNT - 1u)) == 0xffffffffu,
+    "Fast LuauObject class slots must occupy 0xfffffff8..0xffffffff"
+);
+static_assert(
+    LUA_NANTAG_FAST_OBJECT_BASE >= LUA_NANTAG_COLLECTABLE_MIN && luai_decodenantag(LUA_NANTAG_FAST_OBJECT_BASE) == LUA_TOBJECT &&
+        luai_decodenantag(LUA_NANTAG_FAST_OBJECT_BASE | (LUA_NANTAG_FAST_OBJECT_COUNT - 1u)) == LUA_TOBJECT,
+    "Fast LuauObject NaNTags must remain collectable and decode to LUA_TOBJECT"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     LUA_NANTAG_DOUBLE_VEC == 0xffffff84u && luai_encodenantag(LUA_TVECTOR) == LUA_NANTAG_DOUBLE_VEC,
@@ -97,7 +107,7 @@ static_assert(
     "Common node key types must use fast NaNTag LUT"
 );
 static_assert(
-    luai_fastnodekeytag(LUA_TBOOLEAN) == 0u && luai_fastnodekeytag(LUA_TFUNCTION) == 0u,
+    luai_fastnodekeytag(LUA_TBOOLEAN) == 0u && luai_fastnodekeytag(LUA_TFUNCTION) == 0u && luai_fastnodekeytag(LUA_TOBJECT) == 0u,
     "Special node key types must route to luaO_getspecialnodekey"
 );
 static_assert(luai_fastnodekeytag(LUA_TVECTOR) == 0u, "Vector node keys must route to luaO_getspecialnodekey");
@@ -123,10 +133,14 @@ LUAU_NOINLINE void luaO_getspecialnodekey(lua_State* L, TValue* out, const LuaNo
     {
         out->tt.bits = node->key.value.b ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE;
     }
+    else if (tt == LUA_TFUNCTION)
+    {
+        out->tt.bits = luai_closurenantag(&node->key.value.gc->cl);
+    }
     else
     {
-        LUAU_ASSERT(tt == LUA_TFUNCTION);
-        out->tt.bits = luai_closurenantag(&node->key.value.gc->cl);
+        LUAU_ASSERT(tt == LUA_TOBJECT);
+        out->tt.bits = luai_objectnantag(&node->key.value.gc->lobject);
     }
 }
 

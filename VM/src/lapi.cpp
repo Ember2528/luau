@@ -1996,6 +1996,16 @@ void lua_setuserdatatag(lua_State* L, int idx, int tag)
     uvalue(o)->tag = uint8_t(tag);
 }
 
+int lua_getclassfastslot(lua_State* L, int idx)
+{
+    StkId o = index2addr(L, idx);
+    if (ttisclass(o))
+        return int(classvalue(o)->fastslot);
+    if (ttisobject(o))
+        return ttisfastobject(o) ? fastobjectslot(o) : -1;
+    return -1;
+}
+
 void lua_setuserdatadtor(lua_State* L, int tag, lua_Destructor dtor)
 {
     api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);

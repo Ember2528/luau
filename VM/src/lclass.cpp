@@ -43,6 +43,21 @@ LuauClass* luaR_newblankclass(lua_State* L, TString* name, bool isopen)
     classobject->isopen = isopen;
     classobject->hasuserinitinchain = false;
 
+    LuauExtState* ext = classobject->id != 0 ? luaE_ensureextstate(L) : NULL;
+    if (ext && ext->nextfastclassslot < LUA_OBJECT_FAST_SLOTS)
+    {
+        uint8_t slot = ext->nextfastclassslot++;
+        classobject->fastslot = int8_t(slot);
+        classobject->fasttag = LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot);
+        ext->fastclassids[slot] = classobject->id;
+        ext->fastclasses[slot] = classobject;
+    }
+    else
+    {
+        classobject->fastslot = -1;
+        classobject->fasttag = LUA_NANTAG_INVALID_FAST_OBJECT;
+    }
+
     return classobject;
 }
 
@@ -621,6 +636,9 @@ bool luaR_issubclass(const LuauClass* child, const LuauClass* ancestor)
 
 void luaR_freeclass(lua_State* L, LuauClass* classobject, lua_Page* page)
 {
+    if (classobject->fastslot >= 0 && L->global->ext && L->global->ext->fastclasses[classobject->fastslot] == classobject)
+        L->global->ext->fastclasses[classobject->fastslot] = NULL;
+
 #if LUA_VECTOR_DOUBLE == 1
     if (classobject->marked & MARK_OBJ_LANES)
         luaV_freeclasslanes(L, classobject);

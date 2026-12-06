@@ -98,6 +98,11 @@ static void close_state(lua_State* L)
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
     freestack(L, L);
+    if (g->ext)
+    {
+        luaM_free_(L, g->ext, sizeof(LuauExtState), 0);
+        g->ext = NULL;
+    }
 #if LUA_VECTOR_DOUBLE == 1
     luaV_freelanemap(L);
 #endif
@@ -125,6 +130,18 @@ static void close_state(lua_State* L)
         L->global->ecb.close(L);
 
     (*g->frealloc)(g->ud, L, sizeof(LG), 0);
+}
+
+LuauExtState* luaE_ensureextstate(lua_State* L)
+{
+    global_State* g = L->global;
+    if (g->ext)
+        return g->ext;
+
+    void* mem = luaM_new_(L, sizeof(LuauExtState), 0);
+    LuauExtState* ext = new (mem) LuauExtState();
+    g->ext = ext;
+    return ext;
 }
 
 lua_State* luaE_newthread(lua_State* L)
