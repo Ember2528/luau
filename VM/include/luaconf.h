@@ -101,10 +101,19 @@
 #define LUA_UTAG_LIMIT 128
 #endif
 
+// number of dynamic 1-instruction fast NaNTag slots for immutable userdata tags (0..LUA_UTAG_LIMIT-1)
+#define LUA_UTAG_FAST_SLOTS 16
+
 // number of valid Lua lightuserdata tags
 #ifndef LUA_LUTAG_LIMIT
 #define LUA_LUTAG_LIMIT 128
 #endif
+
+// number of fast inline-NaNTag lightuserdata tags (0..LUA_LUTAG_FAST_LIMIT-1)
+#define LUA_LUTAG_FAST_LIMIT 32
+
+// number of GC-rooted fat handle kinds (0..LUA_FATHANDLE_KIND_LIMIT-1)
+#define LUA_FATHANDLE_KIND_LIMIT 8
 
 // number of fast NaNTag slots for user-defined LuauObject classes (0..LUA_OBJECT_FAST_SLOTS-1)
 #define LUA_OBJECT_FAST_SLOTS 8

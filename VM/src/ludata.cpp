@@ -19,6 +19,22 @@ Udata* luaU_newudata(lua_State* L, size_t s, int tag)
     u->metatable = NULL;
     LUAU_ASSERT(tag >= 0 && tag <= 255);
     u->tag = uint8_t(tag);
+    if (unsigned(tag) < LUA_UTAG_LIMIT)
+    {
+        global_State* g = L->global;
+        g->udataallocatedmask[tag >> 6] |= uint64_t(1) << (tag & 63);
+        if (LUAU_UNLIKELY(g->hasimmutableudata))
+        {
+            LuauExtState* ext = g->ext;
+            LUAU_ASSERT(ext != NULL);
+            if (ext->udataimmutable[tag])
+            {
+                u->marked |= UDATA_IMMUTABLE_MASK;
+                if (ext->udatacaps[tag] & LUA_UDATA_CAP_CANONICAL_MT)
+                    u->metatable = g->udatamt[tag];
+            }
+        }
+    }
     return u;
 }
 

@@ -172,10 +172,16 @@ LUA_API int lua_objlen(lua_State* L, int idx);
 LUA_API lua_CFunction lua_tocfunction(lua_State* L, int idx);
 LUA_API void* lua_tolightuserdata(lua_State* L, int idx);
 LUA_API void* lua_tolightuserdatatagged(lua_State* L, int idx, int tag);
+LUA_API const void* lua_tovaluetype(lua_State* L, int idx, int tag);
 LUA_API void* lua_touserdata(lua_State* L, int idx);
 LUA_API void* lua_touserdatatagged(lua_State* L, int idx, int tag);
 LUA_API int lua_userdatatag(lua_State* L, int idx);
 LUA_API int lua_lightuserdatatag(lua_State* L, int idx);
+LUA_API int lua_tofathandle(lua_State* L, int idx, int kind, uint32_t* subid);
+LUA_API int lua_fathandlekind(lua_State* L, int idx);
+LUA_API int lua_pushfathandleowner(lua_State* L, int idx, int kind);
+LUA_API void* lua_tofathandlebuffer(lua_State* L, int idx, int kind, uint32_t* subid, size_t* ownerlen);
+LUA_API void* lua_tofathandleuserdata(lua_State* L, int idx, int kind, uint32_t* subid, int* ownertag);
 LUA_API lua_State* lua_tothread(lua_State* L, int idx);
 LUA_API void* lua_tobuffer(lua_State* L, int idx, size_t* len);
 LUA_API const void* lua_topointer(lua_State* L, int idx);
@@ -203,6 +209,8 @@ LUA_API int lua_pushthread(lua_State* L);
 typedef void (*lua_Destructor)(lua_State* L, void* userdata);
 
 LUA_API void lua_pushlightuserdatatagged(lua_State* L, void* p, int tag);
+LUA_API void lua_pushvaluetype(lua_State* L, const void* data, size_t size, int tag);
+LUA_API void lua_pushfathandle(lua_State* L, int owneridx, uint32_t subid, int kind);
 LUA_API void* lua_newuserdatatagged(lua_State* L, size_t sz, int tag);
 LUA_API void* lua_newuserdatataggedwithmetatable(lua_State* L, size_t sz, int tag); // metatable fetched with lua_getuserdatametatable
 LUA_API void* lua_newuserdatadtor(lua_State* L, size_t sz, lua_Destructor dtor);
@@ -369,7 +377,15 @@ LUA_API uintptr_t lua_encodepointer(lua_State* L, uintptr_t p);
 
 LUA_API double lua_clock();
 
+#define LUA_UDATA_CAP_CANONICAL_MT (1u << 0)
+#define LUA_UDATA_CAP_NO_MT (1u << 1)
+#define LUA_UDATA_CAP_NO_DIRECT_FIELDS (1u << 2)
+#define LUA_UDATA_CAP_DIRECT_ACCESS (1u << 3)
+
 LUA_API void lua_setuserdatatag(lua_State* L, int idx, int tag);
+LUA_API void lua_setuserdatatagimmutable(lua_State* L, int tag);
+LUA_API void lua_setuserdatatagcaps(lua_State* L, int tag, unsigned caps);
+LUA_API int lua_getuserdatatagfastslot(lua_State* L, int tag);
 LUA_API int lua_getclassfastslot(lua_State* L, int idx);
 
 LUA_API void lua_setuserdatadtor(lua_State* L, int tag, lua_Destructor dtor);
@@ -469,9 +485,43 @@ LUA_API void lua_userdatadirectfield_setvector(void* result, LUA_VECTOR_TYPE x, 
 #endif
 LUA_API void lua_userdatadirectfield_setboolean(void* result, int b);
 LUA_API void lua_userdatadirectfield_setnil(void* result);
+LUA_API void lua_userdatadirectfield_setvaluetype(void* result, const void* data, size_t size, int tag);
 
 LUA_API void lua_setlightuserdataname(lua_State* L, int tag, const char* name);
 LUA_API const char* lua_getlightuserdataname(lua_State* L, int tag);
+LUA_API void lua_setlightuserdatametatable(lua_State* L, int tag);
+LUA_API void lua_getlightuserdatametatable(lua_State* L, int tag);
+LUA_API int lua_registerlightuserdatadirectaccess(
+    lua_State* L,
+    int tag,
+    lua_UserdataDirectAccess get,
+    lua_UserdataDirectAccess set,
+    lua_UserdataDirectNamecall namecall
+);
+LUA_API void lua_registerlightuserdatadirectfieldget(lua_State* L, int tag, const char* field, lua_UserdataDirectFieldGet fn);
+
+// Declarative inline field layouts for 96-bit value userdata (0..31) and fat-handle subid bitfields (0..7).
+// Enables zero-callback field reads in both the interpreter and native CodeGen.
+enum lua_DirectFieldType
+{
+    LUA_DFIELD_F32 = 1,  // 4-byte float at byte offset 0, 4, or 8 -> Lua number
+    LUA_DFIELD_F64 = 2,  // 8-byte double at byte offset 0 -> Lua number
+    LUA_DFIELD_I32 = 3,  // 4-byte int32_t at byte offset 0, 4, or 8 -> Lua number
+    LUA_DFIELD_U32 = 4,  // 4-byte uint32_t at byte offset 0, 4, or 8 -> Lua number
+    LUA_DFIELD_U16 = 5,  // 2-byte uint16_t at even byte offset 0..10 -> Lua number
+    LUA_DFIELD_U8 = 6,   // 1-byte uint8_t at byte offset 0..11 -> Lua number
+    LUA_DFIELD_BOOL = 7, // 1-byte uint8_t (!= 0) at byte offset 0..11 -> Lua boolean
+};
+
+LUA_API void lua_registervaluetypefield(lua_State* L, int tag, const char* field, int offset, int fieldtype);
+
+typedef void (*lua_FatHandleDirectFieldGet)(void* ownerdata, uint32_t subid, void* result);
+LUA_API void lua_setfathandlemetatable(lua_State* L, int kind);
+LUA_API void lua_getfathandlemetatable(lua_State* L, int kind);
+LUA_API void lua_setfathandlename(lua_State* L, int kind, const char* name);
+LUA_API const char* lua_getfathandlename(lua_State* L, int kind);
+LUA_API void lua_registerfathandledirectfieldget(lua_State* L, int kind, const char* field, lua_FatHandleDirectFieldGet fn);
+LUA_API void lua_registerfathandlesubidfield(lua_State* L, int kind, const char* field, int bitoffset, int bitwidth, int issigned);
 
 LUA_API void lua_clonefunction(lua_State* L, int idx);
 LUA_API int lua_usesexport(lua_State* L, int idx);

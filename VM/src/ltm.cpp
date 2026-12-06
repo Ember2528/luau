@@ -111,8 +111,11 @@ const TValue* luaT_gettmbyobj(lua_State* L, const TValue* o, TMS event)
     case LUA_TTABLE:
         mt = hvalue(o)->metatable;
         break;
+    case LUA_TLIGHTUSERDATA:
+        mt = luai_ludmetatable(L, o);
+        break;
     case LUA_TUSERDATA:
-        mt = uvalue(o)->metatable;
+        mt = luai_udatametatable(L, o);
         break;
     case LUA_TCLASS:
     {
@@ -136,19 +139,40 @@ const TValue* luaT_gettmbyobj(lua_State* L, const TValue* o, TMS event)
 
 const TString* luaT_objtypenamestr(lua_State* L, const TValue* o)
 {
-    // Userdata created by the environment can have a custom type name set in the individual metatable
-    // If there is no custom name, 'userdata' is returned
-    if (ttisuserdata(o) && uvalue(o)->tag != UTAG_PROXY && uvalue(o)->metatable)
+    if (ttisfathandle(o))
     {
-        const TValue* type = luaH_getstr(uvalue(o)->metatable, L->global->tmname[TM_TYPE]);
+        if (LuauExtState* ext = L->global->ext)
+        {
+            int kind = fathandlekind(o);
+            if (const TString* name = ext->fathandlename[kind])
+                return name;
+            if (LuaTable* mt = ext->fathandlemt[kind])
+            {
+                const TValue* type = luaH_getstr(mt, L->global->tmname[TM_TYPE]);
 
-        if (ttisstring(type))
-            return tsvalue(type);
-
-        return L->global->ttname[ttype(o)];
+                if (ttisstring(type))
+                    return tsvalue(type);
+            }
+        }
+        return L->global->ttname[LUA_TUSERDATA];
     }
 
-    // Tagged lightuserdata can be named using lua_setlightuserdataname
+    // Userdata created by the environment can have a custom type name set in the individual metatable
+    // If there is no custom name, 'userdata' is returned
+    if (ttisuserdata(o) && userdatatag(o) != UTAG_PROXY)
+    {
+        if (LuaTable* mt = luai_udatametatable(L, o))
+        {
+            const TValue* type = luaH_getstr(mt, L->global->tmname[TM_TYPE]);
+
+            if (ttisstring(type))
+                return tsvalue(type);
+
+            return L->global->ttname[ttype(o)];
+        }
+    }
+
+    // Tagged lightuserdata can be named using lua_setlightuserdataname or a per-tag value metatable's __type
     if (ttislightuserdata(o))
     {
         int tag = lightuserdatatag(o);
@@ -157,6 +181,20 @@ const TString* luaT_objtypenamestr(lua_State* L, const TValue* o)
         {
             if (const TString* name = L->global->lightuserdataname[tag])
                 return name;
+        }
+
+        if (ttisfastlud(o))
+        {
+            if (LuauExtState* ext = L->global->ext)
+            {
+                if (LuaTable* mt = ext->ludmt[fastludtag(o)])
+                {
+                    const TValue* type = luaH_getstr(mt, L->global->tmname[TM_TYPE]);
+
+                    if (ttisstring(type))
+                        return tsvalue(type);
+                }
+            }
         }
     }
 

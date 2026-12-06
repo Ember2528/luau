@@ -98,14 +98,14 @@ static void close_state(lua_State* L)
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
     freestack(L, L);
+#if LUA_VECTOR_DOUBLE == 1
+    luaV_freelanemap(L);
+#endif
     if (g->ext)
     {
         luaM_free_(L, g->ext, sizeof(LuauExtState), 0);
         g->ext = NULL;
     }
-#if LUA_VECTOR_DOUBLE == 1
-    luaV_freelanemap(L);
-#endif
     for (int i = 0; i < LUA_SIZECLASSES; i++)
     {
         LUAU_ASSERT(g->freepages[i] == NULL);
@@ -140,6 +140,7 @@ LuauExtState* luaE_ensureextstate(lua_State* L)
 
     void* mem = luaM_new_(L, sizeof(LuauExtState), 0);
     LuauExtState* ext = new (mem) LuauExtState();
+    memset(ext->udatafastslot, 0xff, sizeof(ext->udatafastslot));
     g->ext = ext;
     return ext;
 }

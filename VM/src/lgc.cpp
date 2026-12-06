@@ -232,7 +232,14 @@ static void removeentry(LuaNode* n)
 {
     LUAU_ASSERT(ttisnil(gval(n)));
     if (iscollectable(gkey(n)))
+    {
+        if (issidecarfathandlekey(gkey(n)))
+        {
+            gkey(n)->value.gc = luai_gcvalue(gkey(n));
+            gkey(n)->extra = 0;
+        }
         setttype(gkey(n), LUA_TDEADKEY); // dead key; remove it
+    }
 }
 
 static void reallymarkobject(global_State* g, GCObject* o)
@@ -332,6 +339,27 @@ static const char* gettablemode(global_State* g, LuaTable* h)
     return NULL;
 }
 
+static LUAU_NOINLINE int traversetablesidecar(global_State* g, LuaTable* h, int weakkey, int weakvalue)
+{
+    int i = sizenode(h);
+    while (i--)
+    {
+        LuaNode* n = gnode(h, i);
+        LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
+        if (ttisnil(gval(n)))
+            removeentry(n); // remove empty entries
+        else
+        {
+            LUAU_ASSERT(!ttisnil(gkey(n)));
+            if (!weakkey)
+                markvalue(g, gkey(n));
+            if (!weakvalue)
+                markvalue(g, gval(n));
+        }
+    }
+    return weakkey || weakvalue;
+}
+
 static int traversetable(global_State* g, LuaTable* h)
 {
     int i;
@@ -360,18 +388,30 @@ static int traversetable(global_State* g, LuaTable* h)
         while (i--)
             markvalue(g, &h->array[i]);
     }
+    if (LUAU_UNLIKELY((h->marked & VECKEYSIDECARMASK) != 0))
+        return traversetablesidecar(g, h, weakkey, weakvalue);
+
     i = sizenode(h);
     while (i--)
     {
         LuaNode* n = gnode(h, i);
         LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
         if (ttisnil(gval(n)))
-            removeentry(n); // remove empty entries
+        {
+            if (iscollectable(gkey(n)))
+                setttype(gkey(n), LUA_TDEADKEY);
+        }
         else
         {
             LUAU_ASSERT(!ttisnil(gkey(n)));
-            if (!weakkey)
-                markvalue(g, gkey(n));
+            if (!weakkey && iscollectable(gkey(n)))
+            {
+                LUAU_ASSERT(!issidecarfathandlekey(gkey(n)));
+                checkconsistency(gkey(n));
+                GCObject* o = gkey(n)->value.gc;
+                if (iswhite(o))
+                    reallymarkobject(g, o);
+            }
             if (!weakvalue)
                 markvalue(g, gval(n));
         }
@@ -922,6 +962,28 @@ static void marktaggetmt(global_State* g)
     {
         if (g->udatamt[i])
             markobject(g, g->udatamt[i]);
+    }
+    if (LUAU_UNLIKELY(g->ext != NULL))
+    {
+        LuauExtState* ext = g->ext;
+        for (int i = 0; i < LUA_LUTAG_FAST_LIMIT; i++)
+        {
+            if (ext->ludmt[i])
+                markobject(g, ext->ludmt[i]);
+            lua_UdataDirectAccessData& luddirect = ext->luddirect[i];
+            markvalue(g, &luddirect.indextm);
+            markvalue(g, &luddirect.newindextm);
+            markvalue(g, &luddirect.namecalltm);
+            if (ext->luddirectfields[i])
+                markobject(g, ext->luddirectfields[i]);
+        }
+        for (int i = 0; i < LUA_FATHANDLE_KIND_LIMIT; i++)
+        {
+            if (ext->fathandlemt[i])
+                markobject(g, ext->fathandlemt[i]);
+            if (ext->fathandledirectfields[i])
+                markobject(g, ext->fathandledirectfields[i]);
+        }
     }
 }
 

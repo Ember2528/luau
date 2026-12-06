@@ -30,7 +30,7 @@ static void validateref(global_State* g, GCObject* f, TValue* v)
 {
     if (iscollectable(v))
     {
-        LUAU_ASSERT(ttype(v) == gcvalue(v)->gch.tt);
+        LUAU_ASSERT(luai_checktagmatch(v));
         validateobjref(g, f, gcvalue(v));
     }
 }
@@ -62,7 +62,7 @@ static void validatetable(global_State* g, LuaTable* h)
         {
             if (iscollectable(gkey(n)))
             {
-                LUAU_ASSERT(ttype(gkey(n)) == gcvalue(gkey(n))->gch.tt);
+                LUAU_ASSERT(luai_checktagmatch(gkey(n)));
                 validateobjref(g, obj2gco(h), gcvalue(gkey(n)));
             }
             validateref(g, obj2gco(h), gval(n));
@@ -302,6 +302,30 @@ void luaC_validate(lua_State* L)
     {
         if (g->udatamt[i])
             LUAU_ASSERT(!isdead(g, obj2gco(g->udatamt[i])));
+    }
+
+    if (LuauExtState* ext = g->ext)
+    {
+        for (int i = 0; i < LUA_LUTAG_FAST_LIMIT; i++)
+        {
+            if (ext->ludmt[i])
+                LUAU_ASSERT(!isdead(g, obj2gco(ext->ludmt[i])));
+
+            checkliveness(g, &ext->luddirect[i].indextm);
+            checkliveness(g, &ext->luddirect[i].newindextm);
+            checkliveness(g, &ext->luddirect[i].namecalltm);
+
+            if (ext->luddirectfields[i])
+                LUAU_ASSERT(!isdead(g, obj2gco(ext->luddirectfields[i])));
+        }
+
+        for (int i = 0; i < LUA_FATHANDLE_KIND_LIMIT; i++)
+        {
+            if (ext->fathandlemt[i])
+                LUAU_ASSERT(!isdead(g, obj2gco(ext->fathandlemt[i])));
+            if (ext->fathandledirectfields[i])
+                LUAU_ASSERT(!isdead(g, obj2gco(ext->fathandledirectfields[i])));
+        }
     }
 
     for (int i = 0; i < UTAG_INTERNAL_LIMIT; i++)
@@ -1204,6 +1228,39 @@ void luaC_enumheap(
     {
         if (g->lightuserdataname[i])
             enumedge(&ctx, obj2gco(g->mainthread), obj2gco(g->lightuserdataname[i]), "[lightuserdata name]");
+    }
+
+    if (LuauExtState* ext = g->ext)
+    {
+        for (int i = 0; i < LUA_LUTAG_FAST_LIMIT; i++)
+        {
+            if (ext->ludmt[i])
+                enumedge(&ctx, obj2gco(g->mainthread), obj2gco(ext->ludmt[i]), "[lightuserdata metatable]");
+
+            lua_UdataDirectAccessData& direct = ext->luddirect[i];
+
+            if (iscollectable(&direct.indextm))
+                enumedge(&ctx, obj2gco(g->mainthread), gcvalue(&direct.indextm), "[direct lightuserdata]");
+
+            if (iscollectable(&direct.newindextm))
+                enumedge(&ctx, obj2gco(g->mainthread), gcvalue(&direct.newindextm), "[direct lightuserdata]");
+
+            if (iscollectable(&direct.namecalltm))
+                enumedge(&ctx, obj2gco(g->mainthread), gcvalue(&direct.namecalltm), "[direct lightuserdata]");
+
+            if (ext->luddirectfields[i])
+                enumedge(&ctx, obj2gco(g->mainthread), obj2gco(ext->luddirectfields[i]), "[direct lightuserdata]");
+        }
+
+        for (int i = 0; i < LUA_FATHANDLE_KIND_LIMIT; i++)
+        {
+            if (ext->fathandlemt[i])
+                enumedge(&ctx, obj2gco(g->mainthread), obj2gco(ext->fathandlemt[i]), "[fathandle metatable]");
+            if (ext->fathandlename[i])
+                enumedge(&ctx, obj2gco(g->mainthread), obj2gco(ext->fathandlename[i]), "[fathandle name]");
+            if (ext->fathandledirectfields[i])
+                enumedge(&ctx, obj2gco(g->mainthread), obj2gco(ext->fathandledirectfields[i]), "[direct fathandle]");
+        }
     }
 
     for (int i = 0; i < UTAG_INTERNAL_LIMIT; i++)

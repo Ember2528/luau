@@ -1317,7 +1317,9 @@ static int luauF_getmetatable(lua_State* L, StkId res, TValue* arg0, int nresult
         if (ttistable(arg0))
             mt = hvalue(arg0)->metatable;
         else if (ttisuserdata(arg0))
-            mt = uvalue(arg0)->metatable;
+            mt = luai_udatametatable(L, arg0);
+        else if (ttisfastlud(arg0))
+            mt = luai_ludmetatable(L, arg0);
         else
             mt = L->global->mt[ttype(arg0)];
 

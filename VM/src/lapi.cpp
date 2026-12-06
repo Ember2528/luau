@@ -583,6 +583,14 @@ int lua_objlen(lua_State* L, int idx)
     case LUA_TSTRING:
         return tsvalue(o)->len;
     case LUA_TUSERDATA:
+        if (ttisfathandle(o))
+            return 0;
+        if (ttisimmudata(o))
+        {
+            uint32_t len = udataextralen(o);
+            if (len < 0xffffu)
+                return int(len);
+        }
         return uvalue(o)->len;
     case LUA_TBUFFER:
         return bufvalue(o)->len;
@@ -608,13 +616,24 @@ void* lua_tolightuserdata(lua_State* L, int idx)
 void* lua_tolightuserdatatagged(lua_State* L, int idx, int tag)
 {
     StkId o = index2addr(L, idx);
-    return (!ttislightuserdata(o) || lightuserdatatag(o) != tag) ? NULL : pvalue(o);
+    if (unsigned(tag) < LUA_LUTAG_FAST_LIMIT)
+        return o->tt.bits == (LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag)) ? pvalue(o) : NULL;
+    return (o->tt.bits == LUA_NANTAG_LUD && o->extra == tag) ? pvalue(o) : NULL;
+}
+
+const void* lua_tovaluetype(lua_State* L, int idx, int tag)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (o->tt.bits != (LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag)))
+        return NULL;
+    return &o->value;
 }
 
 void* lua_touserdata(lua_State* L, int idx)
 {
     StkId o = index2addr(L, idx);
-    if (ttisuserdata(o))
+    if (ttisrealuserdata(o))
         return uvalue(o)->data;
     else if (ttislightuserdata(o))
         return pvalue(o);
@@ -625,12 +644,27 @@ void* lua_touserdata(lua_State* L, int idx)
 void* lua_touserdatatagged(lua_State* L, int idx, int tag)
 {
     StkId o = index2addr(L, idx);
-    return (ttisuserdata(o) && uvalue(o)->tag == tag) ? uvalue(o)->data : NULL;
+    if (unsigned(tag) < LUA_UTAG_LIMIT && L->global->hasimmutableudata)
+    {
+        LuauExtState* ext = L->global->ext;
+        if (ext && ext->udataimmutable[tag])
+        {
+            uint8_t slot = ext->udatafastslot[tag];
+            if (slot < LUA_UTAG_FAST_SLOTS)
+                return o->tt.bits == (LUA_NANTAG_FAST_UDATA_BASE | uint32_t(slot)) ? uvalue(o)->data : NULL;
+            return (o->tt.bits == LUA_NANTAG_UDATA_EXTRA && udataextratag(o) == tag) ? uvalue(o)->data : NULL;
+        }
+    }
+    return (ttisrealuserdata(o) && uvalue(o)->tag == tag) ? uvalue(o)->data : NULL;
 }
 
 int lua_userdatatag(lua_State* L, int idx)
 {
     StkId o = index2addr(L, idx);
+    if (ttisfathandle(o))
+        return -1;
+    if (ttisimmudata(o))
+        return udataextratag(o);
     if (ttisuserdata(o))
         return uvalue(o)->tag;
     return -1;
@@ -642,6 +676,102 @@ int lua_lightuserdatatag(lua_State* L, int idx)
     if (ttislightuserdata(o))
         return lightuserdatatag(o);
     return -1;
+}
+
+int lua_tofathandle(lua_State* L, int idx, int kind, uint32_t* subid)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (o->tt.bits != (LUA_NANTAG_FATHANDLE_BASE | uint32_t(kind)))
+        return 0;
+    if (subid)
+        *subid = uint32_t(o->extra);
+    return 1;
+}
+
+int lua_fathandlekind(lua_State* L, int idx)
+{
+    StkId o = index2addr(L, idx);
+    if (ttisfathandle(o))
+        return fathandlekind(o);
+    return -1;
+}
+
+int lua_pushfathandleowner(lua_State* L, int idx, int kind)
+{
+    api_check(L, kind < 0 || unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (!ttisfathandle(o) || (kind >= 0 && fathandlekind(o) != kind))
+        return 0;
+    GCObject* owner = gcvalue(o);
+    luaC_threadbarrier(L);
+    ensure_stack(L, 1);
+    switch (owner->gch.tt)
+    {
+    case LUA_TSTRING:
+        setsvalue(L, L->top, gco2ts(owner));
+        break;
+    case LUA_TTABLE:
+        sethvalue(L, L->top, gco2h(owner));
+        break;
+    case LUA_TFUNCTION:
+        setclvalue(L, L->top, gco2cl(owner));
+        break;
+    case LUA_TUSERDATA:
+        setuvalue(L, L->top, gco2u(owner));
+        break;
+    case LUA_TTHREAD:
+        setthvalue(L, L->top, gco2th(owner));
+        break;
+    case LUA_TBUFFER:
+        setbufvalue(L, L->top, gco2buf(owner));
+        break;
+    case LUA_TCLASS:
+        setclassvalue(L, L->top, gco2class(owner));
+        break;
+    case LUA_TOBJECT:
+        setobjectvalue(L, L->top, gco2object(owner));
+        break;
+    default:
+        LUAU_ASSERT(!"Unexpected fat handle owner GC type");
+        return 0;
+    }
+    api_incr_top(L);
+    return 1;
+}
+
+void* lua_tofathandlebuffer(lua_State* L, int idx, int kind, uint32_t* subid, size_t* ownerlen)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (o->tt.bits != (LUA_NANTAG_FATHANDLE_BASE | uint32_t(kind)))
+        return NULL;
+    GCObject* owner = gcvalue(o);
+    if (owner->gch.tt != LUA_TBUFFER)
+        return NULL;
+    if (subid)
+        *subid = uint32_t(o->extra);
+    Buffer* b = gco2buf(owner);
+    if (ownerlen)
+        *ownerlen = b->len;
+    return b->data;
+}
+
+void* lua_tofathandleuserdata(lua_State* L, int idx, int kind, uint32_t* subid, int* ownertag)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    StkId o = index2addr(L, idx);
+    if (o->tt.bits != (LUA_NANTAG_FATHANDLE_BASE | uint32_t(kind)))
+        return NULL;
+    GCObject* owner = gcvalue(o);
+    if (owner->gch.tt != LUA_TUSERDATA)
+        return NULL;
+    if (subid)
+        *subid = uint32_t(o->extra);
+    Udata* u = gco2u(owner);
+    if (ownertag)
+        *ownertag = u->tag;
+    return u->data;
 }
 
 lua_State* lua_tothread(lua_State* L, int idx)
@@ -671,7 +801,7 @@ const void* lua_topointer(lua_State* L, int idx)
     switch (ttype(o))
     {
     case LUA_TUSERDATA:
-        return uvalue(o)->data;
+        return ttisfathandle(o) ? cast_to(const void*, gcvalue(o)) : uvalue(o)->data;
     case LUA_TLIGHTUSERDATA:
         return pvalue(o);
     default:
@@ -807,6 +937,28 @@ void lua_pushlightuserdatatagged(lua_State* L, void* p, int tag)
     ensure_stack(L, 1);
     api_check(L, unsigned(tag) < LUA_LUTAG_LIMIT);
     setpvalue(L->top, p, tag);
+    api_incr_top(L);
+}
+
+void lua_pushvaluetype(lua_State* L, const void* data, size_t size, int tag)
+{
+    ensure_stack(L, 1);
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    api_check(L, size <= 12);
+    api_check(L, size == 0 || data != nullptr);
+    luai_setvaluetype(L->top, data, size, tag);
+    api_incr_top(L);
+}
+
+void lua_pushfathandle(lua_State* L, int owneridx, uint32_t subid, int kind)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    StkId owner = index2addr(L, owneridx);
+    api_check(L, iscollectable(owner));
+    GCObject* gc = gcvalue(owner);
+    luaC_threadbarrier(L);
+    ensure_stack(L, 1);
+    setfhvalue(L, L->top, gc, subid, kind);
     api_incr_top(L);
 }
 
@@ -948,8 +1100,11 @@ int lua_getmetatable(lua_State* L, int objindex)
     case LUA_TTABLE:
         mt = hvalue(obj)->metatable;
         break;
+    case LUA_TLIGHTUSERDATA:
+        mt = luai_ludmetatable(L, obj);
+        break;
     case LUA_TUSERDATA:
-        mt = uvalue(obj)->metatable;
+        mt = luai_udatametatable(L, obj);
         break;
     case LUA_TOBJECT:
         mt = objectvalue(obj)->lclass->instancemetatable;
@@ -1095,6 +1250,13 @@ int lua_setmetatable(lua_State* L, int objindex)
     }
     case LUA_TUSERDATA:
     {
+        api_check(L, ttisrealuserdata(obj));
+        if (ttisimmudata(obj))
+        {
+            uint8_t caps = udataextracaps(obj);
+            api_check(L, (caps & LUA_UDATA_CAP_CANONICAL_MT) == 0 || mt == L->global->udatamt[udataextratag(obj)]);
+            api_check(L, (caps & LUA_UDATA_CAP_NO_MT) == 0 || mt == NULL);
+        }
         uvalue(obj)->metatable = mt;
         if (mt)
             luaC_objbarrier(L, uvalue(obj), mt);
@@ -1729,6 +1891,7 @@ void* lua_newuserdatatagged(lua_State* L, size_t sz, int tag)
 void* lua_newuserdatataggedwithmetatable(lua_State* L, size_t sz, int tag)
 {
     api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
+    api_check(L, !L->global->ext || (L->global->ext->udatacaps[tag] & LUA_UDATA_CAP_NO_MT) == 0);
     luaC_checkGC(L);
     luaC_threadbarrier(L);
     ensure_stack(L, 1);
@@ -1992,8 +2155,57 @@ void lua_setuserdatatag(lua_State* L, int idx, int tag)
 {
     api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
     StkId o = index2addr(L, idx);
-    api_check(L, ttisuserdata(o));
+    api_check(L, ttisrealuserdata(o));
+    api_check(L, (uvalue(o)->marked & UDATA_IMMUTABLE_MASK) == 0);
+    api_check(L, !L->global->ext || L->global->ext->udataimmutable[tag] == 0);
     uvalue(o)->tag = uint8_t(tag);
+    L->global->udataallocatedmask[tag >> 6] |= uint64_t(1) << (tag & 63);
+}
+
+void lua_setuserdatatagimmutable(lua_State* L, int tag)
+{
+    api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
+    global_State* g = L->global;
+    LuauExtState* ext = luaE_ensureextstate(L);
+    if (ext->udataimmutable[tag])
+        return;
+    api_check(L, (g->udataallocatedmask[tag >> 6] & (uint64_t(1) << (tag & 63))) == 0);
+    ext->udataimmutable[tag] = 1;
+    uint32_t tagbits = LUA_NANTAG_UDATA_EXTRA;
+    if (ext->udatafastslotcount < LUA_UTAG_FAST_SLOTS)
+    {
+        uint8_t slot = ext->udatafastslotcount++;
+        ext->udatafastslot[tag] = slot;
+        tagbits = LUA_NANTAG_FAST_UDATA_BASE | uint32_t(slot);
+    }
+    ext->udataimmpack[tag] = (uint64_t(tagbits) << 32) | (uint64_t(ext->udatacaps[tag]) << 8) | uint64_t(tag);
+    g->hasimmutableudata = true;
+}
+
+void lua_setuserdatatagcaps(lua_State* L, int tag, unsigned caps)
+{
+    api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
+    global_State* g = L->global;
+    LuauExtState* ext = g->ext;
+    api_check(L, ext != nullptr && ext->udataimmutable[tag] != 0);
+    api_check(L, (g->udataallocatedmask[tag >> 6] & (uint64_t(1) << (tag & 63))) == 0);
+    api_check(L, (caps & ~(LUA_UDATA_CAP_CANONICAL_MT | LUA_UDATA_CAP_NO_MT | LUA_UDATA_CAP_NO_DIRECT_FIELDS | LUA_UDATA_CAP_DIRECT_ACCESS)) == 0);
+    api_check(L, !((caps & LUA_UDATA_CAP_CANONICAL_MT) && (caps & LUA_UDATA_CAP_NO_MT)));
+    api_check(L, (caps & LUA_UDATA_CAP_CANONICAL_MT) == 0 || g->udatamt[tag] != nullptr);
+    api_check(L, (caps & LUA_UDATA_CAP_NO_DIRECT_FIELDS) == 0 || g->udatadirectfields[tag] == nullptr);
+    ext->udatacaps[tag] = uint8_t(caps);
+    uint32_t tagbits = uint32_t(ext->udataimmpack[tag] >> 32);
+    ext->udataimmpack[tag] = (uint64_t(tagbits) << 32) | (uint64_t(ext->udatacaps[tag]) << 8) | uint64_t(tag);
+}
+
+int lua_getuserdatatagfastslot(lua_State* L, int tag)
+{
+    api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);
+    LuauExtState* ext = L->global->ext;
+    if (!ext)
+        return -1;
+    uint8_t slot = ext->udatafastslot[tag];
+    return slot < LUA_UTAG_FAST_SLOTS ? int(slot) : -1;
 }
 
 int lua_getclassfastslot(lua_State* L, int idx)
@@ -2172,6 +2384,16 @@ int lua_registeruserdatadirectaccess(
             udatadirect.namecall = namecall;
         }
 
+        if (LuauExtState* ext = L->global->ext)
+        {
+            if (ext->udataimmutable[tag] && (L->global->udataallocatedmask[tag >> 6] & (uint64_t(1) << (tag & 63))) == 0)
+            {
+                ext->udatacaps[tag] |= LUA_UDATA_CAP_DIRECT_ACCESS;
+                uint32_t tagbits = uint32_t(ext->udataimmpack[tag] >> 32);
+                ext->udataimmpack[tag] = (uint64_t(tagbits) << 32) | (uint64_t(ext->udatacaps[tag]) << 8) | uint64_t(tag);
+            }
+        }
+
         return 1;
     }
 
@@ -2194,6 +2416,275 @@ const char* lua_getlightuserdataname(lua_State* L, int tag)
     api_check(L, unsigned(tag) < LUA_LUTAG_LIMIT);
     const TString* name = L->global->lightuserdataname[tag];
     return name ? getstr(name) : nullptr;
+}
+
+void lua_setlightuserdatametatable(lua_State* L, int tag)
+{
+    api_checknelems(L, 1);
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    api_check(L, ttistable(L->top - 1));
+    LuauExtState* ext = luaE_ensureextstate(L);
+    api_check(L, !ext->ludmt[tag]); // reassignment not supported
+    ext->ludmt[tag] = hvalue(L->top - 1);
+    L->top--;
+}
+
+void lua_getlightuserdatametatable(lua_State* L, int tag)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    luaC_threadbarrier(L);
+    ensure_stack(L, 1);
+
+    LuauExtState* ext = L->global->ext;
+    if (LuaTable* h = ext ? ext->ludmt[tag] : nullptr)
+    {
+        sethvalue(L, L->top, h);
+    }
+    else
+    {
+        setnilvalue(L->top);
+    }
+
+    api_incr_top(L);
+}
+
+int lua_registerlightuserdatadirectaccess(
+    lua_State* L,
+    int tag,
+    lua_UserdataDirectAccess get,
+    lua_UserdataDirectAccess set,
+    lua_UserdataDirectNamecall namecall
+)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    luaC_threadbarrier(L);
+
+    LuauExtState* ext = L->global->ext;
+    if (LuaTable* h = ext ? ext->ludmt[tag] : nullptr)
+    {
+        lua_UdataDirectAccessData& luddirect = ext->luddirect[tag];
+
+        if (const TValue* indextm = fasttm(L, h, TM_INDEX))
+        {
+            luddirect.indextm = *indextm;
+            luddirect.index = get;
+        }
+
+        if (const TValue* newindextm = fasttm(L, h, TM_NEWINDEX))
+        {
+            luddirect.newindextm = *newindextm;
+            luddirect.newindex = set;
+        }
+
+        if (const TValue* namecalltm = fasttm(L, h, TM_NAMECALL))
+        {
+            luddirect.namecalltm = *namecalltm;
+            luddirect.namecall = namecall;
+        }
+
+        return 1;
+    }
+
+    return 0;
+}
+
+static void removeinlinefielddesc(LuauExtState* ext, uint8_t kind, uint8_t tagorkind, TString* name)
+{
+    for (uint8_t i = 0; i < ext->inlinefieldcount; i++)
+    {
+        if (ext->inlinefields[i].kind == kind && ext->inlinefields[i].tagorkind == tagorkind && ext->inlinefields[i].name == name)
+        {
+            ext->inlinefields[i] = ext->inlinefields[--ext->inlinefieldcount];
+            return;
+        }
+    }
+}
+
+static void upsertinlinefielddesc(LuauExtState* ext, const LuauInlineFieldDesc& desc)
+{
+    for (uint8_t i = 0; i < ext->inlinefieldcount; i++)
+    {
+        if (ext->inlinefields[i].kind == desc.kind && ext->inlinefields[i].tagorkind == desc.tagorkind && ext->inlinefields[i].name == desc.name)
+        {
+            ext->inlinefields[i] = desc;
+            return;
+        }
+    }
+    if (ext->inlinefieldcount < LUA_INLINE_FIELD_LIMIT)
+        ext->inlinefields[ext->inlinefieldcount++] = desc;
+}
+
+void lua_registerlightuserdatadirectfieldget(lua_State* L, int tag, const char* field, lua_UserdataDirectFieldGet fn)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    api_check(L, field != nullptr);
+    api_check(L, fn != nullptr);
+
+    LuauExtState* ext = luaE_ensureextstate(L);
+
+    if (ext->luddirectfields[tag] == nullptr)
+        ext->luddirectfields[tag] = luaH_new(L, 0, 1);
+
+    TString* ts = luaS_new(L, field);
+    luaS_fix(ts);
+
+    removeinlinefielddesc(ext, 0, uint8_t(tag), ts);
+
+    TValue* slot = luaH_setstr(L, ext->luddirectfields[tag], ts);
+    setpvalue(slot, reinterpret_cast<void*>(fn), 0);
+}
+
+void lua_registervaluetypefield(lua_State* L, int tag, const char* field, int offset, int fieldtype)
+{
+    api_check(L, unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    api_check(L, field != nullptr);
+
+    int width = 0;
+    switch (fieldtype)
+    {
+    case LUA_DFIELD_F32:
+    case LUA_DFIELD_I32:
+    case LUA_DFIELD_U32:
+        width = 4;
+        break;
+    case LUA_DFIELD_F64:
+        width = 8;
+        break;
+    case LUA_DFIELD_U16:
+        width = 2;
+        break;
+    case LUA_DFIELD_U8:
+    case LUA_DFIELD_BOOL:
+        width = 1;
+        break;
+    default:
+        api_check(L, !"invalid lua_DirectFieldType");
+        return;
+    }
+
+    api_check(L, offset >= 0 && offset + width <= 12);
+    api_check(L, (offset % width) == 0);
+
+    LuauExtState* ext = luaE_ensureextstate(L);
+
+    if (ext->luddirectfields[tag] == nullptr)
+        ext->luddirectfields[tag] = luaH_new(L, 0, 1);
+
+    TString* ts = luaS_new(L, field);
+    luaS_fix(ts);
+
+    uint32_t packed = uint32_t(fieldtype) | (uint32_t(offset) << 8);
+    TValue* slot = luaH_setstr(L, ext->luddirectfields[tag], ts);
+    setnvalue(slot, double(packed));
+
+    LuauInlineFieldDesc desc;
+    desc.name = ts;
+    desc.kind = 0;
+    desc.tagorkind = uint8_t(tag);
+    desc.fieldtype = uint8_t(fieldtype);
+    desc.offsetorbit = uint8_t(offset);
+    desc.bitwidth = 0;
+    upsertinlinefielddesc(ext, desc);
+}
+
+void lua_setfathandlemetatable(lua_State* L, int kind)
+{
+    api_checknelems(L, 1);
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    api_check(L, ttistable(L->top - 1));
+    LuauExtState* ext = luaE_ensureextstate(L);
+    api_check(L, !ext->fathandlemt[kind]); // reassignment not supported
+    ext->fathandlemt[kind] = hvalue(L->top - 1);
+    L->top--;
+}
+
+void lua_getfathandlemetatable(lua_State* L, int kind)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    luaC_threadbarrier(L);
+    ensure_stack(L, 1);
+
+    LuauExtState* ext = L->global->ext;
+    if (LuaTable* h = ext ? ext->fathandlemt[kind] : nullptr)
+    {
+        sethvalue(L, L->top, h);
+    }
+    else
+    {
+        setnilvalue(L->top);
+    }
+
+    api_incr_top(L);
+}
+
+void lua_setfathandlename(lua_State* L, int kind, const char* name)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    LuauExtState* ext = luaE_ensureextstate(L);
+    api_check(L, !ext->fathandlename[kind]); // renaming not supported
+    if (!ext->fathandlename[kind])
+    {
+        ext->fathandlename[kind] = luaS_new(L, name);
+        luaS_fix(ext->fathandlename[kind]);
+    }
+}
+
+const char* lua_getfathandlename(lua_State* L, int kind)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    LuauExtState* ext = L->global->ext;
+    const TString* name = ext ? ext->fathandlename[kind] : nullptr;
+    return name ? getstr(name) : nullptr;
+}
+
+void lua_registerfathandledirectfieldget(lua_State* L, int kind, const char* field, lua_FatHandleDirectFieldGet fn)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    api_check(L, field != nullptr);
+    api_check(L, fn != nullptr);
+
+    LuauExtState* ext = luaE_ensureextstate(L);
+
+    if (ext->fathandledirectfields[kind] == nullptr)
+        ext->fathandledirectfields[kind] = luaH_new(L, 0, 1);
+
+    TString* ts = luaS_new(L, field);
+    luaS_fix(ts);
+
+    removeinlinefielddesc(ext, 1, uint8_t(kind), ts);
+
+    TValue* slot = luaH_setstr(L, ext->fathandledirectfields[kind], ts);
+    setpvalue(slot, reinterpret_cast<void*>(fn), 0);
+}
+
+void lua_registerfathandlesubidfield(lua_State* L, int kind, const char* field, int bitoffset, int bitwidth, int issigned)
+{
+    api_check(L, unsigned(kind) < LUA_FATHANDLE_KIND_LIMIT);
+    api_check(L, field != nullptr);
+    api_check(L, bitoffset >= 0 && bitoffset < 32);
+    api_check(L, bitwidth >= 1 && bitoffset + bitwidth <= 32);
+
+    LuauExtState* ext = luaE_ensureextstate(L);
+
+    if (ext->fathandledirectfields[kind] == nullptr)
+        ext->fathandledirectfields[kind] = luaH_new(L, 0, 1);
+
+    TString* ts = luaS_new(L, field);
+    luaS_fix(ts);
+
+    uint32_t signflag = issigned ? 1u : 0u;
+    uint32_t packed = signflag | (uint32_t(bitoffset) << 8) | (uint32_t(bitwidth) << 16);
+    TValue* slot = luaH_setstr(L, ext->fathandledirectfields[kind], ts);
+    setnvalue(slot, double(packed));
+
+    LuauInlineFieldDesc desc;
+    desc.name = ts;
+    desc.kind = 1;
+    desc.tagorkind = uint8_t(kind);
+    desc.fieldtype = uint8_t(signflag);
+    desc.offsetorbit = uint8_t(bitoffset);
+    desc.bitwidth = uint8_t(bitwidth);
+    upsertinlinefielddesc(ext, desc);
 }
 
 void lua_clonefunction(lua_State* L, int idx)
@@ -2281,6 +2772,7 @@ void lua_registeruserdatadirectfieldget(lua_State* L, int tag, const char* field
     api_check(L, fn != nullptr);
 
     global_State* g = L->global;
+    api_check(L, !g->ext || (g->ext->udatacaps[tag] & LUA_UDATA_CAP_NO_DIRECT_FIELDS) == 0);
 
     if (g->udatadirectfields[tag] == nullptr)
         g->udatadirectfields[tag] = luaH_new(L, 0, 1);
@@ -2336,4 +2828,13 @@ void lua_userdatadirectfield_setnil(void* result)
 {
     TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
     setnilvalue(slot);
+}
+
+void lua_userdatadirectfield_setvaluetype(void* result, const void* data, size_t size, int tag)
+{
+    LUAU_ASSERT(unsigned(tag) < LUA_LUTAG_FAST_LIMIT);
+    LUAU_ASSERT(size <= 12);
+    LUAU_ASSERT(size == 0 || data != nullptr);
+    TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
+    luai_setvaluetype(slot, data, size, tag);
 }

@@ -555,12 +555,29 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
     case LUA_TVECTOR:
         return luai_veceq(vvalue(t1), vvalue(t2));
     case LUA_TLIGHTUSERDATA:
-        return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
+    {
+        if (ttisfastlud(t1) && ttisfastlud(t2))
+        {
+            if (LuauExtState* ext = L->global->ext)
+            {
+                tm = get_compTM(L, ext->ludmt[fastludtag(t1)], ext->ludmt[fastludtag(t2)], TM_EQ);
+                if (tm)
+                    break; // will try TM
+            }
+        }
+        return t1->tt.bits == t2->tt.bits && luai_ludlo64(t1) == luai_ludlo64(t2) && t1->extra == t2->extra;
+    }
     case LUA_TUSERDATA:
     {
-        tm = get_compTM(L, uvalue(t1)->metatable, uvalue(t2)->metatable, TM_EQ);
-        if (!tm)
+        if (ttisimmudata(t1) && ttisimmudata(t2) && ((t1->extra & t2->extra) & (LUA_UDATA_CAP_NO_MT << 8)))
             return uvalue(t1) == uvalue(t2);
+        tm = get_compTM(L, luai_udatametatable(L, t1), luai_udatametatable(L, t2), TM_EQ);
+        if (!tm)
+        {
+            if (ttisfathandle(t1) || ttisfathandle(t2))
+                return t1->tt.bits == t2->tt.bits && gcvalue(t1) == gcvalue(t2) && t1->extra == t2->extra;
+            return uvalue(t1) == uvalue(t2);
+        }
         break; // will try TM
     }
     case LUA_TCLASS:

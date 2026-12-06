@@ -240,8 +240,10 @@ typedef struct global_State
     TString* ttname[LUA_T_COUNT]; // names for basic types
     TString* tmname[TM_N]; // array with tag-method names
 
+    // lazily allocated opt-in extension tables (NULL until first opt-in registration); kept early for A64 ldr immediate range
+    struct LuauExtState* ext;
 #if LUA_VECTOR_DOUBLE == 1
-    // 2-slot MRU cache for LuaTable -> TableLanes* lookups; kept early for single-instruction A64 ldr immediate range
+    // 2-slot MRU cache for LuaTable -> TableLanes* lookups; kept early alongside ext for single-instruction A64 ldr immediate range
     const struct LuaTable* lastlanetable[2];
     struct TableLanes* lasttablelanes[2];
 #endif
@@ -290,15 +292,13 @@ typedef struct global_State
     // per-tag direct field dispatch tables; NULL until first field is registered for that tag
     struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT];
 
-    // lazily allocated opt-in extension tables (NULL until first opt-in registration)
-    struct LuauExtState* ext;
-
     // cached closures for fast protected calls
     struct Closure* builtinPcall;
     struct Closure* builtinXpcall;
 
     uint64_t ptrenckeynew[8]; // pointer encoding key for display
     bool ptrencactive;
+    bool hasimmutableudata;
 #if LUA_VECTOR_DOUBLE == 1
     uint8_t hasdoublevectors;
 #endif
@@ -311,6 +311,9 @@ typedef struct global_State
     GCMetrics gcmetrics;
 #endif
 
+    // per-tag allocation tracking across all 128 userdata tags (0..127)
+    uint64_t udataallocatedmask[2];
+
 #if LUA_VECTOR_DOUBLE == 1
     // owner-local double vector backing storage (cold tail)
     ObjLaneMap objlanes;
@@ -318,15 +321,47 @@ typedef struct global_State
 #endif
 } global_State;
 
+#define LUA_INLINE_FIELD_LIMIT 128
+
+typedef struct LuauInlineFieldDesc
+{
+    TString* name;       // pinned interned field name (via luaS_fix)
+    uint8_t kind;        // 0 = valuetype (fast lud), 1 = fathandle subid bitfield
+    uint8_t tagorkind;   // fast lud tag (0..31) or fathandle kind (0..7)
+    uint8_t fieldtype;   // lua_DirectFieldType (for valuetype), or 0=unsigned / 1=signed (for fathandle subid)
+    uint8_t offsetorbit; // byte offset (0..11) for valuetype; bit offset (0..31) for fathandle subid
+    uint8_t bitwidth;    // bit width (1..32) for fathandle subid; 0 for valuetype
+} LuauInlineFieldDesc;
+
 typedef struct LuauExtState
 {
+    // Kept at offset 0 for zero-displacement indexed loads in JIT emitLoadUdataTagAndExtra*
+    // udataimmpack[tag]: [63:32]=NaNTag (0xffffffe0..0xffffffef or LUA_NANTAG_UDATA_EXTRA), [15:8]=caps, [7:0]=tag
+    uint64_t udataimmpack[LUA_UTAG_LIMIT];
+
+    uint8_t udatafastslot[LUA_UTAG_LIMIT];
+    uint8_t udataimmutable[LUA_UTAG_LIMIT];
+    uint8_t udatacaps[LUA_UTAG_LIMIT];
+    uint8_t udatafastslotcount;
     uint8_t nextfastclassslot;
+    uint8_t inlinefieldcount;
+
     uint32_t fastclassids[LUA_OBJECT_FAST_SLOTS];
     struct LuauClass* fastclasses[LUA_OBJECT_FAST_SLOTS]; // non-owning; cleared in luaR_freeclass
+
+    LuaTable* ludmt[LUA_LUTAG_FAST_LIMIT]; // per-tag metatables for fast 96-bit inline value userdata (0..31)
+    lua_UdataDirectAccessData luddirect[LUA_LUTAG_FAST_LIMIT];
+    struct LuaTable* luddirectfields[LUA_LUTAG_FAST_LIMIT];
+
+    // per-kind metatables, type names, and direct field dispatch tables for GC-rooted fat handles (0..7)
+    LuaTable* fathandlemt[LUA_FATHANDLE_KIND_LIMIT];
+    TString* fathandlename[LUA_FATHANDLE_KIND_LIMIT];
+    struct LuaTable* fathandledirectfields[LUA_FATHANDLE_KIND_LIMIT];
+
+    // flat compile-time index of declarative inline fields for zero-table CodeGen snapshot
+    LuauInlineFieldDesc inlinefields[LUA_INLINE_FIELD_LIMIT];
 } LuauExtState;
 // clang-format on
-
-LUAI_FUNC LuauExtState* luaE_ensureextstate(lua_State* L);
 
 /*
 ** `per thread' state
@@ -409,5 +444,155 @@ union GCObject
 // macro to convert any Lua object into a GCObject
 #define obj2gco(v) check_exp(iscollectable(v), cast_to(GCObject*, (v) + 0))
 
+inline bool luai_checktagmatch(const TValue* obj)
+{
+    return ttisfathandle(obj) ? (obj->value.gc->gch.tt >= LUA_TSTRING) : (ttype(obj) == obj->value.gc->gch.tt);
+}
+
+inline bool luai_checktagmatch(const TKey* k)
+{
+    return issidecarfathandlekey(k) ? (luai_gcvalue(k)->gch.tt >= LUA_TSTRING) : (k->tt == luai_gcvalue(k)->gch.tt);
+}
+
+inline void* luai_fathandleownerdata(const TValue* o)
+{
+    LUAU_ASSERT(ttisfathandle(o));
+    GCObject* gc = gcvalue(o);
+    if (gc->gch.tt == LUA_TBUFFER)
+        return gco2buf(gc)->data;
+    if (gc->gch.tt == LUA_TUSERDATA)
+        return gco2u(gc)->data;
+    return gc;
+}
+
+inline void luai_setuvalue(lua_State* L, TValue* obj, Udata* u)
+{
+    obj->value.gc = cast_to(GCObject*, u);
+    if (LUAU_UNLIKELY((u->marked & UDATA_IMMUTABLE_MASK) != 0))
+    {
+        LUAU_ASSERT(L->global->ext != NULL);
+        uint64_t pack = L->global->ext->udataimmpack[u->tag];
+        uint32_t clamped = uint32_t(u->len) >= 0xffffu ? 0xffffu : uint32_t(u->len);
+        obj->extra = int((clamped << 16) | uint32_t(pack));
+        obj->tt.bits = uint32_t(pack >> 32);
+    }
+    else
+    {
+        obj->tt.bits = LUA_NANTAG_USERDATA;
+    }
+}
+
+inline LuaTable* luai_udatametatable(lua_State* L, const TValue* o)
+{
+    LUAU_ASSERT(ttisuserdata(o));
+    if (o->tt.bits == LUA_NANTAG_USERDATA)
+        return uvalue(o)->metatable;
+    if (LUAU_LIKELY(ttisimmudata(o)))
+    {
+        uint8_t caps = udataextracaps(o);
+        if (caps & LUA_UDATA_CAP_CANONICAL_MT)
+            return L->global->udatamt[udataextratag(o)];
+        if (caps & LUA_UDATA_CAP_NO_MT)
+            return NULL;
+        return uvalue(o)->metatable;
+    }
+    LuauExtState* ext = L->global->ext;
+    return ext ? ext->fathandlemt[fathandlekind(o)] : NULL;
+}
+
+inline LuaTable* luai_ludmetatable(lua_State* L, const TValue* o)
+{
+    LUAU_ASSERT(ttislightuserdata(o));
+    if (ttisfastlud(o))
+    {
+        if (LuauExtState* ext = L->global->ext)
+        {
+            if (LuaTable* mt = ext->ludmt[fastludtag(o)])
+                return mt;
+        }
+    }
+    return L->global->mt[LUA_TLIGHTUSERDATA];
+}
+
+inline void luai_evalinlinevaluetypefield(const TValue* rb, TValue* ra, uint32_t packed)
+{
+    uint32_t fieldtype = packed & 0xffu;
+    uint32_t offset = (packed >> 8) & 0xffu;
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(&rb->value) + offset;
+    switch (fieldtype)
+    {
+    case LUA_DFIELD_F32:
+    {
+        float f;
+        memcpy(&f, raw, sizeof(f));
+        setnvalue(ra, double(f));
+        break;
+    }
+    case LUA_DFIELD_F64:
+    {
+        double d;
+        memcpy(&d, raw, sizeof(d));
+        setnvalue(ra, d);
+        break;
+    }
+    case LUA_DFIELD_I32:
+    {
+        int32_t v;
+        memcpy(&v, raw, sizeof(v));
+        setnvalue(ra, double(v));
+        break;
+    }
+    case LUA_DFIELD_U32:
+    {
+        uint32_t v;
+        memcpy(&v, raw, sizeof(v));
+        setnvalue(ra, double(v));
+        break;
+    }
+    case LUA_DFIELD_U16:
+    {
+        uint16_t v;
+        memcpy(&v, raw, sizeof(v));
+        setnvalue(ra, double(v));
+        break;
+    }
+    case LUA_DFIELD_U8:
+    {
+        setnvalue(ra, double(raw[0]));
+        break;
+    }
+    case LUA_DFIELD_BOOL:
+    {
+        setbvalue(ra, raw[0] != 0 ? 1 : 0);
+        break;
+    }
+    default:
+        LUAU_ASSERT(!"Invalid inline valuetype field descriptor");
+        setnilvalue(ra);
+        break;
+    }
+}
+
+inline void luai_evalinlinefathandlefield(uint32_t subid, TValue* ra, uint32_t packed)
+{
+    uint32_t issigned = packed & 0xffu;
+    uint32_t bitoffset = (packed >> 8) & 0xffu;
+    uint32_t bitwidth = (packed >> 16) & 0xffu;
+    if (issigned)
+    {
+        uint32_t lshift = 32u - (bitoffset + bitwidth);
+        int32_t sv = int32_t(subid << lshift) >> (32u - bitwidth);
+        setnvalue(ra, double(sv));
+    }
+    else
+    {
+        uint32_t uv = subid >> bitoffset;
+        if (bitwidth < 32u)
+            uv &= (uint32_t(1) << bitwidth) - 1u;
+        setnvalue(ra, double(uv));
+    }
+}
+
+LUAI_FUNC LuauExtState* luaE_ensureextstate(lua_State* L);
 LUAI_FUNC lua_State* luaE_newthread(lua_State* L);
 LUAI_FUNC void luaE_freethread(lua_State* L, lua_State* L1, struct lua_Page* page);
