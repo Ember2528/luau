@@ -1659,6 +1659,27 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpOrFallthrough(blockOp(OP_C(inst)), next);
         break;
     }
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    {
+#if LUA_NANTAG
+        RegisterA64 temp = regs.allocTemp(KindA64::w);
+        build.ldr(temp, tempAddr(OP_A(inst), offsetof(TValue, tt)));
+        build.cmn(temp, uint16_t(0u - LUA_NANTAG_LCLOSURE));
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.b(ConditionA64::Equal, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.b(ConditionA64::NotEqual, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+#else
+        CODEGEN_ASSERT(!"JUMP_EQ_LCLOSURE requires LUA_NANTAG");
+#endif
+        break;
+    }
     case IrCmd::JUMP_EQ_TAG:
     {
         RegisterA64 zr = noreg;
@@ -4060,9 +4081,13 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 temp = regs.allocTemp(KindA64::x);
         RegisterA64 tempw = castReg(KindA64::w, temp);
 
+#if LUA_NANTAG
+        // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
+#else
         // Is it a C closure?
         build.ldrb(tempw, mem(regOp(OP_A(inst)), offsetof(Closure, isC)));
         build.cbnz(tempw, labelOp(OP_D(inst)));
+#endif
 
         // Load Proto and compare funid
         build.ldr(temp, mem(regOp(OP_A(inst)), offsetof(Closure, l.p)));

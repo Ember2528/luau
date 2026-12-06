@@ -1677,6 +1677,25 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpIfFalsy(build, vmRegOp(OP_A(inst)), labelOp(OP_B(inst)), labelOp(OP_C(inst)));
         jumpOrFallthrough(blockOp(OP_C(inst)), next);
         break;
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    {
+#if LUA_NANTAG
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_LCLOSURE));
+        if (isFallthroughBlock(blockOp(OP_C(inst)), next))
+        {
+            build.jcc(ConditionX64::Equal, labelOp(OP_B(inst)));
+            jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        }
+        else
+        {
+            build.jcc(ConditionX64::NotEqual, labelOp(OP_C(inst)));
+            jumpOrFallthrough(blockOp(OP_B(inst)), next);
+        }
+#else
+        CODEGEN_ASSERT(!"JUMP_EQ_LCLOSURE requires LUA_NANTAG");
+#endif
+        break;
+    }
     case IrCmd::JUMP_EQ_TAG:
     {
         CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::Inst || OP_B(inst).kind == IrOpKind::Constant);
@@ -3850,8 +3869,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::JUMP_CMP_PROTOID:
     {
         LUAU_ASSERT(OP_A(inst).kind == IrOpKind::Inst);
+#if LUA_NANTAG
+        // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
+#else
         build.cmp(byte[regOp(OP_A(inst)) + offsetof(Closure, isC)], 1);
         build.jcc(ConditionX64::Equal, labelOp(OP_D(inst)));
+#endif
         {
             ScopedRegX64 tmp{regs, SizeX64::qword};
             build.mov(tmp.reg, qword[regOp(OP_A(inst)) + offsetof(Closure, l.p)]);

@@ -2,6 +2,8 @@
 #pragma once
 
 #include "Luau/Label.h"
+#include "Luau/CodeGenCommon.h"
+#include "lobject.h"
 
 namespace Luau
 {
@@ -10,6 +12,26 @@ namespace CodeGen
 
 constexpr unsigned kTValueSizeLog2 = 4;
 constexpr unsigned kLuaNodeSizeLog2 = 5;
+
+#if LUA_NANTAG
+inline constexpr int32_t encodeTagImm(uint8_t tag)
+{
+#if LUA_NANTAG_INLINE_VEC
+    CODEGEN_ASSERT(tag != LUA_TVECTOR);
+#endif
+    return int32_t(luai_encodenantag(tag));
+}
+
+inline constexpr int32_t encodeBoolTagImm(bool value)
+{
+    return int32_t(value ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE);
+}
+#else
+inline constexpr int32_t encodeTagImm(uint8_t tag)
+{
+    return int32_t(tag);
+}
+#endif
 
 // TKey.tt and TKey.next are packed together in a bitfield
 constexpr unsigned kOffsetOfTKeyTagNext = 12; // offsetof cannot be used on a bit field

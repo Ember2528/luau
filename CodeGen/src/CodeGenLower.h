@@ -83,6 +83,11 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
     ));
 }
 
+#if LUA_NANTAG
+void optimizeTagTruthiness(IrFunction& function);
+bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
+#endif
+
 template<typename AssemblyBuilder, typename IrLowering>
 inline bool lowerImpl(
     LogBuilder* logger,
@@ -94,6 +99,15 @@ inline bool lowerImpl(
     AssemblyOptions options
 )
 {
+#if LUA_NANTAG
+    if (!verifyTValueSafety(function, sortedBlocks))
+    {
+        if (function.stats)
+            ++function.stats->loweringErrors;
+        return false;
+    }
+#endif
+
     // For each IR instruction that begins a bytecode instruction, which bytecode instruction is it?
     std::vector<uint32_t> bcLocations(function.instructions.size() + 1, ~0u);
 
@@ -103,6 +117,12 @@ inline bool lowerImpl(
 
         if (irLocation != ~0u)
             bcLocations[irLocation] = uint32_t(i);
+    }
+
+    if (!logger)
+    {
+        options.includeAssembly = false;
+        options.includeIr = false;
     }
 
     bool outputEnabled = options.includeAssembly || options.includeIr;
@@ -423,6 +443,10 @@ inline bool lowerFunction(
             stats->blockLinearizationStats.constPropInstructionCount += constPropInstructionCount;
         }
     }
+
+#if LUA_NANTAG
+    optimizeTagTruthiness(ir.function);
+#endif
 
     markDeadStoresInBlockChains(ir);
 

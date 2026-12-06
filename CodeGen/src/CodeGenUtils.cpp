@@ -638,7 +638,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
     LUAU_ASSERT(ttisstring(kv));
 
     // fast-path: built-in table
-    if (ttistable(rb))
+    if (LUAU_LIKELY(ttistable(rb)))
     {
         LuaTable* h = hvalue(rb);
 
@@ -711,7 +711,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
         // fast-path: user data with C __index TM
         const TValue* fn = 0;
-        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
+        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && iscfunction(fn))
         {
             // note: it's safe to push arguments past top for complicated reasons (see top of the file)
             LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -748,7 +748,7 @@ const Instruction* executeGETTABLEKS(lua_State* L, const Instruction* pc, StkId 
 
             fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
 
-            if (fn && ttisfunction(fn) && clvalue(fn)->isC)
+            if (fn && iscfunction(fn))
             {
                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                 LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -850,7 +850,7 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
     LUAU_ASSERT(ttisstring(kv));
 
     // fast-path: built-in table
-    if (ttistable(rb))
+    if (LUAU_LIKELY(ttistable(rb)))
     {
         LuaTable* h = hvalue(rb);
 
@@ -883,7 +883,7 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
     {
         // fast-path: user data with C __newindex TM
         const TValue* fn = 0;
-        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
+        if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && iscfunction(fn))
         {
             // note: it's safe to push arguments past top for complicated reasons (see top of the file)
             LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);

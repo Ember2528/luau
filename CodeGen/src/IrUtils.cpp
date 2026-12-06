@@ -272,6 +272,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::JUMP:
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
     case IrCmd::JUMP_CMP_INT64:
@@ -1959,6 +1960,11 @@ std::optional<uint8_t> tryGetOperandTag(IrFunction& function, IrOp op)
     {
         if (arg->cmd == IrCmd::TAG_VECTOR)
             return LUA_TVECTOR;
+
+#if LUA_NANTAG_INLINE_VEC
+        if (arg->cmd == IrCmd::ABS_VEC || arg->cmd == IrCmd::BUFFER_READVECTOR)
+            return LUA_TVECTOR;
+#endif
 
         if (arg->cmd == IrCmd::LOAD_TVALUE && HAS_OP_C(*arg))
             return function.tagOp(OP_C(*arg));

@@ -199,6 +199,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::CMP_TAG:
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::SET_TABLE:
     case IrCmd::SET_UPVALUE:

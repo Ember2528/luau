@@ -45,6 +45,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
         break;
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
         visitor.use(OP_A(inst));
         break;
     case IrCmd::JUMP_EQ_TAG:

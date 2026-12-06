@@ -43,6 +43,9 @@ constexpr uint32_t kRegisterVersionLimit = 0x0007ffff;
 struct RegisterInfo
 {
     uint8_t tag = 0xff;
+#if LUA_NANTAG_INLINE_VEC
+    bool zeroWVector = false;
+#endif
     IrOp value;
 
     // Used to quickly invalidate links between SSA values and register memory
@@ -178,6 +181,9 @@ struct ConstPropState
             if (info->tag != tag)
             {
                 info->tag = tag;
+#if LUA_NANTAG_INLINE_VEC
+                info->zeroWVector = false;
+#endif
                 info->version++;
 
                 if (info->version == kRegisterVersionLimit)
@@ -185,6 +191,32 @@ struct ConstPropState
             }
         }
     }
+
+#if LUA_NANTAG_INLINE_VEC
+    bool isKnownZeroWVector(IrOp op)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+            return info->tag == LUA_TVECTOR && info->zeroWVector;
+
+        return false;
+    }
+
+    void markZeroWVector(IrOp op)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+        {
+            if (info->tag != LUA_TVECTOR || !info->zeroWVector)
+            {
+                info->tag = LUA_TVECTOR;
+                info->zeroWVector = true;
+                info->version++;
+
+                if (info->version == kRegisterVersionLimit)
+                    reachedLimits = true;
+            }
+        }
+    }
+#endif
 
     IrOp tryGetValue(IrOp op)
     {
@@ -229,6 +261,9 @@ struct ConstPropState
         if (invalidateTag)
         {
             reg.tag = 0xff;
+#if LUA_NANTAG_INLINE_VEC
+            reg.zeroWVector = false;
+#endif
         }
 
         if (invalidateValue)
@@ -740,6 +775,10 @@ struct ConstPropState
                 argOp = OP_C(store);
             else if (offset == 8)
                 argOp = OP_D(store);
+#if LUA_NANTAG_INLINE_VEC
+            else if (offset == 12 && HAS_OP_E(store) && function.tagOp(OP_E(store)) == LUA_TVECTOR)
+                return build.constDouble(0.0);
+#endif
 
             if (IrInst* arg = function.asInstOp(argOp))
             {
@@ -1725,23 +1764,23 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             // There could be a whole TValue that we can extract a field from
             if (uint32_t* prevIdxPtr = state.getPreviousVersionedLoadIndex(IrCmd::LOAD_TVALUE, OP_A(inst)))
             {
+                unsigned byteOffset = unsigned(function.intOp(OP_B(inst)));
+                CODEGEN_ASSERT(byteOffset % 4 == 0);
+
+                unsigned component = byteOffset / 4;
+                CODEGEN_ASSERT(component <= 3);
+
                 uint32_t prevIdx = *prevIdxPtr;
                 IrInst& prev = function.instructions[prevIdx];
 
-                // Unpack the STORE_TVALUE of a TAG_VECTOR value
-                if (prev.cmd == IrCmd::TAG_VECTOR)
+                // Unpack the STORE_TVALUE of a TAG_VECTOR value (under NaN-tagging, keep TAG_VECTOR on lane 3 so canonical NaN bits match VM)
+                if (prev.cmd == IrCmd::TAG_VECTOR && (!LUA_NANTAG_INLINE_VEC || component < 3))
                 {
                     if (function.asInstOp(OP_A(prev)))
                         prevIdx = OP_A(prev).index;
                 }
 
                 IrInst& value = function.instructions[prevIdx];
-
-                unsigned byteOffset = unsigned(function.intOp(OP_B(inst)));
-                CODEGEN_ASSERT(byteOffset % 4 == 0);
-
-                unsigned component = byteOffset / 4;
-                CODEGEN_ASSERT(component <= 3);
 
                 // If we are extracting from a constant, we can substitute with it
                 if (value.cmd == IrCmd::LOAD_TVALUE && OP_A(value).kind == IrOpKind::VmConst && function.proto)
@@ -1881,7 +1920,14 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 // Register in this optimization cannot be captured to avoid complications in lowering (IrValueLocationTracking doesn't model it)
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
+#if LUA_NANTAG_INLINE_VEC
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION &&
+                    (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+#elif LUA_NANTAG
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION)
+#else
                 if (state.tryGetTag(source) == value)
+#endif
                 {
                     if (FFlag::LuauCodegenMarkUsed)
                         state.killStore(block, inst);
@@ -1890,7 +1936,14 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 }
                 else
                 {
+#if LUA_NANTAG_INLINE_VEC
+                    if (value == LUA_TVECTOR)
+                        state.markZeroWVector(source);
+                    else
+                        state.saveTag(source, value);
+#else
                     state.saveTag(source, value);
+#endif
 
                     // Storing 'nil' implicitly kills the known value in the register
                     // This is required for dead store elimination to correctly establish tag+value pairs as it treats 'nil' write as a full TValue
@@ -2013,6 +2066,15 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::STORE_VECTOR:
         state.invalidateValue(OP_A(inst));
+#if LUA_NANTAG_INLINE_VEC
+        if (HAS_OP_E(inst))
+        {
+            if (function.tagOp(OP_E(inst)) == LUA_TVECTOR)
+                state.markZeroWVector(OP_A(inst));
+            else
+                state.saveTag(OP_A(inst), function.tagOp(OP_E(inst)));
+        }
+#endif
 
         // To avoid captured register invalidation tracking in lowering later, values from loads from captured registers are not propagated
         if (!function.cfg.captured.regs.test(vmRegOp(OP_A(inst))))
@@ -2093,7 +2155,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             else if (tag == LUA_TNUMBER &&
                      (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double)))
                 canSplitTvalueStore = true;
+#if LUA_NANTAG
+            else if (tag != 0xff && tag != LUA_TFUNCTION && isGCO(tag) && value.kind == IrOpKind::Inst)
+#else
             else if (tag != 0xff && isGCO(tag) && value.kind == IrOpKind::Inst)
+#endif
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2130,7 +2196,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             if (OP_C(inst).kind == IrOpKind::Constant)
                 state.saveValue(OP_A(inst), OP_C(inst));
 
+#if LUA_NANTAG
+            if (FFlag::LuauCodegenForwardSplitStore || function.tagOp(OP_B(inst)) == LUA_TBOOLEAN)
+#else
             if (FFlag::LuauCodegenForwardSplitStore)
+#endif
                 state.forwardVmRegSplitStoreToLoad(inst);
         }
         else
@@ -2160,6 +2230,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             else if (tag != LUA_TBOOLEAN)
                 replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         }
+        break;
+    case IrCmd::JUMP_EQ_LCLOSURE:
+        if (uint8_t tag = state.tryGetTag(OP_A(inst)); tag != 0xff && tag != LUA_TFUNCTION)
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         break;
     case IrCmd::JUMP_EQ_TAG:
     {
@@ -2762,12 +2836,40 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::SIGN_NUM:
     case IrCmd::SELECT_NUM:
     case IrCmd::SELECT_INT64:
-    case IrCmd::SELECT_VEC:
-    case IrCmd::MULADD_VEC:
-    case IrCmd::EXTRACT_VEC:
     case IrCmd::NOT_ANY:
         state.substituteOrRecord(inst, index);
         break;
+    case IrCmd::SELECT_VEC:
+#if LUA_NANTAG_INLINE_VEC
+        for (int i = 0; i < 4; i++)
+        {
+            if (IrInst* op = function.asInstOp(inst.ops[i]); op && op->cmd == IrCmd::TAG_VECTOR)
+                replace(function, inst.ops[i], OP_A(op));
+        }
+#endif
+        state.substituteOrRecord(inst, index);
+        break;
+    case IrCmd::MULADD_VEC:
+#if LUA_NANTAG_INLINE_VEC
+        for (int i = 0; i < 3; i++)
+        {
+            if (IrInst* op = function.asInstOp(inst.ops[i]); op && op->cmd == IrCmd::TAG_VECTOR)
+                replace(function, inst.ops[i], OP_A(op));
+        }
+#endif
+        state.substituteOrRecord(inst, index);
+        break;
+    case IrCmd::EXTRACT_VEC:
+    {
+#if LUA_NANTAG_INLINE_VEC
+        unsigned component = unsigned(function.intOp(OP_B(inst)));
+        IrInst* src = function.asInstOp(OP_A(inst));
+        if (src && src->cmd == IrCmd::TAG_VECTOR && component < 3)
+            replace(function, OP_A(inst), OP_A(src));
+#endif
+        state.substituteOrRecord(inst, index);
+        break;
+    }
     case IrCmd::ADD_FLOAT:
     case IrCmd::SUB_FLOAT:
         if (std::optional<double> k = function.asDoubleOp(OP_B(inst).kind == IrOpKind::Constant ? OP_B(inst) : state.tryGetValue(OP_B(inst))))
@@ -3240,7 +3342,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
 
     case IrCmd::DOT_VEC:
-        if (!FFlag::LuauCodegenMultiLaneDot || function.intOp(OP_C(inst)) == 3)
+        if (LUA_NANTAG_INLINE_VEC || !FFlag::LuauCodegenMultiLaneDot || function.intOp(OP_C(inst)) == 3)
         {
             if (IrInst* a = function.asInstOp(OP_A(inst)); a && a->cmd == IrCmd::TAG_VECTOR)
                 replace(function, OP_A(inst), OP_A(a));
