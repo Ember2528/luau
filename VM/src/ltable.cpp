@@ -51,7 +51,11 @@ static_assert(TKey{{NULL}, {0}, LUA_TNIL, -(MAXSIZE - 1)}.next == -(MAXSIZE - 1)
 
 // empty hash data points to dummynode so that we can always dereference it
 const LuaNode luaH_dummynode = {
-    {{NULL}, {0}, LUA_TNIL},   // value
+#if LUA_NANTAG
+    {}, // value (default-initialized NaNTag = LUA_TNIL)
+#else
+    {{NULL}, {0}, LUA_TNIL}, // value
+#endif
     {{NULL}, {0}, LUA_TNIL, 0} // key
 };
 
@@ -857,13 +861,39 @@ static LuaNode* getfreepos(LuaTable* t)
     return NULL; // could not find a free place
 }
 
+#if LUA_NANTAG
+static LUAU_FORCEINLINE LuaNode* mainpositionkey(const LuaTable* t, const LuaNode* mp)
+{
+    const TKey* k = gkey(mp);
+    switch (k->tt)
+    {
+    case LUA_TNUMBER:
+        return hashnum(t, nvalue(k));
+    case LUA_TVECTOR:
+        return hashvec(t, vvalue(k));
+    case LUA_TSTRING:
+        return hashstr(t, tsvalue(k));
+    case LUA_TBOOLEAN:
+        return hashboolean(t, bvalue(k));
+    case LUA_TLIGHTUSERDATA:
+        return hashpointer(t, pvalue(k));
+    default:
+        return hashpointer(t, gcvalue(k));
+    }
+}
+#endif
+
 static LuaNode* newcollidingkey(lua_State* L, LuaTable* t, LuaNode* mp, LuaNode* n)
 {
     LUAU_ASSERT(n != dummynode);
 
+#if LUA_NANTAG
+    LuaNode* othern = mainpositionkey(t, mp);
+#else
     TValue mk;
     getnodekey(L, &mk, mp);
     LuaNode* othern = mainposition(t, &mk);
+#endif
 
     // is colliding node out of its main position?
     if (othern != mp)

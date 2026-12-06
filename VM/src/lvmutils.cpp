@@ -64,7 +64,8 @@ static LUAU_FORCEINLINE void callTMluau(lua_State* L, StkId top, Closure* ccl, i
         luaD_checkCstack(L);
 
     ptrdiff_t funcoffset = savestack(L, top);
-    Proto* p = getproto(ccl);
+    LUAU_ASSERT(!ccl->isC);
+    Proto* p = ccl->l.p;
 
     if (FFlag::LuauRuntimeFeedback)
         p->execcount++;
@@ -117,7 +118,7 @@ static StkId callTMres(lua_State* L, StkId res, const TValue* f, const TValue* p
     setobj2s(L, top + 2, p2); // 2nd argument
 
     // fast-path for Luau to Luau calls
-    if (L->isactive && isLua(L->ci) && ttisfunction(top) && !clvalue(top)->isC)
+    if (L->isactive && isLua(L->ci) && isLfunction(top))
     {
         L->top += 3;
         callTMluau(L, top, clvalue(top), 1);
@@ -154,7 +155,7 @@ static LUAU_NOINLINE void callTM(lua_State* L, const TValue* f, const TValue* p1
     setobj2s(L, top + 3, p3); // 3th argument
 
     // fast-path for Luau to Luau calls
-    if (L->isactive && isLua(L->ci) && ttisfunction(top) && !clvalue(top)->isC)
+    if (L->isactive && isLua(L->ci) && isLfunction(top))
     {
         L->top += 4;
         callTMluau(L, top, clvalue(top), 0);
@@ -385,7 +386,7 @@ int luaV_strcmp(const TString* ls, const TString* rs)
 
 int luaV_lessthan(lua_State* L, const TValue* l, const TValue* r)
 {
-    if (LUAU_UNLIKELY(ttype(l) != ttype(r)))
+    if (LUAU_UNLIKELY(!luai_sametype(l, r)))
         luaG_ordererror(L, l, r, TM_LT);
     else if (LUAU_LIKELY(ttisnumber(l)))
         return luai_numlt(nvalue(l), nvalue(r));
@@ -398,7 +399,7 @@ int luaV_lessthan(lua_State* L, const TValue* l, const TValue* r)
 int luaV_lessequal(lua_State* L, const TValue* l, const TValue* r)
 {
     int res;
-    if (ttype(l) != ttype(r))
+    if (!luai_sametype(l, r))
         luaG_ordererror(L, l, r, TM_LE);
     else if (ttisnumber(l))
         return luai_numle(nvalue(l), nvalue(r));
@@ -414,17 +415,24 @@ int luaV_lessequal(lua_State* L, const TValue* l, const TValue* r)
 int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
 {
     const TValue* tm;
-    LUAU_ASSERT(ttype(t1) == ttype(t2));
+    LUAU_ASSERT(luai_sametype(t1, t2));
     switch (ttype(t1))
     {
     case LUA_TNIL:
+#if LUA_NANTAG
+    case LUA_TBOOLEAN:
+        return 1; // FALSE and TRUE occupy distinct NaNTag slots
+#else
         return 1;
+#endif
     case LUA_TNUMBER:
         return luai_numeq(nvalue(t1), nvalue(t2));
     case LUA_TVECTOR:
         return luai_veceq(vvalue(t1), vvalue(t2));
+#if !LUA_NANTAG
     case LUA_TBOOLEAN:
         return bvalue(t1) == bvalue(t2); // true must be 1 !!
+#endif
     case LUA_TLIGHTUSERDATA:
         return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
     case LUA_TUSERDATA:
@@ -752,8 +760,7 @@ LUAU_NOINLINE void luaV_callTM(lua_State* L, int nparams, int res)
     ci->nresults = (res >= 0);
     LUAU_ASSERT(ci->top <= L->stack_last);
 
-    LUAU_ASSERT(ttisfunction(ci->func));
-    LUAU_ASSERT(clvalue(ci->func)->isC);
+    LUAU_ASSERT(iscfunction(ci->func));
 
     L->base = fun + 1;
     LUAU_ASSERT(L->top == L->base + nparams);

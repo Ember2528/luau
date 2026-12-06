@@ -87,7 +87,7 @@ typedef struct CallInfo
 #define curr_func(L) (clvalue(L->ci->func))
 #define ci_func(ci) (clvalue((ci)->func))
 #define f_isLua(ci) (!ci_func(ci)->isC)
-#define isLua(ci) (ttisfunction((ci)->func) && f_isLua(ci))
+#define isLua(ci) isLfunction((ci)->func)
 
 struct GCStats
 {

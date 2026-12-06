@@ -12,8 +12,64 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if LUA_NANTAG
+#include <type_traits>
+#endif
 
+#if LUA_NANTAG
+static_assert(std::is_trivially_copyable<TValue>::value, "NaN-tagged TValue must remain trivially copyable");
+static_assert(std::is_standard_layout<TValue>::value, "NaN-tagged TValue must remain standard layout");
+static_assert(TValue{}.tt.bits == luai_encodenantag(LUA_TNIL), "Default-initialized TValue must be nil");
+static_assert(luai_encodenantag(LUA_TNUMBER) < LUA_NANTAG_COLLECTABLE_MIN, "Non-collectable tags must sit below LUA_NANTAG_COLLECTABLE_MIN");
+static_assert(luai_encodenantag(LUA_TSTRING) >= LUA_NANTAG_COLLECTABLE_MIN, "Collectable tags must sit at or above LUA_NANTAG_COLLECTABLE_MIN");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TNUMBER)) == LUA_TNUMBER, "Non-collectable NaNTag must round-trip");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TSTRING)) == LUA_TSTRING, "Collectable NaNTag must round-trip");
+static_assert(luai_decodenantag(luai_encodenantag(LUA_TUPVAL)) == LUA_TUPVAL, "Internal GC NaNTag must round-trip");
+static_assert(
+    LUA_NANTAG_FALSE == luai_encodenantag(LUA_TBOOLEAN) && LUA_NANTAG_TRUE == (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT),
+    "Split boolean NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_FALSE < LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_TRUE < LUA_NANTAG_COLLECTABLE_MIN,
+    "Split boolean NaNTags must remain non-collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FALSE) == LUA_TBOOLEAN && luai_decodenantag(LUA_NANTAG_TRUE) == LUA_TBOOLEAN,
+    "Split boolean NaNTags must decode to LUA_TBOOLEAN"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE == luai_encodenantag(LUA_TFUNCTION) && LUA_NANTAG_CCLOSURE == (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT),
+    "Split closure NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_CCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN,
+    "Split closure NaNTags must remain collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
+    "Split closure NaNTags must decode to LUA_TFUNCTION"
+);
+#if LUA_VECTOR_DOUBLE == 1
+static_assert(
+    luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
+    "Double vector NaNTag must use LUA_NANTAG_GC_BASE | LUA_TVECTOR"
+);
+static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Double vector NaNTag must satisfy iscollectable");
+#endif
+const TValue luaO_nilobject_ = {};
+
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
+{
+    float lanes[4] = {x, y, z, 0.0f};
+    uint32_t canon = LUA_NANTAG_MAX_INLINE_W;
+    memcpy(&lanes[3], &canon, sizeof(canon));
+    memcpy(dest, lanes, sizeof(lanes));
+}
+#endif
+#else
 const TValue luaO_nilobject_ = {{NULL}, {0}, LUA_TNIL};
+#endif
 
 int luaO_log2(unsigned int x)
 {
@@ -41,13 +97,20 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         switch (ttype(t1))
         {
         case LUA_TNIL:
+#if LUA_NANTAG
+        case LUA_TBOOLEAN:
+            return 1; // FALSE and TRUE occupy distinct NaNTag slots
+#else
             return 1;
+#endif
         case LUA_TNUMBER:
             return luai_numeq(nvalue(t1), nvalue(t2));
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
+#if !LUA_NANTAG
         case LUA_TBOOLEAN:
             return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
+#endif
         case LUA_TLIGHTUSERDATA:
             return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
         default:
@@ -70,7 +133,11 @@ int luaO_rawequalKey(const TKey* t1, const TValue* t2)
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
         case LUA_TBOOLEAN:
+#if LUA_NANTAG
+            return bvalue(t1) == bvalue(t2); // TKey::tt does not encode FALSE vs TRUE
+#else
             return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
+#endif
         case LUA_TLIGHTUSERDATA:
             return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
         default:
