@@ -1896,13 +1896,19 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // For equality comparison, 'luaV_equalval' expects tag to be equal before the call
         if (cond == IrCondition::Equal)
         {
+            static_assert(
+                offsetof(TValue, value) == 0 && offsetof(TValue, extra) == 8 && offsetof(TValue, tt) == 12 && sizeof(TValue) == 16,
+                "CMP_ANY inline fast path expects 16-byte TValue with value@0, extra@8, tt@12"
+            );
+
             ScopedRegX64 tmp{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
 
             build.mov(tmp.reg, memRegTagOp(OP_A(inst)));
             build.cmp(memRegTagOp(OP_B(inst)), tmp.reg);
 
-            Label doCall;
-            build.jcc(ConditionX64::Equal, doCall);
+            Label sameTag, doCall;
+            build.jcc(ConditionX64::Equal, sameTag);
 
 #if LUA_VECTOR_DOUBLE == 0
             Label checkUdata;
@@ -1918,9 +1924,37 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 #endif
             Label checkObject, checkLud;
             // Two userdata values with distinct fast/extra/generic tags may still share a metatable with __eq.
+            emitJumpIfNotUdataTagX64(build, tmp.reg, tmp2.reg, tmp.reg, checkObject);
+            if (function.envInfo.hasNoMtUdata)
             {
-                ScopedRegX64 tmp2{regs, SizeX64::dword};
-                emitJumpIfNotUdataTagX64(build, tmp.reg, tmp2.reg, tmp.reg, checkObject);
+                // If either operand is an immutable userdata with LUA_UDATA_CAP_NO_MT and distinct raw tags,
+                // get_compTM is NULL and distinct raw tags guarantee distinct Udata* pointers.
+                Label checkAExtra, checkB, checkBExtra;
+                build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+                build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.jcc(ConditionX64::Below, checkAExtra);
+                build.cmp(tmp.reg, int32_t(LUA_NANTAG_UDATA_EXTRA));
+                build.jcc(ConditionX64::NotEqual, checkB);
+
+                build.setLabel(checkAExtra);
+                build.test(luauRegExtra(vmRegOp(OP_A(inst))), int32_t(LUA_UDATA_CAP_NO_MT << 8));
+                build.jcc(ConditionX64::NotZero, skip);
+
+                build.setLabel(checkB);
+                emitJumpIfNotUdataTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(OP_B(inst)), skip);
+                build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+                build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.jcc(ConditionX64::Below, checkBExtra);
+                build.cmp(tmp.reg, int32_t(LUA_NANTAG_UDATA_EXTRA));
+                build.jcc(ConditionX64::NotEqual, doCall);
+
+                build.setLabel(checkBExtra);
+                build.test(luauRegExtra(vmRegOp(OP_B(inst))), int32_t(LUA_UDATA_CAP_NO_MT << 8));
+                build.jcc(ConditionX64::NotZero, skip);
+                build.jmp(doCall);
+            }
+            else
+            {
                 emitJumpIfUdataTagX64(build, tmp.reg, tmp2.reg, memRegTagOp(OP_B(inst)), doCall);
                 build.jmp(skip);
             }
@@ -1936,10 +1970,79 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.sub(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_BASE));
             build.cmp(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
             build.jcc(ConditionX64::AboveEqual, skip);
-            build.mov(tmp.reg, memRegTagOp(OP_B(inst)));
-            build.sub(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_BASE));
-            build.cmp(tmp.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.mov(tmp2.reg, memRegTagOp(OP_B(inst)));
+            build.sub(tmp2.reg, int32_t(LUA_NANTAG_FAST_LUD_BASE));
+            build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
             build.jcc(ConditionX64::AboveEqual, skip);
+            // Neither tag can invoke __eq if ext is absent or either tag's metatable lacks TM_EQ.
+            build.mov(qwordReg(inst.regX64), qword[rState + offsetof(lua_State, global)]);
+            build.mov(qwordReg(inst.regX64), qword[qwordReg(inst.regX64) + int32_t(offsetof(global_State, ext))]);
+            build.test(qwordReg(inst.regX64), qwordReg(inst.regX64));
+            build.jcc(ConditionX64::Zero, skip);
+            build.mov(qwordReg(tmp.reg), qword[qwordReg(inst.regX64) + qwordReg(tmp.reg) * 8 + int32_t(offsetof(LuauExtState, ludmt))]);
+            build.test(qwordReg(tmp.reg), qwordReg(tmp.reg));
+            build.jcc(ConditionX64::Zero, skip);
+            build.test(byte[qwordReg(tmp.reg) + offsetof(LuaTable, tmcache)], 1 << TM_EQ);
+            build.jcc(ConditionX64::NotZero, skip);
+            build.mov(qwordReg(tmp2.reg), qword[qwordReg(inst.regX64) + qwordReg(tmp2.reg) * 8 + int32_t(offsetof(LuauExtState, ludmt))]);
+            build.test(qwordReg(tmp2.reg), qwordReg(tmp2.reg));
+            build.jcc(ConditionX64::Zero, skip);
+            build.test(byte[qwordReg(tmp2.reg) + offsetof(LuaTable, tmcache)], 1 << TM_EQ);
+            build.jcc(ConditionX64::NotZero, skip);
+            build.jmp(doCall);
+
+            Label fastLudSameTag, fastLudCmp96;
+            build.setLabel(fastLudSameTag);
+            // tmp.reg holds a.tt in 0xffffffa0..0xffffffbf; 32-bit and clears upper 32 bits of qwordReg(tmp.reg).
+            build.and_(tmp.reg, LUA_NANTAG_FAST_LUD_COUNT - 1);
+            build.mov(qwordReg(tmp2.reg), qword[rState + offsetof(lua_State, global)]);
+            build.mov(qwordReg(tmp2.reg), qword[qwordReg(tmp2.reg) + int32_t(offsetof(global_State, ext))]);
+            build.test(qwordReg(tmp2.reg), qwordReg(tmp2.reg));
+            build.jcc(ConditionX64::Zero, fastLudCmp96);
+            build.mov(qwordReg(tmp2.reg), qword[qwordReg(tmp2.reg) + qwordReg(tmp.reg) * 8 + int32_t(offsetof(LuauExtState, ludmt))]);
+            build.test(qwordReg(tmp2.reg), qwordReg(tmp2.reg));
+            build.jcc(ConditionX64::Zero, fastLudCmp96);
+            build.test(byte[qwordReg(tmp2.reg) + offsetof(LuaTable, tmcache)], 1 << TM_EQ);
+            build.jcc(ConditionX64::Zero, doCall);
+
+            build.setLabel(fastLudCmp96);
+            build.mov(qwordReg(tmp.reg), luauRegValue(vmRegOp(OP_A(inst))));
+            build.cmp(qwordReg(tmp.reg), luauRegValue(vmRegOp(OP_B(inst))));
+            build.jcc(ConditionX64::NotEqual, skip);
+            build.xor_(inst.regX64, inst.regX64);
+            // 8-byte aligned comparison of {extra, tt}; a.tt == b.tt already holds on sameTag.
+            build.mov(qwordReg(tmp.reg), qword[rBase + vmRegOp(OP_A(inst)) * sizeof(TValue) + offsetof(TValue, extra)]);
+            build.cmp(qwordReg(tmp.reg), qword[rBase + vmRegOp(OP_B(inst)) * sizeof(TValue) + offsetof(TValue, extra)]);
+            build.setcc(ConditionX64::Equal, byteReg(inst.regX64));
+            build.jmp(exit);
+
+            Label noMtUdataSameTag;
+            if (function.envInfo.hasNoMtUdata)
+            {
+                build.setLabel(noMtUdataSameTag);
+                build.mov(tmp.reg, luauRegExtra(vmRegOp(OP_A(inst))));
+                build.or_(tmp.reg, luauRegExtra(vmRegOp(OP_B(inst))));
+                build.test(tmp.reg, int32_t(LUA_UDATA_CAP_NO_MT << 8));
+                build.jcc(ConditionX64::Zero, doCall);
+                build.xor_(inst.regX64, inst.regX64);
+                build.mov(qwordReg(tmp.reg), luauRegValue(vmRegOp(OP_A(inst))));
+                build.cmp(qwordReg(tmp.reg), luauRegValue(vmRegOp(OP_B(inst))));
+                build.setcc(ConditionX64::Equal, byteReg(inst.regX64));
+                build.jmp(exit);
+            }
+
+            build.setLabel(sameTag);
+            build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_LUD_BASE)]);
+            build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.jcc(ConditionX64::Below, fastLudSameTag);
+            if (function.envInfo.hasNoMtUdata)
+            {
+                build.lea(qwordReg(tmp2.reg), addr[qwordReg(tmp.reg) + int32_t(0u - LUA_NANTAG_FAST_UDATA_BASE)]);
+                build.cmp(tmp2.reg, int32_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.jcc(ConditionX64::Below, noMtUdataSameTag);
+                build.cmp(tmp.reg, int32_t(LUA_NANTAG_UDATA_EXTRA));
+                build.jcc(ConditionX64::Equal, noMtUdataSameTag);
+            }
 
             build.setLabel(doCall);
         }

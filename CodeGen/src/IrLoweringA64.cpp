@@ -1788,17 +1788,32 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // For equality comparison, 'luaV_equalval' expects tag to be equal before the call
         if (cond == IrCondition::Equal)
         {
+            static_assert(
+                offsetof(TValue, value) == 0 && offsetof(TValue, extra) == 8 && offsetof(TValue, tt) == 12 && sizeof(TValue) == 16,
+                "CMP_ANY inline fast path expects 16-byte TValue with value@0, extra@8, tt@12"
+            );
+            static_assert(
+                offsetof(LuauExtState, ludmt) % 8 == 0 && offsetof(LuauExtState, ludmt) <= AddressA64::kMaxOffset * 8,
+                "LuauExtState::ludmt must fit in scaled 8-byte A64 immediate offset"
+            );
+            static_assert(LUA_UDATA_CAP_NO_MT == (1u << 1), "LUA_UDATA_CAP_NO_MT bit index mismatch");
+
             RegisterA64 tempaX = regs.allocTemp(KindA64::x);
             RegisterA64 tempbX = regs.allocTemp(KindA64::x);
+            RegisterA64 tmpX = regs.allocTemp(KindA64::x);
             RegisterA64 tempa = castReg(KindA64::w, tempaX);
             RegisterA64 tempb = castReg(KindA64::w, tempbX);
+            RegisterA64 tmpW = castReg(KindA64::w, tmpX);
 
-            emitLoadTagA64(build, tempaX, tempAddr(OP_A(inst), kTagLoadOffset));
-            emitLoadTagA64(build, tempbX, tempAddr(OP_B(inst), kTagLoadOffset));
+            int regA = vmRegOp(OP_A(inst));
+            int regB = vmRegOp(OP_B(inst));
+
+            emitLoadTagA64(build, tempaX, mem(rBase, regA * int(sizeof(TValue)) + kTagLoadOffset));
+            emitLoadTagA64(build, tempbX, mem(rBase, regB * int(sizeof(TValue)) + kTagLoadOffset));
             build.cmp(tempa, tempb);
 
-            Label doCall;
-            build.b(ConditionA64::Equal, doCall);
+            Label sameTag, doCall;
+            build.b(ConditionA64::Equal, sameTag);
 
 #if LUA_VECTOR_DOUBLE == 0
             Label checkUdata;
@@ -1814,10 +1829,40 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 #endif
             Label checkObject, checkLud;
             // Two userdata values with distinct fast/extra/generic tags may still share a metatable with __eq.
-            RegisterA64 tmpW = regs.allocTemp(KindA64::w);
             emitJumpIfNotUdataTagA64(build, tmpW, tempa, checkObject);
-            emitJumpIfUdataTagA64(build, tmpW, tempb, doCall);
-            build.b(skip);
+            if (function.envInfo.hasNoMtUdata)
+            {
+                // If either operand is an immutable userdata with LUA_UDATA_CAP_NO_MT and distinct raw tags,
+                // get_compTM is NULL and distinct raw tags guarantee distinct Udata* pointers.
+                Label checkAExtra, checkB, checkBExtra;
+                build.add(tmpW, tempa, uint16_t(0u - LUA_NANTAG_FAST_UDATA_BASE));
+                build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.b(ConditionA64::UnsignedLess, checkAExtra);
+                build.cmn(tempa, uint16_t(0u - LUA_NANTAG_UDATA_EXTRA));
+                build.b(ConditionA64::NotEqual, checkB);
+
+                build.setLabel(checkAExtra);
+                build.ldr(tmpW, mem(rBase, regA * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+                build.tbnz(tmpW, 9, skip);
+
+                build.setLabel(checkB);
+                emitJumpIfNotUdataTagA64(build, tmpW, tempb, skip);
+                build.add(tmpW, tempb, uint16_t(0u - LUA_NANTAG_FAST_UDATA_BASE));
+                build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.b(ConditionA64::UnsignedLess, checkBExtra);
+                build.cmn(tempb, uint16_t(0u - LUA_NANTAG_UDATA_EXTRA));
+                build.b(ConditionA64::NotEqual, doCall);
+
+                build.setLabel(checkBExtra);
+                build.ldr(tmpW, mem(rBase, regB * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+                build.tbnz(tmpW, 9, skip);
+                build.b(doCall);
+            }
+            else
+            {
+                emitJumpIfUdataTagA64(build, tmpW, tempb, doCall);
+                build.b(skip);
+            }
 
             build.setLabel(checkObject);
             // Two LuauObject instances with distinct fast/generic class slots may share an inherited __eq metamethod.
@@ -1833,8 +1878,76 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.add(tempb, tempb, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
             build.cmp(tempb, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
             build.b(ConditionA64::UnsignedGreaterEqual, skip);
+            // Neither tag can invoke __eq if ext is absent or either tag's metatable lacks TM_EQ.
+            build.ldr(tmpX, mem(rGlobalState, int32_t(offsetof(global_State, ext))));
+            build.cbz(tmpX, skip);
+            build.add(tempaX, tmpX, tempaX, 3);
+            build.ldr(tempaX, mem(tempaX, int32_t(offsetof(LuauExtState, ludmt))));
+            build.cbz(tempaX, skip);
+            build.ldrb(tempa, mem(tempaX, int32_t(offsetof(LuaTable, tmcache))));
+            build.tbnz(tempa, TM_EQ, skip);
+            build.add(tempbX, tmpX, tempbX, 3);
+            build.ldr(tempbX, mem(tempbX, int32_t(offsetof(LuauExtState, ludmt))));
+            build.cbz(tempbX, skip);
+            build.ldrb(tempb, mem(tempbX, int32_t(offsetof(LuaTable, tmcache))));
+            build.tbnz(tempb, TM_EQ, skip);
+            build.b(doCall);
+
+            Label fastLudSameTag, fastLudCmp96;
+            build.setLabel(fastLudSameTag);
+            // tmpX already holds (a.tt - LUA_NANTAG_FAST_LUD_BASE) in 0..31 (zero-extended by 32-bit add).
+            build.ldr(tempaX, mem(rGlobalState, int32_t(offsetof(global_State, ext))));
+            build.cbz(tempaX, fastLudCmp96);
+            build.add(tempaX, tempaX, tmpX, 3);
+            build.ldr(tempaX, mem(tempaX, int32_t(offsetof(LuauExtState, ludmt))));
+            build.cbz(tempaX, fastLudCmp96);
+            build.ldrb(tempa, mem(tempaX, int32_t(offsetof(LuaTable, tmcache))));
+            build.tbz(tempa, TM_EQ, doCall);
+
+            build.setLabel(fastLudCmp96);
+            build.ldr(tempaX, mem(rBase, regA * int(sizeof(TValue))));
+            build.ldr(tempbX, mem(rBase, regB * int(sizeof(TValue))));
+            build.cmp(tempaX, tempbX);
+            build.b(ConditionA64::NotEqual, skip);
+            // 8-byte aligned comparison of {extra, tt}; a.tt == b.tt already holds on sameTag.
+            build.ldr(tempaX, mem(rBase, regA * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+            build.ldr(tempbX, mem(rBase, regB * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+            build.cmp(tempaX, tempbX);
+            build.cset(inst.regA64, ConditionA64::Equal);
+            build.b(exit);
+
+            Label noMtUdataSameTag;
+            if (function.envInfo.hasNoMtUdata)
+            {
+                build.setLabel(noMtUdataSameTag);
+                build.ldr(tempa, mem(rBase, regA * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+                build.ldr(tempb, mem(rBase, regB * int(sizeof(TValue)) + int(offsetof(TValue, extra))));
+                build.orr(tmpW, tempa, tempb);
+                build.tbz(tmpW, 9, doCall);
+                build.ldr(tempaX, mem(rBase, regA * int(sizeof(TValue))));
+                build.ldr(tempbX, mem(rBase, regB * int(sizeof(TValue))));
+                build.cmp(tempaX, tempbX);
+                build.cset(inst.regA64, ConditionA64::Equal);
+                build.b(exit);
+            }
+
+            build.setLabel(sameTag);
+            build.add(tmpW, tempa, uint16_t(0u - LUA_NANTAG_FAST_LUD_BASE));
+            build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_LUD_COUNT));
+            build.b(ConditionA64::UnsignedLess, fastLudSameTag);
+            if (function.envInfo.hasNoMtUdata)
+            {
+                build.add(tmpW, tempa, uint16_t(0u - LUA_NANTAG_FAST_UDATA_BASE));
+                build.cmp(tmpW, uint16_t(LUA_NANTAG_FAST_UDATA_COUNT));
+                build.b(ConditionA64::UnsignedLess, noMtUdataSameTag);
+                build.cmn(tempa, uint16_t(0u - LUA_NANTAG_UDATA_EXTRA));
+                build.b(ConditionA64::Equal, noMtUdataSameTag);
+            }
 
             build.setLabel(doCall);
+            regs.freeTemp(tmpX);
+            regs.freeTemp(tempbX);
+            regs.freeTemp(tempaX);
         }
 
         // We have reserved the result register, so we can free it now so it is not recorded in the spill sequence

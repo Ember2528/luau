@@ -1713,6 +1713,7 @@ struct VmExitSyncInfo
 struct VmEnvironmentInfo
 {
     static constexpr int kUdataTagLimit = 128;
+    static constexpr uint8_t kUdataCapNoMt = 1u << 1;
 
     struct InlineFieldEntry
     {
@@ -1734,6 +1735,7 @@ struct VmEnvironmentInfo
     bool hasPcall = false;
     bool hasXpcall = false;
     bool hasImmutableUdata = false;
+    bool hasNoMtUdata = false;
     uint8_t udataFastSlot[kUdataTagLimit] = {};
     uint8_t udataImmutable[kUdataTagLimit] = {};
     uint8_t udataCaps[kUdataTagLimit] = {};
@@ -1755,6 +1757,8 @@ struct VmEnvironmentInfo
         if (unsigned(utag) < unsigned(kUdataTagLimit))
         {
             hasImmutableUdata = true;
+            if ((caps & kUdataCapNoMt) != 0)
+                hasNoMtUdata = true;
             udataImmutable[utag] = 1;
             udataFastSlot[utag] = fastSlot;
             udataCaps[utag] = caps;

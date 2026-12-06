@@ -114,11 +114,23 @@ inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L)
     envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
     envInfo.hasImmutableUdata = L->global->hasimmutableudata;
     static_assert(VmEnvironmentInfo::kUdataTagLimit == LUA_UTAG_LIMIT, "VmEnvironmentInfo udata tag limit mismatch");
+    static_assert(VmEnvironmentInfo::kUdataCapNoMt == LUA_UDATA_CAP_NO_MT, "VmEnvironmentInfo NO_MT cap bit mismatch");
     if (LuauExtState* ext = L->global->ext)
     {
         memcpy(envInfo.udataFastSlot, ext->udatafastslot, sizeof(envInfo.udataFastSlot));
         memcpy(envInfo.udataImmutable, ext->udataimmutable, sizeof(envInfo.udataImmutable));
         memcpy(envInfo.udataCaps, ext->udatacaps, sizeof(envInfo.udataCaps));
+        if (envInfo.hasImmutableUdata)
+        {
+            for (int i = 0; i < LUA_UTAG_LIMIT; i++)
+            {
+                if (ext->udataimmutable[i] != 0 && (ext->udatacaps[i] & LUA_UDATA_CAP_NO_MT) != 0)
+                {
+                    envInfo.hasNoMtUdata = true;
+                    break;
+                }
+            }
+        }
         if (ext->inlinefieldcount > 0)
         {
             envInfo.inlineFields.reserve(ext->inlinefieldcount);

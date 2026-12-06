@@ -544,6 +544,16 @@ struct ConstPropState
         return inst;
     }
 
+    IrInst versionedVmRegLoad(IrCmd loadCmd, IrOp opA, IrOp opB, IrOp opC)
+    {
+        IrInst inst = versionedVmRegLoad(loadCmd, opA, opB);
+
+        CODEGEN_ASSERT(inst.ops.size() == 2);
+        inst.ops.push_back(opC);
+
+        return inst;
+    }
+
     uint32_t* getPreviousInstIndex(const IrInst& inst)
     {
         if (uint32_t* prevIdx = valueMap.find(inst))
@@ -619,7 +629,9 @@ struct ConstPropState
             return false;
 
         IrInst versionedLoad = loadInst.cmd == IrCmd::LOAD_FLOAT ? versionedVmRegLoad(loadInst.cmd, OP_A(loadInst), OPT_OP_B(loadInst))
-                                                                 : versionedVmRegLoad(loadInst.cmd, OP_A(loadInst));
+                               : loadInst.cmd == IrCmd::LOAD_INLINE_INT
+                                   ? versionedVmRegLoad(loadInst.cmd, OP_A(loadInst), OPT_OP_B(loadInst), OPT_OP_C(loadInst))
+                                   : versionedVmRegLoad(loadInst.cmd, OP_A(loadInst));
 
         // Check if there is a value that already has this version of the register
         if (uint32_t* prevIdx = getPreviousInstIndex(versionedLoad))
@@ -1913,6 +1925,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         }
         break;
     case IrCmd::LOAD_INLINE_INT:
+        if (OP_A(inst).kind == IrOpKind::VmReg)
+        {
+            state.tryRedirectVmRegLoadToTValueOrigin(inst);
+            state.substituteOrRecordVmRegLoad(inst);
+        }
         break;
     case IrCmd::LOAD_TVALUE:
         if (OP_A(inst).kind == IrOpKind::VmReg)

@@ -305,6 +305,10 @@ inline void emitLoadUdataTagExtra64A64(AssemblyBuilderA64& build, RegisterA64 ds
     build.b(ConditionA64::Equal, isMutable);
 
     static_assert(offsetof(LuauExtState, udataimmpack) == 0, "LuauExtState::udataimmpack must sit at offset 0");
+    static_assert(
+        offsetof(global_State, ext) % 8 == 0 && offsetof(global_State, ext) <= AddressA64::kMaxOffset * 8,
+        "global_State::ext must fit in scaled 8-byte A64 immediate offset"
+    );
     build.ldr(tmpX, mem(rGlobalState, int32_t(offsetof(global_State, ext))));
     build.ldrb(tmp2W, mem(ptrX, offsetof(Udata, tag)));
     build.add(tmpX, tmpX, tmp2X, 3);
