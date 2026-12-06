@@ -40,6 +40,34 @@ static LuauStatePtr makeTestState(bool openLibs = true, lua_Alloc alloc = nullpt
     return LuauStatePtr(L, lua_close);
 }
 
+static void registerClassFastSlot(lua_State* L)
+{
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_pushinteger(L, lua_getclassfastslot(L, 1));
+            return 1;
+        },
+        "classFastSlot"
+    );
+    lua_setglobal(L, "classFastSlot");
+}
+
+static void registerTestGc(lua_State* L)
+{
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            return 0;
+        },
+        "collectgarbage"
+    );
+    lua_setglobal(L, "collectgarbage");
+}
+
 #if LUA_VECTOR_DOUBLE == 1
 struct OomAllocState
 {
@@ -263,6 +291,454 @@ return 1
 )";
 
     runNanTagScript(L, "=NaNTagClosureSplit", source);
+}
+
+TEST_CASE("NaNTagFastObjectSlotsAndMembers")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauUserDefinedClasses, true},
+        {FFlag::DebugLuauUserDefinedClassesRuntime, true},
+    };
+
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    registerClassFastSlot(L);
+    registerTestGc(L);
+
+    // Chunk 1a: define open Point, inherited NamedPoint, and 6 padding classes (8 fast slots 0..7 total).
+    const char* setupFastSource = R"(
+open class Point
+    public x: number
+    public y: number
+    public function __init(self, x: number, y: number)
+        self.x = x
+        self.y = y
+    end
+    public function __eq(self, other): boolean
+        return self.x == other.x and self.y == other.y
+    end
+end
+
+class NamedPoint extends Point
+    public label: any
+    public meta: any
+    public function __init(self, x: number, y: number, label: any)
+        self.x = x
+        self.y = y
+        self.label = label
+        self.meta = nil
+    end
+end
+
+class Pad3 public v: number end
+class Pad4 public v: number end
+class Pad5 public v: number end
+class Pad6 public v: number end
+class Pad7 public v: number end
+class Pad8 public v: number end
+
+_G.Point = Point
+_G.NamedPoint = NamedPoint
+_G.Pad8 = Pad8
+)";
+
+    // Chunk 1b: define overflow class beyond 8 fast slots (receives fastslot == -1).
+    const char* setupOverflowSource = R"(
+class OverflowPoint
+    public x: number
+    public y: number
+    public function __init(self, x: number, y: number)
+        self.x = x
+        self.y = y
+    end
+end
+
+_G.OverflowPoint = OverflowPoint
+)";
+
+    const char* testSource = R"(
+local Point = _G.Point
+local NamedPoint = _G.NamedPoint
+local Pad8 = _G.Pad8
+local OverflowPoint = _G.OverflowPoint
+
+local function eqAny(a: any, b: any): boolean return a == b end
+local function typeAny(x: any): string return type(x) end
+
+local function readSumAny(p: any): number
+    return p.x + p.y
+end
+
+local function writePointAny(p: any, x: number, y: number)
+    p.x = x
+    p.y = y
+end
+
+local function stepLoop(p: any, n: number): number
+    local acc = 0
+    for i = 1, n do
+        p.x = p.x + 1
+        p.y = p.y + 2
+        acc += p.x + p.y
+    end
+    return acc
+end
+
+local function updateRefs(np: any, tag: number)
+    np.label = "lbl_" .. tostring(tag)
+    np.meta = { tag = tag }
+end
+
+local p = Point(1, 2)
+local np = NamedPoint(10, 20, "init")
+local npEq = NamedPoint(1, 2, "eq")
+local npDiff = NamedPoint(99, 2, "diff")
+local o8 = Pad8 { v = 8 }
+local of = OverflowPoint(100, 200)
+local tbl = { x = 7, y = 8 }
+
+-- First 8 classes receive fast slots 0..7; classes beyond 8 seamlessly use generic LUA_NANTAG_OBJECT (-1)
+assert(classFastSlot(Point) >= 0 and classFastSlot(Point) < 8)
+assert(classFastSlot(p) == classFastSlot(Point))
+assert(classFastSlot(np) == classFastSlot(NamedPoint))
+assert(classFastSlot(p) ~= classFastSlot(np))
+assert(classFastSlot(Pad8) >= 0 and classFastSlot(Pad8) < 8)
+assert(classFastSlot(OverflowPoint) == -1 and classFastSlot(of) == -1)
+
+-- type() and native type checks agree for both fast-slot and generic-slot objects
+assert(type(p) == "object" and typeAny(p) == "object")
+assert(type(np) == "object" and typeAny(np) == "object")
+assert(type(of) == "object" and typeAny(of) == "object")
+
+-- Cross-slot inherited __eq works in both interpreter and native CMP_ANY
+assert(p == npEq and eqAny(p, npEq))
+assert(npEq == p and eqAny(npEq, p))
+assert(p ~= npDiff and not eqAny(p, npDiff))
+
+-- Table keys preserve fast class slots across getnodekey, pairs(), and GC
+local map = {}
+map[p] = "point"
+map[np] = "named"
+map[o8] = "o8"
+map[of] = "overflow"
+collectgarbage()
+assert(map[p] == "point" and map[np] == "named" and map[o8] == "o8" and map[of] == "overflow")
+for k, v in pairs(map) do
+    assert(typeAny(k) == "object")
+    if v == "point" then
+        assert(classFastSlot(k) == classFastSlot(Point))
+    elseif v == "named" then
+        assert(classFastSlot(k) == classFastSlot(NamedPoint))
+    elseif v == "overflow" then
+        assert(classFastSlot(k) == -1)
+    end
+end
+
+-- Polymorphic GETTABLEKS across fast slot 0, fast slot 1 (inherited), generic overflow object, and table
+assert(readSumAny(p) == 3)
+assert(readSumAny(np) == 30)
+assert(readSumAny(of) == 300)
+assert(readSumAny(tbl) == 15)
+
+-- Polymorphic SETTABLEKS across fast slot 0, fast slot 1, generic overflow object, and table
+writePointAny(p, 5, 6)
+writePointAny(np, 15, 25)
+writePointAny(of, 150, 250)
+writePointAny(tbl, 70, 80)
+assert(readSumAny(p) == 11 and readSumAny(np) == 40 and readSumAny(of) == 400 and readSumAny(tbl) == 150)
+
+-- Tight native read/write loop on fast slot 0
+assert(stepLoop(p, 10) == 275)
+assert(p.x == 15 and p.y == 26)
+
+-- GC write-barrier stress on fast-slot object writes (BARRIER_OBJ)
+for i = 1, 200 do
+    updateRefs(np, i)
+    if i % 25 == 0 then
+        collectgarbage()
+    end
+    assert(np.label == "lbl_" .. tostring(i))
+    assert(np.meta.tag == i)
+end
+collectgarbage()
+assert(np.label == "lbl_200" and np.meta.tag == 200)
+return 1
+)";
+
+    loadNanTagScript(L, "=setupFastClasses", setupFastSource, codegen);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    loadNanTagScript(L, "=setupOverflowClasses", setupOverflowSource, codegen);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    runNanTagScript(L, "=NaNTagFastObjectSlotsAndMembers", testSource, codegen, 2, true, false, false);
+}
+
+TEST_CASE("NaNTagFastObjectPrivateFieldsNative")
+{
+    ScopedFastFlag sffs[] = {
+        {FFlag::DebugLuauUserDefinedClasses, true},
+        {FFlag::DebugLuauUserDefinedClassesRuntime, true},
+    };
+
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    registerClassFastSlot(L);
+    registerTestGc(L);
+
+    // Chunk 1: define fast-slot classes (Base, Derived, BoxA, BoxB) before loading overflow padding classes
+    const char* fastSource = R"(
+-- 1. Fast-slot base and derived classes with public + private instance fields and private methods
+open class Base
+    public pub: number
+    private _bx: number
+    private _by: number
+    private _tag: any
+    private _dynFn: any
+
+    public function __init(self, pub: number, bx: number, by: number)
+        self.pub = pub
+        self._bx = bx
+        self._by = by
+        self._tag = "base_init"
+        self._dynFn = function(s, k)
+            return s._bx * k + s._by
+        end
+    end
+
+    private function _helper(self, scale: number): number
+        return (self._bx + self._by) * scale
+    end
+
+    private function _staticMul(a: number, b: number): number
+        return a * b + 1
+    end
+
+    public function stepBase(self, n: number): number
+        local acc = 0
+        for i = 1, n do
+            self._bx = self._bx + 1
+            self._by = self._by + 2
+            acc += self._bx + self._by
+        end
+        return acc
+    end
+
+    public function callHelper(self, scale: number): number
+        return self:_helper(scale)
+    end
+
+    public function callHelperAlias(self, scale: number): number
+        -- Forces ra == rb aliasing on private namecall
+        local r: any = self
+        r = r:_helper(scale)
+        return r
+    end
+
+    public function callDynField(self, k: number): number
+        return self:_dynFn(k)
+    end
+
+    public function callStaticViaClass(): number
+        return Base._staticMul(6, 7)
+    end
+
+    public function updateTag(self, v: any)
+        self._tag = v
+    end
+
+    public function getTag(self): any
+        return self._tag
+    end
+
+    public function getBaseSum(self): number
+        return self._bx + self._by
+    end
+end
+
+class Derived extends Base
+    public dpub: number
+    private _dx: number
+    private _dy: number
+    private _vec: vector
+
+    public function __init(self, pub: number, bx: number, by: number, dpub: number, dx: number, dy: number)
+        Base.__init(self, pub, bx, by)
+        self.dpub = dpub
+        self._dx = dx
+        self._dy = dy
+        self._vec = vector.create(dx, dy, 3)
+    end
+
+    private function _dhelper(self): number
+        return self._dx * 10 + self._dy
+    end
+
+    public function stepDerived(self, n: number): number
+        local acc = 0
+        for i = 1, n do
+            self._dx = self._dx + 3
+            self._dy = self._dy + 1
+            acc += self._dx + self._dy
+        end
+        return acc
+    end
+
+    public function getDerivedInfo(self): (number, number, number)
+        return self:_dhelper(), self._vec.x + self._vec.y + self._vec.z, self:getBaseSum()
+    end
+
+    public function setVec(self, v: vector)
+        self._vec = v
+    end
+end
+
+-- 2. Factory classes sharing the exact same method Proto (inheriting BoxBase creates distinct LuauClass per call)
+open class BoxBase end
+
+local function makeBox(bias: number)
+    class Box extends BoxBase
+        private _v: number
+
+        public function __init(self, v: number)
+            self._v = v
+        end
+
+        public function get(self): number
+            return self._v + bias
+        end
+
+        public function set(self, v: number)
+            self._v = v
+        end
+    end
+    return Box
+end
+
+_G.Base = Base
+_G.Derived = Derived
+_G.BoxA = makeBox(100)
+_G.BoxB = makeBox(200)
+)";
+
+    // Chunk 2: exhaust remaining fast slots so OverflowBox uses fastslot == -1, then run full assertions
+    const char* testSource = R"(
+local Base = _G.Base
+local Derived = _G.Derived
+local BoxA = _G.BoxA
+local BoxB = _G.BoxB
+
+class Pad1 private _p: number end
+class Pad2 private _p: number end
+class Pad3 private _p: number end
+class Pad4 private _p: number end
+class Pad5 private _p: number end
+class OverflowBox
+    private _x: number
+    private _y: any
+
+    public function __init(self, x: number, y: any)
+        self._x = x
+        self._y = y
+    end
+
+    private function _sum(self, k: number): number
+        return self._x + k
+    end
+
+    public function bump(self, k: number): number
+        self._x = self._x + k
+        return self:_sum(10)
+    end
+
+    public function setY(self, y: any)
+        self._y = y
+    end
+
+    public function getY(self): any
+        return self._y
+    end
+end
+
+local b = Base(1, 2, 3)
+local d = Derived(10, 20, 30, 40, 5, 6)
+local a1 = BoxA(7)
+local b1 = BoxB(9)
+local ov = OverflowBox(50, "ov_init")
+
+assert(classFastSlot(b) >= 0 and classFastSlot(b) < 8)
+assert(classFastSlot(d) >= 0 and classFastSlot(d) < 8)
+assert(classFastSlot(a1) >= 0 and classFastSlot(a1) < 8)
+assert(classFastSlot(b1) >= 0 and classFastSlot(b1) < 8)
+assert(classFastSlot(a1) ~= classFastSlot(b1))
+assert(classFastSlot(ov) == -1)
+
+-- Fast-slot private reads/writes, linearized CSE loop, private static & instance namecalls
+assert(b:stepBase(10) == 215)
+assert(b:getBaseSum() == 35)
+assert(b:callHelper(3) == 105)
+assert(b:callHelperAlias(4) == 140)
+assert(b:callDynField(2) == 12 * 2 + 23)
+assert(Base.callStaticViaClass() == 43)
+
+-- GC barrier stress on private instance field writes (strings, tables, self-ref, nil)
+for i = 1, 200 do
+    b:updateTag({ id = i, s = "priv_" .. tostring(i) })
+    if i % 25 == 0 then
+        collectgarbage()
+    end
+    local t = b:getTag()
+    assert(t.id == i and t.s == "priv_" .. tostring(i))
+end
+b:updateTag(b)
+collectgarbage()
+assert(b:getTag() == b)
+b:updateTag(nil)
+assert(b:getTag() == nil)
+
+-- Derived class: ownprivatefieldsstart > 0 fast path + Base method fallback on Derived instance
+assert(d:stepDerived(5) == 115) -- dx: 5->20, dy: 6->11, sum(15,19,23,27,31)=115
+d:setVec(vector.create(7, 8, 9))
+local dh, vsum, bsum = d:getDerivedInfo()
+assert(dh == 211 and vsum == 24 and bsum == 50)
+-- Base method on Derived hits fallback via luaR_isinstance and mutates Base's private fields without clobbering Derived's
+assert(d:stepBase(4) == 230) -- bx: 20->24, by: 30->38, sum(53,56,59,62)=230
+assert(d:callHelper(2) == 124)
+assert(d.pub == 10 and d.dpub == 40)
+local dh2, vsum2, bsum2 = d:getDerivedInfo()
+assert(dh2 == 211 and vsum2 == 24 and bsum2 == 62)
+
+-- Factory classes sharing same Proto: valid fast paths + cross-class illegal access rejection
+assert(a1:get() == 107 and b1:get() == 209)
+a1:set(17)
+b1:set(19)
+assert(a1:get() == 117 and b1:get() == 219)
+local ok1, err1 = pcall(BoxB.get, a1)
+assert(not ok1 and string.find(err1, "illegally access private field", 1, true) ~= nil)
+local ok2, err2 = pcall(BoxB.set, a1, 99)
+assert(not ok2 and string.find(err2, "different class", 1, true) ~= nil)
+
+-- Wrong receiver types fall back and throw exact errors
+local ok3 = pcall(Base.getBaseSum, nil)
+local ok4 = pcall(Base.getBaseSum, { _bx = 1, _by = 2 })
+local ok5 = pcall(Base.updateTag, 123, "x")
+assert(not ok3 and not ok4 and not ok5)
+
+-- Overflow class (fastslot == -1): falls back cleanly to VM path for reads, writes, private methods, GC
+assert(ov:bump(5) == 65)
+assert(ov:bump(10) == 75)
+for i = 1, 50 do
+    ov:setY({ k = i })
+    if i % 10 == 0 then
+        collectgarbage()
+    end
+    assert(ov:getY().k == i)
+end
+return 1
+)";
+
+
+    loadNanTagScript(L, "=NaNTagFastObjectPrivateFieldsSetup", fastSource, codegen);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    runNanTagScript(L, "=NaNTagFastObjectPrivateFieldsNative", testSource, codegen, 2, true, false, false);
 }
 
 #if LUA_VECTOR_DOUBLE == 1

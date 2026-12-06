@@ -8710,20 +8710,53 @@ end
         R"(
 ; function _helper($arg0) line 4
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0
-  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 0u
+; out regs: R1
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = LOAD_POINTER R0
+  %3 = GET_OBJECT_MEMBER_ADDR %2, 0i, %0
+  %4 = LOAD_TVALUE %3
+  STORE_TVALUE R1, %4
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
+; in regs: R1
   INTERRUPT 2u
   RETURN R1, 1i
 ; function set($arg0, $arg1) line 7
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0, R1
-  FALLBACK_SETPRIVATEFIELD 0u, R1, R0
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = LOAD_POINTER R0
+  %3 = GET_OBJECT_MEMBER_ADDR %2, 0i, %0
+  %4 = LOAD_TVALUE R1
+  STORE_TVALUE %3, %4
+  BARRIER_OBJ %2, R1, undef
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
   INTERRUPT 2u
   RETURN R0, 0i
 ; function get($arg0) line 10
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0
-  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 1u
+; out regs: R1, R2
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = GET_CLASS_PRIVATE_STATIC_ADDR %0, 0i
+  %3 = LOAD_TVALUE %2
+  %4 = LOAD_TVALUE R0, 0i, tobject
+  STORE_TVALUE R2, %4
+  STORE_TVALUE R1, %3
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
+; in regs: R1, R2
   INTERRUPT 2u
   SET_SAVEDPC 3u
   CALL R1, 1i, -1i
@@ -8731,6 +8764,42 @@ bb_bytecode_0:
   RETURN R1, -1i
 )"
     );
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "ClassPrivateFieldsLinearCSE")
+{
+    ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag debugLuauUserDefinedClassesRuntime{FFlag::DebugLuauUserDefinedClassesRuntime, true};
+
+    // Repeated private field accesses in a linearized block should CSE LOAD_UPVAL_CLASS, CHECK_OBJECT_CLASS, LOAD_POINTER, and GET_OBJECT_MEMBER_ADDR
+    std::string ir = getCodegenAssembly(R"(
+class Counter
+    private _x: number
+    private _y: number
+    function step(self)
+        self._x = self._x + self._y
+        return self._x
+    end
+end
+)");
+
+    // Linearized fast path in step() should keep only one LOAD_UPVAL_CLASS and one CHECK_OBJECT_CLASS in its main block
+    size_t stepPos = ir.find("; function step");
+    REQUIRE(stepPos != std::string::npos);
+    std::string stepIr = ir.substr(stepPos);
+    size_t firstLoad = stepIr.find("LOAD_UPVAL_CLASS");
+    REQUIRE(firstLoad != std::string::npos);
+    size_t firstCheck = stepIr.find("CHECK_OBJECT_CLASS");
+    REQUIRE(firstCheck != std::string::npos);
+    // In the linearized bb_bytecode_0 fast path (before the next block label), neither LOAD_UPVAL_CLASS nor CHECK_OBJECT_CLASS should repeat
+    size_t bbStart = stepIr.find("bb_bytecode_0:");
+    REQUIRE(bbStart != std::string::npos);
+    size_t nextBb = stepIr.find("\nbb_", bbStart + 14);
+    std::string entryBlock = stepIr.substr(bbStart, nextBb == std::string::npos ? std::string::npos : nextBb - bbStart);
+    CHECK(entryBlock.find("LOAD_UPVAL_CLASS") != std::string::npos);
+    CHECK(entryBlock.find("LOAD_UPVAL_CLASS", entryBlock.find("LOAD_UPVAL_CLASS") + 1) == std::string::npos);
+    CHECK(entryBlock.find("CHECK_OBJECT_CLASS") != std::string::npos);
+    CHECK(entryBlock.find("CHECK_OBJECT_CLASS", entryBlock.find("CHECK_OBJECT_CLASS") + 1) == std::string::npos);
 }
 
 TEST_CASE_FIXTURE(LoweringFixture, "RuntimeFeedbackCounters")

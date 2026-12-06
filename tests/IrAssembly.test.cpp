@@ -215,6 +215,14 @@ public:
     int tfunction = parseTagName("tfunction");
     int tuserdata = parseTagName("tuserdata");
     int tbuffer = parseTagName("tbuffer");
+    int tobject = parseTagName("tobject");
+
+    template<typename Fn>
+    void expectReject(Fn&& emitBad)
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+            lowerForTarget(target, emitBad, true);
+    }
 };
 
 TEST_SUITE_BEGIN("IrAssembly");
@@ -1540,6 +1548,152 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
     CHECK(a64ProtoSlice.find("ldrb") == std::string::npos);
 }
 
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFastObjectX64AndA64")
+{
+    auto emitFastObject = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp isObj = b.block(IrBlockKind::Internal);
+        IrOp done = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        // 1-instruction CHECK_FAST_OBJECT_SLOT (slot 3 -> 0xfffffffb) + GET_OBJECT_MEMBER_ADDR + BARRIER_OBJ
+        b.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, b.vmReg(0), b.constInt(3), b.vmExit(0));
+        IrOp objPtr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp memAddr = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, objPtr, b.constInt(3));
+        IrOp memVal = b.inst(IrCmd::LOAD_TVALUE, memAddr);
+#if LUA_VECTOR_DOUBLE == 1
+        b.inst(IrCmd::STORE_TVALUE, memAddr, memVal, b.constInt(0), objPtr, b.constInt(int(StoreOwnerKind::Object)));
+#else
+        b.inst(IrCmd::STORE_TVALUE, memAddr, memVal);
+#endif
+        b.inst(IrCmd::BARRIER_OBJ, objPtr, b.vmReg(1), b.undef());
+
+        // Generic LUA_TOBJECT checks
+        IrOp t2 = b.inst(IrCmd::LOAD_TAG, b.vmReg(2));
+        IrOp cmpObj = b.inst(IrCmd::CMP_TAG, t2, b.constTag(tobject), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(3), b.constTag(tboolean), cmpObj);
+        b.inst(IrCmd::JUMP_EQ_TAG, t2, b.constTag(tobject), isObj, done);
+
+        b.beginBlock(isObj);
+        b.loadAndCheckTag(b.vmReg(2), tobject, b.vmExit(1));
+        b.inst(IrCmd::JUMP, done);
+
+        b.beginBlock(done);
+        b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(1));
+    };
+
+    checkTargets(emitFastObject, {"FFFFFFFBh", "FFFFFFF8h"}, {"FFFFFFFBh", "FFFFFFF8h"}, {"#5", "#8"});
+
+    // verifyTValueSafety must reject out-of-range CHECK_FAST_OBJECT_SLOT (>= 8) and negative GET_OBJECT_MEMBER_ADDR offset
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FAST_OBJECT_SLOT, b.vmReg(0), b.constInt(8), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp p = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp a = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, p, b.constInt(-1));
+            IrOp v = b.inst(IrCmd::LOAD_TVALUE, a);
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagPrivateFieldCodeGenX64AndA64")
+{
+    auto emitAll = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        b.beginBlock(entry);
+
+        // 1. Load LuauClass* from closure upvalue and guard receiver against cls->fasttag
+        IrOp cls = b.inst(IrCmd::LOAD_UPVAL_CLASS, b.vmUpvalue(0), b.vmExit(0));
+        b.inst(IrCmd::CHECK_OBJECT_CLASS, b.vmReg(0), cls, b.vmExit(1));
+
+        // 2. Private instance field read (offset 0) & write (offset 2, exercises ownprivatefieldsstart + imm offset)
+        IrOp obj = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp privAddr0 = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, b.constInt(0), cls);
+        IrOp privVal0 = b.inst(IrCmd::LOAD_TVALUE, privAddr0);
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), privVal0);
+
+        IrOp privAddr2 = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, b.constInt(2), cls);
+        IrOp writeVal = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(2));
+#if LUA_VECTOR_DOUBLE == 1
+        b.inst(IrCmd::STORE_TVALUE, privAddr2, writeVal, b.constInt(0), obj, b.constInt(int(StoreOwnerKind::Object)));
+#else
+        b.inst(IrCmd::STORE_TVALUE, privAddr2, writeVal);
+#endif
+        b.inst(IrCmd::BARRIER_OBJ, obj, b.vmReg(2), b.undef());
+
+        // 3. Private static member lookup (offset 0 and offset 1)
+        IrOp staticAddr0 = b.inst(IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR, cls, b.constInt(0));
+        IrOp staticVal0 = b.inst(IrCmd::LOAD_TVALUE, staticAddr0);
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(3), staticVal0);
+
+        IrOp staticAddr1 = b.inst(IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR, cls, b.constInt(1));
+        IrOp staticVal1 = b.inst(IrCmd::LOAD_TVALUE, staticAddr1);
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(4), staticVal1);
+
+        b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(4));
+    };
+
+    checkTargets(emitAll, {"FFFFFFCFh", "shl", "cmp", "20h"}, {"FFFFFFCFh", "shl", "cmp", "20h"}, {"#49", "UXTW #4", "cmp", "ldr"});
+
+    // verifyTValueSafety negative checks for LOAD_UPVAL_CLASS, CHECK_OBJECT_CLASS, GET_OBJECT_MEMBER_ADDR (3-op), GET_CLASS_PRIVATE_STATIC_ADDR
+
+    // LOAD_UPVAL_CLASS with non-VmUpvalue OP_A
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp cls = b.inst(IrCmd::LOAD_UPVAL_CLASS, b.vmReg(0), b.vmExit(0));
+            b.inst(IrCmd::CHECK_OBJECT_CLASS, b.vmReg(0), cls, b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // CHECK_OBJECT_CLASS with non-Inst OP_B
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_OBJECT_CLASS, b.vmReg(0), b.constInt(0), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // GET_OBJECT_MEMBER_ADDR with non-Inst OP_C
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp p = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp a = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, p, b.constInt(0), b.constInt(1));
+            IrOp v = b.inst(IrCmd::LOAD_TVALUE, a);
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // GET_CLASS_PRIVATE_STATIC_ADDR with negative offset
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp cls = b.inst(IrCmd::LOAD_UPVAL_CLASS, b.vmUpvalue(0), b.vmExit(0));
+            IrOp a = b.inst(IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR, cls, b.constInt(-1));
+            IrOp v = b.inst(IrCmd::LOAD_TVALUE, a);
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+}
+
 #if LUA_VECTOR_DOUBLE == 1
 TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesColdStubsAndVerifier")
 {
@@ -1586,6 +1740,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesColdStubsAndVerifier")
                 b.beginBlock(b.block(IrBlockKind::Internal));
                 IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
                 IrOp cl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+                IrOp obj = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
                 IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(3));
 
                 // Stack polymorphic store
@@ -1606,6 +1761,9 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesColdStubsAndVerifier")
                 // Closure store
                 IrOp upAddr = b.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, cl, b.vmUpvalue(0));
                 b.inst(IrCmd::STORE_TVALUE, upAddr, val, b.constInt(0), cl, b.constInt(int(StoreOwnerKind::Closure)));
+                // Object store
+                IrOp memAddr = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, b.constInt(0));
+                b.inst(IrCmd::STORE_TVALUE, memAddr, val, b.constInt(0), obj, b.constInt(int(StoreOwnerKind::Object)));
                 // SET_UPVALUE
                 b.inst(IrCmd::SET_UPVALUE, b.vmUpvalue(0), val, b.undef());
 
