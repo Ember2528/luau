@@ -99,6 +99,136 @@ static LUAU_FORCEINLINE int veccomponent(const char* name)
 #define VM_PATCH_AUX(pc, slot) *const_cast<Instruction*>(pc) = uint32_t(slot)
 #define VM_PATCH_AUX_SLOT(pc, k, slot) *const_cast<Instruction*>(pc) = ((k) | (uint32_t(slot) << 16))
 
+#if LUA_VECTOR_DOUBLE == 1
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2s(lua_State* L, TValue* obj1, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        setobj2s_novec(L, obj1, obj2);
+    }
+    else
+    {
+        setobj2s(L, obj1, obj2);
+    }
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2tablearr(lua_State* L, LuaTable* t, int idx, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        LUAU_ASSERT(!ttisvector(obj2));
+        t->array[idx] = *obj2;
+        checkliveness(L->global, &t->array[idx]);
+    }
+    else
+    {
+        setobj2tablearr(L, t, idx, obj2);
+    }
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2tablenode(lua_State* L, LuaTable* t, TValue* obj1, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        setobj(L, obj1, obj2);
+    }
+    else
+    {
+        setobj2tablenode(L, t, obj1, obj2);
+    }
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2upval(lua_State* L, UpVal* uv, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        setobj(L, uv->v, obj2);
+    }
+    else
+    {
+        setobj2upval(L, uv, obj2);
+    }
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2closure(lua_State* L, Closure* cl, TValue* obj1, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        setobj(L, obj1, obj2);
+    }
+    else
+    {
+        setobj2closure(L, cl, obj1, obj2);
+    }
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2object(lua_State* L, LuauObject* obj, TValue* obj1, const TValue* obj2)
+{
+    if (!HasDoubleVectors)
+    {
+        setobj(L, obj1, obj2);
+    }
+    else
+    {
+        setobj2object(L, obj, obj1, obj2);
+    }
+}
+
+#define VM_CHECK_DOUBLE_VEC_LATCH() \
+    do \
+    { \
+        if (!HasDoubleVectors && LUAU_UNLIKELY(L->global->hasdoublevectors)) \
+            goto switchtovec; \
+    } while (0)
+#else
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2s(lua_State* L, TValue* obj1, const TValue* obj2)
+{
+    setobj2s(L, obj1, obj2);
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2tablearr(lua_State* L, LuaTable* t, int idx, const TValue* obj2)
+{
+    setobj2tablearr(L, t, idx, obj2);
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2tablenode(lua_State* L, LuaTable* t, TValue* obj1, const TValue* obj2)
+{
+    setobj2tablenode(L, t, obj1, obj2);
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2upval(lua_State* L, UpVal* uv, const TValue* obj2)
+{
+    setobj2upval(L, uv, obj2);
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2closure(lua_State* L, Closure* cl, TValue* obj1, const TValue* obj2)
+{
+    setobj2closure(L, cl, obj1, obj2);
+}
+
+template<bool HasDoubleVectors>
+static LUAU_FORCEINLINE void vm_setobj2object(lua_State* L, LuauObject* obj, TValue* obj1, const TValue* obj2)
+{
+    setobj2object(L, obj, obj1, obj2);
+}
+
+#define VM_CHECK_DOUBLE_VEC_LATCH() \
+    do \
+    { \
+    } while (0)
+#endif
+
 #define VM_INTERRUPT() \
     { \
         void (*interrupt)(lua_State*, int) = L->global->cb.interrupt; \
@@ -110,6 +240,7 @@ static LUAU_FORCEINLINE int veccomponent(const char* name)
                 L->ci->savedpc--; \
                 goto exit; \
             } \
+            VM_CHECK_DOUBLE_VEC_LATCH(); \
         } \
     }
 
@@ -259,8 +390,8 @@ static void luau_addexeccount(Proto* p, double count)
     }
 }
 
-template<bool SingleStep>
-static void luau_execute(lua_State* L)
+template<bool SingleStep, bool HasDoubleVectors>
+static void luau_execute_impl(lua_State* L, bool enternative, int initialop = -1)
 {
 #if VM_USE_CGOTO
     static const void* kDispatchTable[256] = {VM_DISPATCH_TABLE()};
@@ -296,10 +427,11 @@ static void luau_execute(lua_State* L)
     LUAU_ASSERT(isLua(L->ci));
     LUAU_ASSERT(L->isactive);
     LUAU_ASSERT(!isblack(obj2gco(L))); // we don't use luaC_threadbarrier because active threads never turn black
+    (void)enternative;
 
 #if VM_HAS_NATIVE
 #if !(defined(_MSC_VER) && _MSC_VER < 1930)
-    if ((L->ci->flags & LUA_CALLINFO_NATIVE) && !SingleStep)
+    if (enternative && (L->ci->flags & LUA_CALLINFO_NATIVE) && !SingleStep)
     {
         Proto* p = L->ci->p;
         LUAU_ASSERT(p->execdata);
@@ -312,6 +444,14 @@ static void luau_execute(lua_State* L)
 reentry:
 #endif
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (!HasDoubleVectors && LUAU_UNLIKELY(L->global->hasdoublevectors))
+    {
+        luau_execute_impl<SingleStep, true>(L, false);
+        return;
+    }
+#endif
+
     LUAU_ASSERT(isLua(L->ci));
     LUAU_ASSERT(L->ci->p != nullptr);
 
@@ -319,6 +459,11 @@ reentry:
     cl = clvalue(L->ci->func);
     base = L->base;
     k = L->ci->p->k;
+
+    if (LUAU_UNLIKELY(initialop >= 0))
+    {
+        VM_CONTINUE(uint8_t(initialop));
+    }
 
     VM_NEXT(); // starts the interpreter "loop"
 
@@ -396,7 +541,7 @@ reentry:
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
                 TValue* kv = VM_KV(LUAU_INSN_D(insn));
 
-                setobj2s(L, ra, kv);
+                vm_setobj2s<HasDoubleVectors>(L, ra, kv);
                 VM_NEXT();
             }
 
@@ -406,7 +551,7 @@ reentry:
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
 
-                setobj2s(L, ra, rb);
+                vm_setobj2s<HasDoubleVectors>(L, ra, rb);
                 VM_NEXT();
             }
 
@@ -425,7 +570,15 @@ reentry:
 
                 if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv)) && !ttisnil(gval(n)))
                 {
-                    setobj2s(L, ra, gval(n));
+#if LUA_VECTOR_DOUBLE == 1
+                    if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(n))))
+                    {
+                        L->global->hasdoublevectors = 1;
+                        pc -= 2;
+                        goto switchtovec;
+                    }
+#endif
+                    vm_setobj2s<HasDoubleVectors>(L, ra, gval(n));
                     VM_NEXT();
                 }
                 else
@@ -437,6 +590,7 @@ reentry:
                     VM_PROTECT(luaV_gettable(L, &g, kv, ra));
                     // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                     VM_PATCH_C(pc - 2, L->cachedslot);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -456,7 +610,7 @@ reentry:
 
                 if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                 {
-                    setobj2tablenode(L, h, gval(n), ra);
+                    vm_setobj2tablenode<HasDoubleVectors>(L, h, gval(n), ra);
                     luaC_barriert(L, h, ra);
                     VM_NEXT();
                 }
@@ -469,6 +623,7 @@ reentry:
                     VM_PROTECT(luaV_settable(L, &g, kv, ra));
                     // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                     VM_PATCH_C(pc - 2, L->cachedslot);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -480,7 +635,7 @@ reentry:
                 TValue* ur = VM_UV(LUAU_INSN_B(insn));
                 TValue* v = ttisupval(ur) ? upvalue(ur)->v : ur;
 
-                setobj2s(L, ra, v);
+                vm_setobj2s<HasDoubleVectors>(L, ra, v);
                 VM_NEXT();
             }
 
@@ -491,7 +646,7 @@ reentry:
                 TValue* ur = VM_UV(LUAU_INSN_B(insn));
                 UpVal* uv = upvalue(ur);
 
-                setobj2upval(L, uv, ra);
+                vm_setobj2upval<HasDoubleVectors>(L, uv, ra);
                 luaC_barrier(L, uv, ra);
                 VM_NEXT();
             }
@@ -515,7 +670,7 @@ reentry:
                 // fast-path: import resolution was successful and closure environment is "safe" for import
                 if (!ttisnil(kv) && cl->env->safeenv)
                 {
-                    setobj2s(L, ra, kv);
+                    vm_setobj2s<HasDoubleVectors>(L, ra, kv);
                     pc++; // skip over AUX
                     VM_NEXT();
                 }
@@ -524,6 +679,7 @@ reentry:
                     uint32_t aux = *pc++;
 
                     VM_PROTECT(luaV_getimport(L, cl->env, k, ra, aux, /* propagatenil= */ false));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -548,7 +704,15 @@ reentry:
                     // fast-path: value is in expected slot
                     if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
                     {
-                        setobj2s(L, ra, gval(n));
+#if LUA_VECTOR_DOUBLE == 1
+                        if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(n))))
+                        {
+                            L->global->hasdoublevectors = 1;
+                            pc -= 2;
+                            goto switchtovec;
+                        }
+#endif
+                        vm_setobj2s<HasDoubleVectors>(L, ra, gval(n));
                         VM_NEXT();
                     }
                     else if (!h->metatable)
@@ -563,7 +727,15 @@ reentry:
                             VM_PATCH_C(pc - 2, cachedslot);
                         }
 
-                        setobj2s(L, ra, res);
+#if LUA_VECTOR_DOUBLE == 1
+                        if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(res)))
+                        {
+                            L->global->hasdoublevectors = 1;
+                            pc -= 2;
+                            goto switchtovec;
+                        }
+#endif
+                        vm_setobj2s<HasDoubleVectors>(L, ra, res);
                         VM_NEXT();
                     }
                     else
@@ -573,6 +745,7 @@ reentry:
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -595,14 +768,15 @@ reentry:
                         {
                             LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                             StkId top = L->top;
-                            setobj2s(L, top + 0, fn);
-                            setobj2s(L, top + 1, rb);
-                            setobj2s(L, top + 2, kv);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                             L->top = top + 3;
 
                             L->cachedslot = LUAU_INSN_C(insn);
                             VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
                             VM_PATCH_C(pc - 2, L->cachedslot);
+                            VM_CHECK_DOUBLE_VEC_LATCH();
                             VM_NEXT();
                         }
                     }
@@ -627,6 +801,7 @@ reentry:
                             {
                                 lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(gval(n)));
                                 fn(uvalue(rb)->data, resultarg);
+                                VM_CHECK_DOUBLE_VEC_LATCH();
                                 VM_NEXT();
                             }
 
@@ -637,6 +812,7 @@ reentry:
                                 VM_PATCH_C(pc - 2, gval2slot(dispatch, fptr));
                                 lua_UserdataDirectFieldGet fn = reinterpret_cast<lua_UserdataDirectFieldGet>(pvalue(fptr));
                                 fn(uvalue(rb)->data, resultarg);
+                                VM_CHECK_DOUBLE_VEC_LATCH();
                                 VM_NEXT();
                             }
                         }
@@ -660,6 +836,7 @@ reentry:
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
 #if LUA_VECTOR_DOUBLE == 1
@@ -680,15 +857,16 @@ reentry:
                             // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                             LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                             StkId top = L->top;
-                            setobj2s(L, top + 0, fn);
-                            setobj2s(L, top + 1, rb);
-                            setobj2s(L, top + 2, kv);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                             L->top = top + 3;
 
                             L->cachedslot = LUAU_INSN_C(insn);
                             VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
                             // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                             VM_PATCH_C(pc - 2, L->cachedslot);
+                            VM_CHECK_DOUBLE_VEC_LATCH();
                             VM_NEXT();
                         }
 
@@ -703,7 +881,7 @@ reentry:
                         LuauObject* inst = objectvalue(rb);
                         if (LUAU_LIKELY(slot < luaR_offsettomemberlength(inst->lclass) && tsvalue(kv) == inst->lclass->offsettomember[slot]))
                         {
-                            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, slot));
+                            vm_setobj2s<HasDoubleVectors>(L, ra, luaR_lookupmemberatoffset(inst, slot));
                             VM_NEXT();
                         }
                         // slow-er path: the slot mismatched so we fall back to looking up the offset from the string.
@@ -713,7 +891,7 @@ reentry:
                             if (ttisnil(offset))
                                 luaG_missingmembererror(L, rb, kv);
                             const uint32_t offsetnum = uint32_t(nvalue(offset));
-                            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
+                            vm_setobj2s<HasDoubleVectors>(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
                             VM_PATCH_C(pc - 2, offsetnum);
                             VM_NEXT();
                         }
@@ -724,6 +902,7 @@ reentry:
 
                 // slow-path, may invoke Lua calls via __index metamethod
                 VM_PROTECT(luaV_gettable(L, rb, kv, ra));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -747,7 +926,7 @@ reentry:
                     // fast-path: value is in expected slot
                     if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                     {
-                        setobj2tablenode(L, h, gval(n), ra);
+                        vm_setobj2tablenode<HasDoubleVectors>(L, h, gval(n), ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -759,7 +938,7 @@ reentry:
                         int cachedslot = gval2slot(h, res);
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, cachedslot);
-                        setobj2tablenode(L, h, res, ra);
+                        vm_setobj2tablenode<HasDoubleVectors>(L, h, res, ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -770,6 +949,7 @@ reentry:
                         VM_PROTECT(luaV_settable(L, rb, kv, ra));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -782,22 +962,24 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
-                        setobj2s(L, top + 3, ra);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 3, ra);
                         L->top = top + 4;
 
                         L->cachedslot = LUAU_INSN_C(insn);
                         VM_PROTECT(luaV_callTM(L, 3, -1));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke Lua calls via __newindex metamethod
                         VM_PROTECT(luaV_settable(L, rb, kv, ra));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -823,14 +1005,14 @@ reentry:
                         // index has to be an exact integer and in-bounds for the array portion
                         if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && double(index) == indexd))
                         {
-                            setobj2s(L, ra, &h->array[unsigned(index - 1)]);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, &h->array[unsigned(index - 1)]);
                             VM_NEXT();
                         }
                     }
                     else if (ttisvector(rc) && !h->metatable)
                     {
                         const TValue* res = luaH_getvectorinline(h, vvalue(rc));
-                        setobj2s(L, ra, res);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, res);
                         VM_NEXT();
                     }
 
@@ -839,6 +1021,7 @@ reentry:
 
                 // slow-path: handles out of bounds array lookups, non-integer numeric keys, non-array table lookup, __index MT calls
                 VM_PROTECT(luaV_gettable(L, rb, rc, ra));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -860,7 +1043,7 @@ reentry:
                     // index has to be an exact integer and in-bounds for the array portion
                     if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && !h->readonly && double(index) == indexd))
                     {
-                        setobj2tablearr(L, h, int(unsigned(index - 1)), ra);
+                        vm_setobj2tablearr<HasDoubleVectors>(L, h, int(unsigned(index - 1)), ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -870,6 +1053,7 @@ reentry:
 
                 // slow-path: handles out of bounds array assignments, non-integer numeric keys, non-array table access, __newindex MT calls
                 VM_PROTECT(luaV_settable(L, rb, rc, ra));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -887,7 +1071,7 @@ reentry:
 
                     if (LUAU_LIKELY(unsigned(c) < unsigned(h->sizearray) && !h->metatable))
                     {
-                        setobj2s(L, ra, &h->array[c]);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, &h->array[c]);
                         VM_NEXT();
                     }
 
@@ -898,6 +1082,7 @@ reentry:
                 TValue n;
                 setnvalue(&n, c + 1);
                 VM_PROTECT(luaV_gettable(L, rb, &n, ra));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -915,7 +1100,7 @@ reentry:
 
                     if (LUAU_LIKELY(unsigned(c) < unsigned(h->sizearray) && !h->metatable && !h->readonly))
                     {
-                        setobj2tablearr(L, h, c, ra);
+                        vm_setobj2tablearr<HasDoubleVectors>(L, h, c, ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -927,6 +1112,7 @@ reentry:
                 TValue n;
                 setnvalue(&n, c + 1);
                 VM_PROTECT(luaV_settable(L, rb, &n, ra));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -952,7 +1138,7 @@ reentry:
                     switch (LUAU_INSN_A(uinsn))
                     {
                     case LCT_VAL:
-                        setobj2closure(L, ncl, &ncl->l.uprefs[ui], VM_REG(LUAU_INSN_B(uinsn)));
+                        vm_setobj2closure<HasDoubleVectors>(L, ncl, &ncl->l.uprefs[ui], VM_REG(LUAU_INSN_B(uinsn)));
                         break;
 
                     case LCT_REF:
@@ -960,7 +1146,7 @@ reentry:
                         break;
 
                     case LCT_UPVAL:
-                        setobj2closure(L, ncl, &ncl->l.uprefs[ui], VM_UV(LUAU_INSN_B(uinsn)));
+                        vm_setobj2closure<HasDoubleVectors>(L, ncl, &ncl->l.uprefs[ui], VM_UV(LUAU_INSN_B(uinsn)));
                         break;
 
                     default:
@@ -970,6 +1156,7 @@ reentry:
                 }
 
                 VM_PROTECT(luaC_checkGC(L));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -995,23 +1182,39 @@ reentry:
                     // fast-path: key is in the table in expected slot
                     if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)))
                     {
+#if LUA_VECTOR_DOUBLE == 1
+                        if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(n))))
+                        {
+                            L->global->hasdoublevectors = 1;
+                            pc -= 2;
+                            goto switchtovec;
+                        }
+#endif
                         // note: order of copies allows rb to alias ra+1 or ra
-                        setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, gval(n));
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, gval(n));
                     }
                     // fast-path: key is absent from the base, table has an __index table, and it has the result in the expected slot
                     else if (gnext(n) == 0 && (mt = fasttm(L, hvalue(rb)->metatable, TM_INDEX)) && ttistable(mt) &&
                              (mtn = &hvalue(mt)->node[LUAU_INSN_C(insn) & hvalue(mt)->nodemask8]) && ttisstring(gkey(mtn)) &&
                              tsvalue(gkey(mtn)) == tsvalue(kv) && !ttisnil(gval(mtn)))
                     {
+#if LUA_VECTOR_DOUBLE == 1
+                        if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(mtn))))
+                        {
+                            L->global->hasdoublevectors = 1;
+                            pc -= 2;
+                            goto switchtovec;
+                        }
+#endif
                         // note: order of copies allows rb to alias ra+1 or ra
-                        setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, gval(mtn));
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, gval(mtn));
                     }
                     else
                     {
                         // slow-path: handles full table lookup
-                        setobj2s(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
                         L->cachedslot = LUAU_INSN_C(insn);
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
@@ -1020,6 +1223,7 @@ reentry:
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))
                             luaG_methoderror(L, ra + 1, tsvalue(kv));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                     }
                 }
                 else
@@ -1030,9 +1234,17 @@ reentry:
                     // fast-path: metatable with __namecall
                     if (const TValue* fn = fasttm(L, mt, TM_NAMECALL))
                     {
+#if LUA_VECTOR_DOUBLE == 1
+                        if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(fn)))
+                        {
+                            L->global->hasdoublevectors = 1;
+                            pc -= 2;
+                            goto switchtovec;
+                        }
+#endif
                         // note: order of copies allows rb to alias ra+1 or ra
-                        setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, fn);
 
                         L->namecall = tsvalue(kv);
                     }
@@ -1045,14 +1257,22 @@ reentry:
                         // fast-path: metatable with __index that has method in expected slot
                         if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
                         {
+#if LUA_VECTOR_DOUBLE == 1
+                            if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(n))))
+                            {
+                                L->global->hasdoublevectors = 1;
+                                pc -= 2;
+                                goto switchtovec;
+                            }
+#endif
                             // note: order of copies allows rb to alias ra+1 or ra
-                            setobj2s(L, ra + 1, rb);
-                            setobj2s(L, ra, gval(n));
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, gval(n));
                         }
                         else
                         {
                             // slow-path: handles slot mismatch
-                            setobj2s(L, ra + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
                             L->cachedslot = slot;
                             VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                             // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
@@ -1061,6 +1281,7 @@ reentry:
                             ra = VM_REG(LUAU_INSN_A(insn));
                             if (ttisnil(ra))
                                 luaG_methoderror(L, ra + 1, tsvalue(kv));
+                            VM_CHECK_DOUBLE_VEC_LATCH();
                         }
                     }
                     else if (LUAU_UNLIKELY(FFlag::DebugLuauUserDefinedClassesRuntime && ttisobject(rb)))
@@ -1070,8 +1291,8 @@ reentry:
                         if (slot < luaR_offsettomemberlength(inst->lclass) && tsvalue(kv) == inst->lclass->offsettomember[slot])
                         {
                             // note: order of copies allows rb to alias ra+1 or ra
-                            setobj2s(L, ra + 1, rb);
-                            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, slot));
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, luaR_lookupmemberatoffset(inst, slot));
                         }
                         // slow-er path: try to fetch the field manually.
                         else
@@ -1080,20 +1301,21 @@ reentry:
                             if (ttisnil(offset))
                                 luaG_missingmembererror(L, rb, kv);
                             const uint32_t offsetnum = uint32_t(nvalue(offset));
-                            setobj2s(L, ra + 1, rb);
-                            setobj2s(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, luaR_lookupmemberatoffset(inst, offsetnum));
                             VM_PATCH_C(pc - 2, offsetnum);
                         }
                     }
                     else
                     {
                         // slow-path: handles non-table __index
-                        setobj2s(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         // recompute ra since stack might have been reallocated
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))
                             luaG_methoderror(L, ra + 1, tsvalue(kv));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                     }
                 }
 
@@ -1211,6 +1433,7 @@ reentry:
                     L->top = (nresults == LUA_MULTRET) ? res : cip->top;
 
                     base = L->base; // stack may have been reallocated, so we need to refresh base ptr
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1339,6 +1562,7 @@ reentry:
                     L->top = (nresults == LUA_MULTRET) ? res : cip->top;
 
                     base = L->base; // stack may have been reallocated, so we need to refresh base ptr
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1366,7 +1590,7 @@ reentry:
                 // note: in MULTRET context nresults starts as -1 so i != 0 condition never activates intentionally
                 int i;
 #if LUA_VECTOR_DOUBLE == 1
-                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                if (!HasDoubleVectors || LUAU_LIKELY(L->stacklanes == nullptr))
                 {
                     for (i = nresults; i != 0 && vali < valend; i--)
                         setobj2s_novec(L, res++, vali++);
@@ -1529,15 +1753,16 @@ reentry:
                                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                                 LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                                 StkId top = L->top;
-                                setobj2s(L, top + 0, fn);
-                                setobj2s(L, top + 1, ra);
-                                setobj2s(L, top + 2, rb);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 1, ra);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 2, rb);
                                 int res = int(top - base);
                                 L->top = top + 3;
 
                                 VM_PROTECT(luaV_callTM(L, 2, res));
                                 pc += !l_isfalse(&base[res]) ? LUAU_INSN_D(insn) : 1;
                                 VM_ASSERT_PC(pc);
+                                VM_CHECK_DOUBLE_VEC_LATCH();
                                 VM_NEXT();
                             }
                         }
@@ -1569,6 +1794,7 @@ reentry:
 
                     pc += (res == 1) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
                 else
@@ -1653,15 +1879,16 @@ reentry:
                                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                                 LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                                 StkId top = L->top;
-                                setobj2s(L, top + 0, fn);
-                                setobj2s(L, top + 1, ra);
-                                setobj2s(L, top + 2, rb);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 1, ra);
+                                vm_setobj2s<HasDoubleVectors>(L, top + 2, rb);
                                 int res = int(top - base);
                                 L->top = top + 3;
 
                                 VM_PROTECT(luaV_callTM(L, 2, res));
                                 pc += l_isfalse(&base[res]) ? LUAU_INSN_D(insn) : 1;
                                 VM_ASSERT_PC(pc);
+                                VM_CHECK_DOUBLE_VEC_LATCH();
                                 VM_NEXT();
                             }
                         }
@@ -1693,6 +1920,7 @@ reentry:
 
                     pc += (res == 0) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
                 else
@@ -1732,6 +1960,7 @@ reentry:
 
                     pc += (res == 1) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1765,6 +1994,7 @@ reentry:
 
                     pc += (res == 0) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1798,6 +2028,7 @@ reentry:
 
                     pc += (res == 1) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1831,6 +2062,7 @@ reentry:
 
                     pc += (res == 0) ? LUAU_INSN_D(insn) : 1;
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -1864,18 +2096,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, rc);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, rc);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_ADD>(L, ra, rb, rc));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -1910,18 +2144,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, rc);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, rc);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_SUB>(L, ra, rb, rc));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -1971,18 +2207,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, rc);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, rc);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_MUL>(L, ra, rb, rc));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2032,18 +2270,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, rc);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, rc);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_DIV>(L, ra, rb, rc));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2079,18 +2319,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, rc);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, rc);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_IDIV>(L, ra, rb, rc));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2115,6 +2357,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_MOD>(L, ra, rb, rc));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2136,6 +2379,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_POW>(L, ra, rb, rc));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2157,6 +2401,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_ADD>(L, ra, rb, kv));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2178,6 +2423,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_SUB>(L, ra, rb, kv));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2211,18 +2457,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_MUL>(L, ra, rb, kv));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2257,18 +2505,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_DIV>(L, ra, rb, kv));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2303,18 +2553,20 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                         L->top = top + 3;
 
                         VM_PROTECT(luaV_callTM(L, 2, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_IDIV>(L, ra, rb, kv));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2339,6 +2591,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_MOD>(L, ra, rb, kv));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2366,6 +2619,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_POW>(L, ra, rb, kv));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2377,7 +2631,7 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 VM_CASE_STKID rc = VM_REG(LUAU_INSN_C(insn));
 
-                setobj2s(L, ra, l_isfalse(rb) ? rb : rc);
+                vm_setobj2s<HasDoubleVectors>(L, ra, l_isfalse(rb) ? rb : rc);
                 VM_NEXT();
             }
 
@@ -2388,7 +2642,7 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 VM_CASE_STKID rc = VM_REG(LUAU_INSN_C(insn));
 
-                setobj2s(L, ra, l_isfalse(rb) ? rc : rb);
+                vm_setobj2s<HasDoubleVectors>(L, ra, l_isfalse(rb) ? rc : rb);
                 VM_NEXT();
             }
 
@@ -2399,7 +2653,7 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 TValue* kv = VM_KV(LUAU_INSN_C(insn));
 
-                setobj2s(L, ra, l_isfalse(rb) ? rb : kv);
+                vm_setobj2s<HasDoubleVectors>(L, ra, l_isfalse(rb) ? rb : kv);
                 VM_NEXT();
             }
 
@@ -2410,7 +2664,7 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 TValue* kv = VM_KV(LUAU_INSN_C(insn));
 
-                setobj2s(L, ra, l_isfalse(rb) ? kv : rb);
+                vm_setobj2s<HasDoubleVectors>(L, ra, l_isfalse(rb) ? kv : rb);
                 VM_NEXT();
             }
 
@@ -2427,6 +2681,7 @@ reentry:
 
                 setobj2s(L, ra, base + b);
                 VM_PROTECT(luaC_checkGC(L));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -2468,17 +2723,19 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 2 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, fn);
-                        setobj2s(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, fn);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
                         L->top = top + 2;
 
                         VM_PROTECT(luaV_callTM(L, 1, LUAU_INSN_A(insn)));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_doarithimpl<TM_UNM>(L, ra, rb, rb));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2504,6 +2761,7 @@ reentry:
                     {
                         // slow-path, may invoke C/Lua via metamethods
                         VM_PROTECT(luaV_dolen(L, ra, rb));
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -2518,6 +2776,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_dolen(L, ra, rb));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2533,6 +2792,7 @@ reentry:
 
                 sethvalue(L, ra, luaH_new(L, aux, b == 0 ? 0 : (1 << (b - 1))));
                 VM_PROTECT(luaC_checkGC(L));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -2546,6 +2806,7 @@ reentry:
 
                 sethvalue(L, ra, luaH_clone(L, hvalue(kv)));
                 VM_PROTECT(luaC_checkGC(L));
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -2580,7 +2841,7 @@ reentry:
                 TValue* array = h->array;
 
 #if LUA_VECTOR_DOUBLE == 1
-                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                if (!HasDoubleVectors || LUAU_LIKELY(L->stacklanes == nullptr))
                 {
                     for (int i = 0; i < c; ++i)
                         setobj(L, &array[index + i - 1], rb + i);
@@ -2689,8 +2950,8 @@ reentry:
 
                         if (fn)
                         {
-                            setobj2s(L, ra + 1, ra);
-                            setobj2s(L, ra, fn);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, ra);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, fn);
 
                             L->top = ra + 2; // func + self arg
                             LUAU_ASSERT(L->top <= L->stack_last);
@@ -2719,7 +2980,7 @@ reentry:
                                 luau_addexeccount(L->ci->p, hvalue(ra)->sizearray + sizenode(hvalue(ra)));
 
                             // set up registers for builtin iteration
-                            setobj2s(L, ra + 1, ra);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, ra);
                             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(0)), LU_TAG_ITERATOR);
                             setnilvalue(ra);
                         }
@@ -2743,8 +3004,8 @@ reentry:
 
                         if (const TValue* fn = fasttm(L, mt, TM_ITER))
                         {
-                            setobj2s(L, ra + 1, ra);
-                            setobj2s(L, ra, fn);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, ra);
+                            vm_setobj2s<HasDoubleVectors>(L, ra, fn);
 
                             L->top = ra + 2; // func + self arg
                             LUAU_ASSERT(L->top <= L->stack_last);
@@ -2773,7 +3034,7 @@ reentry:
                                 luau_addexeccount(L->ci->p, hvalue(ra)->sizearray + sizenode(hvalue(ra)));
 
                             // set up registers for builtin iteration
-                            setobj2s(L, ra + 1, ra);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, ra);
                             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(0)), LU_TAG_ITERATOR);
                             setnilvalue(ra);
                         }
@@ -2787,6 +3048,7 @@ reentry:
 
                 pc += LUAU_INSN_D(insn);
                 VM_ASSERT_PC(pc);
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -2830,7 +3092,7 @@ reentry:
                         {
                             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
                             setnvalue(ra + 3, double(index + 1));
-                            setobj2s(L, ra + 4, e);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 4, e);
 
                             pc += LUAU_INSN_D(insn);
                             VM_ASSERT_PC(pc);
@@ -2849,9 +3111,17 @@ reentry:
 
                         if (!ttisnil(gval(n)))
                         {
+#if LUA_VECTOR_DOUBLE == 1
+                            if (!HasDoubleVectors && LUAU_UNLIKELY(ttisvector(gval(n))))
+                            {
+                                L->global->hasdoublevectors = 1;
+                                pc -= 1;
+                                goto switchtovec;
+                            }
+#endif
                             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
                             getnodekey(L, ra + 3, n);
-                            setobj2s(L, ra + 4, gval(n));
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 4, gval(n));
 
                             pc += LUAU_INSN_D(insn);
                             VM_ASSERT_PC(pc);
@@ -2871,9 +3141,9 @@ reentry:
                         L->ci->p->execcount++;
 
                     // note: it's safe to push arguments past top for complicated reasons (see top of the file)
-                    setobj2s(L, ra + 3 + 2, ra + 2);
-                    setobj2s(L, ra + 3 + 1, ra + 1);
-                    setobj2s(L, ra + 3, ra);
+                    vm_setobj2s<HasDoubleVectors>(L, ra + 3 + 2, ra + 2);
+                    vm_setobj2s<HasDoubleVectors>(L, ra + 3 + 1, ra + 1);
+                    vm_setobj2s<HasDoubleVectors>(L, ra + 3, ra);
 
                     L->top = ra + 3 + 3; // func + 2 args (state and index)
                     LUAU_ASSERT(L->top <= L->stack_last);
@@ -2895,6 +3165,7 @@ reentry:
                     // note that we need to increment pc by 1 to exit the loop since we need to skip over aux
                     pc += ttisnil(ra + 3) ? 1 : LUAU_INSN_D(insn);
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -2964,6 +3235,13 @@ reentry:
                     VM_PROTECT(luaV_buildlazyproto(L, p));
 
                     L->ci->savedpc = p->code;
+#if LUA_VECTOR_DOUBLE == 1
+                    if (!HasDoubleVectors && LUAU_UNLIKELY(L->global->hasdoublevectors))
+                    {
+                        luau_execute_impl<SingleStep, true>(L, false);
+                        return;
+                    }
+#endif
                     pc = SingleStep ? p->code : p->codeentry;
                     k = p->k;
                     VM_NEXT();
@@ -2999,7 +3277,7 @@ reentry:
                     VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn)); // previous call may change the stack
 
 #if LUA_VECTOR_DOUBLE == 1
-                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    if (!HasDoubleVectors || LUAU_LIKELY(L->stacklanes == nullptr))
                     {
                         for (int j = 0; j < n; j++)
                             setobj2s_novec(L, ra + j, base - n + j);
@@ -3022,7 +3300,7 @@ reentry:
                     VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
 #if LUA_VECTOR_DOUBLE == 1
-                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    if (!HasDoubleVectors || LUAU_LIKELY(L->stacklanes == nullptr))
                     {
                         for (int j = 0; j < b && j < n; j++)
                             setobj2s_novec(L, ra + j, base - n + j);
@@ -3085,7 +3363,7 @@ reentry:
                     }
 
                     // this updates a newly created closure, or an existing closure created during preload, in which case we need a barrier
-                    setobj2closure(L, ncl, &ncl->l.uprefs[ui], uv);
+                    vm_setobj2closure<HasDoubleVectors>(L, ncl, &ncl->l.uprefs[ui], uv);
                     luaC_barrier(L, ncl, uv);
                 }
 
@@ -3096,6 +3374,7 @@ reentry:
                     VM_PROTECT(luaC_checkGC(L));
 
                 pc += kcl->nupvalues;
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -3115,7 +3394,7 @@ reentry:
                 base = L->top;      // final position of first argument
 
 #if LUA_VECTOR_DOUBLE == 1
-                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                if (!HasDoubleVectors || LUAU_LIKELY(L->stacklanes == nullptr))
                 {
                     for (int i = 0; i < numparams; ++i)
                     {
@@ -3168,7 +3447,7 @@ reentry:
                 uint32_t aux = *pc++;
                 TValue* kv = VM_KV(aux);
 
-                setobj2s(L, ra, kv);
+                vm_setobj2s<HasDoubleVectors>(L, ra, kv);
                 VM_NEXT();
             }
 
@@ -3217,6 +3496,7 @@ reentry:
 
                         pc += skip + 1; // skip instructions that compute function as well as CALL
                         VM_ASSERT_PC(pc);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
@@ -3267,6 +3547,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_SUB>(L, ra, kv, rc));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -3295,6 +3576,7 @@ reentry:
                 {
                     // slow-path, may invoke C/Lua via metamethods
                     VM_PROTECT(luaV_doarithimpl<TM_DIV>(L, ra, kv, rc));
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
             }
@@ -3331,6 +3613,7 @@ reentry:
 
                         pc += skip + 1; // skip instructions that compute function as well as CALL
                         VM_ASSERT_PC(pc);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
@@ -3381,6 +3664,7 @@ reentry:
 
                         pc += skip + 1; // skip instructions that compute function as well as CALL
                         VM_ASSERT_PC(pc);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
@@ -3431,6 +3715,7 @@ reentry:
 
                         pc += skip + 1; // skip instructions that compute function as well as CALL
                         VM_ASSERT_PC(pc);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
@@ -3476,8 +3761,8 @@ reentry:
                     // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                     LUAU_ASSERT(L->top + 2 < L->stack + L->stacksize);
                     StkId top = L->top;
-                    setobj2s(L, top, arg2);
-                    setobj2s(L, top + 1, arg3);
+                    vm_setobj2s<HasDoubleVectors>(L, top, arg2);
+                    vm_setobj2s<HasDoubleVectors>(L, top + 1, arg3);
 
                     int n = f(L, ra, arg1, nresults, top, nparams);
 
@@ -3488,6 +3773,7 @@ reentry:
 
                         pc += skip + 1; // skip instructions that compute function as well as CALL
                         VM_ASSERT_PC(pc);
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                     else
@@ -3518,6 +3804,15 @@ reentry:
                     if (L->status != 0)
                         goto exit;
                 }
+
+#if LUA_VECTOR_DOUBLE == 1
+                if (!HasDoubleVectors && LUAU_UNLIKELY(L->global->hasdoublevectors))
+                {
+                    L->ci->savedpc = pc;
+                    luau_execute_impl<SingleStep, true>(L, false, op);
+                    return;
+                }
+#endif
 
                 VM_CONTINUE(op);
             }
@@ -3603,9 +3898,9 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, tm);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, tm);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
                         L->top += 3;
 
                         L->ci->savedpc = pc;
@@ -3642,6 +3937,7 @@ reentry:
                         // then update top
                         L->top = cip->top;
 
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -3677,10 +3973,10 @@ reentry:
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
                         StkId top = L->top;
-                        setobj2s(L, top + 0, tm);
-                        setobj2s(L, top + 1, rb);
-                        setobj2s(L, top + 2, kv);
-                        setobj2s(L, top + 3, ra);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 0, tm);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 2, kv);
+                        vm_setobj2s<HasDoubleVectors>(L, top + 3, ra);
                         L->top += 4;
 
                         L->ci->savedpc = pc;
@@ -3711,6 +4007,7 @@ reentry:
                         // stack may have been reallocated, so we need to refresh base ptr
                         base = L->base;
 
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -3744,8 +4041,8 @@ reentry:
                         void* udata = uvalue(rb)->data;
 
                         // note: order of copies allows rb to alias ra+1 or ra
-                        setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, tm);
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, tm);
                         const Instruction* ncslot = pc - 1;
 
                         LUAU_ASSERT(LUAU_INSN_OP(*pc) == LOP_CALL || LUAU_INSN_OP(*pc) == LOP_CALLFB);
@@ -3815,6 +4112,7 @@ reentry:
                         // stack may have been reallocated, so we need to refresh base ptr
                         base = L->base;
 
+                        VM_CHECK_DOUBLE_VEC_LATCH();
                         VM_NEXT();
                     }
                 }
@@ -3847,6 +4145,7 @@ reentry:
                     uint8_t pindex = LUAU_INSN_AUX_A(aux);
                     luaR_addprivatestaticmember(L, classvalue(ra), pindex, rc);
                 }
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -3933,6 +4232,7 @@ reentry:
 
                     pc += skip + 1; // skip instructions that compute function as well as CALL
                     VM_ASSERT_PC(pc);
+                    VM_CHECK_DOUBLE_VEC_LATCH();
                     VM_NEXT();
                 }
 
@@ -3952,7 +4252,7 @@ reentry:
                 TValue* kv = VM_KV(aux);
 
                 VM_PROTECT_PC();
-                setobj2s(L, ra, kv);
+                vm_setobj2s<HasDoubleVectors>(L, ra, kv);
 
                 LuauClass* newcls = classvalue(ra);
                 newcls->isopen = (LUAU_INSN_C(insn) & 0x1u) != 0; // bottom bit of C is the isopen flag
@@ -3968,6 +4268,7 @@ reentry:
                     setclassvalue(L, ra, inherited);
                 }
 
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -3980,6 +4281,7 @@ reentry:
 
                 VM_PROTECT_PC();
                 luaR_tryconstructobject(L, ra, rb, fbslot);
+                VM_CHECK_DOUBLE_VEC_LATCH();
                 VM_NEXT();
             }
 
@@ -4001,7 +4303,7 @@ reentry:
                     int nresults = LUAU_INSN_C(call) - 1;
 
                     StkId res = ra;
-                    setobj2s(L, res++, arg);
+                    vm_setobj2s<HasDoubleVectors>(L, res++, arg);
 
                     for (int i = 1; i < nresults; ++i)
                         setnilvalue(res++);
@@ -4048,8 +4350,8 @@ reentry:
                         uint8_t pindex = LUAU_INSN_AUX_A(aux);
                         // If namecall flag is set, put class instance/object into register after target
                         if (LUAU_INSN_AUX_NAMECALL(aux))
-                            setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, luaR_privatestaticmember(cls, pindex));
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, luaR_privatestaticmember(cls, pindex));
                     }
                     else
                     {
@@ -4057,8 +4359,8 @@ reentry:
                         LUAU_ASSERT(pindex < inst->numberofmembers);
                         // If namecall flag is set, put class instance/object into register after target
                         if (LUAU_INSN_AUX_NAMECALL(aux))
-                            setobj2s(L, ra + 1, rb);
-                        setobj2s(L, ra, &inst->members[pindex]);
+                            vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                        vm_setobj2s<HasDoubleVectors>(L, ra, &inst->members[pindex]);
                     }
                 }
                 else
@@ -4073,8 +4375,8 @@ reentry:
                     uint8_t pindex = LUAU_INSN_AUX_A(aux);
                     // If namecall flag is set, put class instance/object into register after target
                     if (LUAU_INSN_AUX_NAMECALL(aux))
-                        setobj2s(L, ra + 1, rb);
-                    setobj2s(L, ra, luaR_privatestaticmember(cls, pindex));
+                        vm_setobj2s<HasDoubleVectors>(L, ra + 1, rb);
+                    vm_setobj2s<HasDoubleVectors>(L, ra, luaR_privatestaticmember(cls, pindex));
                 }
 
                 VM_NEXT();
@@ -4109,7 +4411,7 @@ reentry:
                 uint32_t pindex = (aux & 0xffu) + cls->ownprivatefieldsstart;
                 LUAU_ASSERT(pindex < inst->numberofmembers);
 
-                setobj2object(L, inst, &inst->members[pindex], ra);
+                vm_setobj2object<HasDoubleVectors>(L, inst, &inst->members[pindex], ra);
                 luaC_barrier(L, inst, ra);
 
                 VM_NEXT();
@@ -4123,30 +4425,50 @@ reentry:
         }
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+switchtovec:
+    if (!HasDoubleVectors)
+    {
+        L->ci->savedpc = pc;
+        luau_execute_impl<SingleStep, true>(L, false);
+        return;
+    }
+    return;
+#endif
+
 exit:;
 }
 
 void luau_execute(lua_State* L)
 {
     if (L->singlestep)
-        luau_execute<true>(L);
-    else
     {
+        luau_execute_impl<true, true>(L, true);
+        return;
+    }
+
 #if VM_HAS_NATIVE
 #if defined(_MSC_VER) && _MSC_VER < 1930
-        // Work-around for MSVC 2019 unwind data miscompilation
-        if (L->ci->flags & LUA_CALLINFO_NATIVE)
-        {
-            Proto* p = L->ci->p;
-            LUAU_ASSERT(p->execdata);
+    // Work-around for MSVC 2019 unwind data miscompilation
+    if (L->ci->flags & LUA_CALLINFO_NATIVE)
+    {
+        Proto* p = L->ci->p;
+        LUAU_ASSERT(p->execdata);
 
-            if (L->global->ecb.enter(L, p) == 0)
-                return;
-        }
-#endif
-#endif
-        luau_execute<false>(L);
+        if (L->global->ecb.enter(L, p) == 0)
+            return;
     }
+#endif
+#endif
+
+#if LUA_VECTOR_DOUBLE == 1
+    if (L->global->hasdoublevectors)
+        luau_execute_impl<false, true>(L, true);
+    else
+        luau_execute_impl<false, false>(L, true);
+#else
+    luau_execute_impl<false, false>(L, true);
+#endif
 }
 
 void luau_finishop(lua_State* L)

@@ -63,8 +63,7 @@ inline void storeVecResult3(Luau::CodeGen::IrBuilder& build, int reg, Luau::Code
 
     if constexpr (LUA_VECTOR_DOUBLE == 1)
     {
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(reg), build.inst(IrCmd::NEW_VECTOR, x, y, z));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(reg), build.constTag(LUA_TVECTOR));
+        build.inst(IrCmd::STORE_DOUBLE_VEC, build.vmReg(reg), x, y, z, build.constDouble(0.0));
     }
     else
     {
@@ -157,8 +156,7 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
 
 #if LUA_VECTOR_SIZE == 4
             IrOp wr = build.inst(IrCmd::MUL_NUM, w, inv);
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(resultReg), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr, wr));
-            build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TVECTOR));
+            build.inst(IrCmd::STORE_DOUBLE_VEC, build.vmReg(resultReg), xr, yr, zr, wr);
 #else
             storeVecResult3(build, resultReg, xr, yr, zr);
 #endif

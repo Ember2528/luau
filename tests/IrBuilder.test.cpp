@@ -8360,6 +8360,27 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "LoadOriginNoRedirectAfterCapturedMutation")
     computeCfgInfo(build.function);
     constPropInBlockChains(build);
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Under owner-local double vectors, polymorphic LOAD_TVALUE from R1 is not forwarded across R1's mutation.
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+; captured regs: R1
+
+bb_0:
+; in regs: R1
+   CAPTURE R1, 1u
+   %1 = LOAD_TVALUE R1
+   STORE_TVALUE R7, %1
+   STORE_DOUBLE R1, 4
+   STORE_TAG R1, tnumber
+   %5 = LOAD_TVALUE R7
+   STORE_TVALUE R6, %5
+   %7 = LOAD_DOUBLE R7
+   STORE_DOUBLE R8, %7
+   STORE_TAG R8, tnumber
+   RETURN R8, 1i
+
+)");
+#else
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 ; captured regs: R1
 
@@ -8377,6 +8398,7 @@ bb_0:
    RETURN R8, 1i
 
 )");
+#endif
 }
 
 TEST_SUITE_END();

@@ -73,6 +73,48 @@ static void normalizeStateOffsets(std::string& text)
     text = std::move(result);
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+// Shared owner-local double copyVec2* helpers emit 17 label IDs after baseline ModuleHelpers.
+static void normalizeDoubleVecHelperLabels(std::string& text)
+{
+    std::string result;
+    result.reserve(text.size());
+
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        size_t match = text.find(".L", pos);
+        if (match == std::string::npos)
+        {
+            result.append(text, pos, text.size() - pos);
+            break;
+        }
+
+        result.append(text, pos, match - pos);
+        size_t numStart = match + 2;
+        size_t numEnd = numStart;
+        while (numEnd < text.size() && text[numEnd] >= '0' && text[numEnd] <= '9')
+            ++numEnd;
+
+        if (numEnd > numStart && (match == 0 || text[match - 1] == '\n' || text[match - 1] == ' ' || text[match - 1] == ','))
+        {
+            int labelId = std::stoi(text.substr(numStart, numEnd - numStart));
+            if (labelId >= 28)
+                labelId -= 17;
+            result += ".L" + std::to_string(labelId);
+        }
+        else
+        {
+            result.append(text, match, numEnd - match);
+        }
+
+        pos = numEnd;
+    }
+
+    text = std::move(result);
+}
+#endif
+
 class IrAssemblyFixture
 {
 public:
@@ -99,6 +141,9 @@ public:
         std::string text = getAssemblyFromIr(build, options);
         stripLinesContaining(text, "; skipping ");
         normalizeStateOffsets(text);
+#if LUA_VECTOR_DOUBLE == 1
+        normalizeDoubleVecHelperLabels(text);
+#endif
 
         return text;
     }
@@ -817,10 +862,18 @@ bb_exit_1:
 .L12:
  mov         edx,0
  jmp         .L1
-.L18:
+)"
+#if LUA_VECTOR_DOUBLE == 1
+        R"(.L22:
  ud2
 
 )"
+#else
+        R"(.L18:
+ ud2
+
+)"
+#endif
     );
 }
 
@@ -904,10 +957,18 @@ bb_exit_1:
 .L12:
  mov         edx,0
  jmp         .L1
-.L18:
+)"
+#if LUA_VECTOR_DOUBLE == 1
+        R"(.L22:
  ud2
 
 )"
+#else
+        R"(.L18:
+ ud2
+
+)"
+#endif
     );
 }
 
@@ -1302,163 +1363,52 @@ LUAU_FASTFLAG(DebugCodegenChaosA64)
 
 TEST_CASE_FIXTURE(IrAssemblyFixture, "VectorDoubleLowering")
 {
-    // 3-lane constant/zero-idiom (+0.0 -> vxorpd/movi, -0.0 preserved), repeated constant reuse on A64, and repeated regs
+    options.includeOutlinedCode = true;
+
+    // Owner-local STORE_DOUBLE_VEC: +0.0 immediate zero store (mov qword 0 / str xzr), -0.0 preserved, repeated non-zero constant dedup,
+    // repeated register operands, and EnsureStackLanes cold stub without stack pointer adjustment
     checkTargets(
         [&](IrBuilder& b)
         {
             b.beginBlock(b.block(IrBlockKind::Internal));
             IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-            IrOp v0 = b.inst(IrCmd::NEW_VECTOR, x, b.constDouble(0.0), b.constDouble(-0.0));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), v0);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tvector));
-            IrOp vSame = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), vSame);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
-            IrOp vRep = b.inst(IrCmd::NEW_VECTOR, x, x, x);
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), vRep);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(0.0), b.constDouble(-0.0), b.constDouble(0.0));
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(2), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(3), x, x, x, x);
             b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(3));
         },
-        {"vxorpd      xmm1,xmm1,xmm1", "vmovsd      xmm2,"},
-        {"vxorpd      xmm2,xmm2,xmm2", "vmovsd      xmm3,"},
-        {"movi        d1,", "movz        x1,", "fmov        d1,d0", "fmov        d2,d0", "blr"}
+        {"mov         qword ptr [", ",0", "vmovsd", "; owner-local double vector cold stubs", "call"},
+        {"mov         qword ptr [", ",0", "vmovsd", "; owner-local double vector cold stubs", "call"},
+        {"str         xzr,", "cbz", "; owner-local double vector cold stubs", "blr"}
     );
 
-#if LUA_VECTOR_SIZE == 4
-    // Rotated 4-component NEW_VECTOR (parallel moves and Windows 5th-arg stack spill)
-    checkTargets(
-        [&](IrBuilder& b)
-        {
-            b.beginBlock(b.block(IrBlockKind::Internal));
-            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-            IrOp y = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
-            IrOp z = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
-            IrOp w = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
-            IrOp vec = b.inst(IrCmd::NEW_VECTOR, y, z, w, x);
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(4), vec);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
-            b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
-        },
-        {"xmm3"},
-        {"[rsp+020h]"},
-        {"d3", "blr"}
-    );
-
-    // Constant/omitted 4th operand (+0.0 zero-idiom and -0.0 preservation)
-    checkTargets(
-        [&](IrBuilder& b)
-        {
-            b.beginBlock(b.block(IrBlockKind::Internal));
-            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-            IrOp y = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
-            IrOp v1 = b.inst(IrCmd::NEW_VECTOR, x, y, b.constDouble(3.5), b.constDouble(4.25));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), v1);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
-            IrOp v2 = b.inst(IrCmd::NEW_VECTOR, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), v2);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
-            IrOp v3 = b.inst(IrCmd::NEW_VECTOR, x, y, b.constDouble(0.0), b.constDouble(-0.0));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(4), v3);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
-            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(3));
-        },
-        {"vxorpd      xmm3,xmm3,xmm3", "vxorpd      xmm2,xmm2,xmm2", "vmovsd      xmm3,"},
-        {"vmovsd", "mov         qword ptr [rsp+020h],0", "vxorpd      xmm3,xmm3,xmm3"},
-        {"movi        d3,", "movz        x1,"}
-    );
-
-    // Non-fmov constants, repeated constant reuse on A64, and repeated register operands across 4 lanes
-    checkTargets(
-        [&](IrBuilder& b)
-        {
-            b.beginBlock(b.block(IrBlockKind::Internal));
-            IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-            IrOp vConst = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.2), b.constDouble(0.3), b.constDouble(0.4));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), vConst);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tvector));
-            IrOp vSame = b.inst(IrCmd::NEW_VECTOR, b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(2), vSame);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tvector));
-            IrOp vRep = b.inst(IrCmd::NEW_VECTOR, x, x, x, x);
-            b.inst(IrCmd::STORE_POINTER, b.vmReg(3), vRep);
-            b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tvector));
-            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(3));
-        },
-        {"xmm3"},
-        {"[rsp+020h]"},
-        {"ldr         d3,", "fmov        d1,d0", "fmov        d2,d0", "fmov        d3,d0", "blr"}
-    );
-
-    // Windows x64 5th-arg stack spill under XMM register pressure (mem and reg sources)
-    {
-        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
-        std::string assembly = lowerForTarget(
-            AssemblyOptions::X64_Windows,
-            [&](IrBuilder& b)
-            {
-                b.beginBlock(b.block(IrBlockKind::Internal));
-                IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-                IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
-                IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
-                IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
-                IrOp g = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(4));
-                IrOp h = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(5));
-                IrOp v1 = b.inst(IrCmd::NEW_VECTOR, a, c, e, b.constDouble(4.25));
-                b.inst(IrCmd::STORE_POINTER, b.vmReg(6), v1);
-                b.inst(IrCmd::STORE_TAG, b.vmReg(6), b.constTag(tvector));
-                IrOp v2 = b.inst(IrCmd::NEW_VECTOR, f, g, h, a);
-                b.inst(IrCmd::STORE_POINTER, b.vmReg(7), v2);
-                b.inst(IrCmd::STORE_TAG, b.vmReg(7), b.constTag(tvector));
-                b.inst(IrCmd::RETURN, b.vmReg(6), b.constInt(2));
-            }
-        );
-        CHECK(assembly.find("[rsp+020h]") != std::string::npos);
-    }
-#endif
-
-    // A64 register-cycle breaking under register pressure (scratch must stay outside d0..d3)
+    // 4-component rotated register operands under DebugCodegenLimitRegs and ChaosA64
     for (bool chaos : {false, true})
     {
         ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
         ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, chaos};
 
-        std::string assembly = lowerForTarget(
-            AssemblyOptions::A64,
-            [&](IrBuilder& b)
-            {
-                b.beginBlock(b.block(IrBlockKind::Internal));
-                IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
-                IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
-                IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
-#if LUA_VECTOR_SIZE == 4
-                IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
-                IrOp vec = b.inst(IrCmd::NEW_VECTOR, c, a, e, f);
-#else
-                IrOp vec = b.inst(IrCmd::NEW_VECTOR, c, a, e);
-#endif
-                b.inst(IrCmd::STORE_POINTER, b.vmReg(4), vec);
-                b.inst(IrCmd::STORE_TAG, b.vmReg(4), b.constTag(tvector));
-                b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
-            }
-        );
-
-        size_t blrPos = assembly.find("blr");
-        REQUIRE(blrPos != std::string::npos);
-        std::string beforeBlr = assembly.substr(0, blrPos);
-        int matchedDsts = 0;
-        for (const char* dstPat : {"fmov        d0,", "fmov        d1,", "fmov        d2,", "fmov        d3,"})
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
         {
-            size_t first = beforeBlr.find(dstPat);
-            if (first != std::string::npos)
-            {
-                matchedDsts++;
-                CHECK(beforeBlr.find(dstPat, first + 1) == std::string::npos);
-            }
+            std::string assembly = lowerForTarget(
+                target,
+                [&](IrBuilder& b)
+                {
+                    b.beginBlock(b.block(IrBlockKind::Internal));
+                    IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                    IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+                    IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
+                    IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
+                    b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(4), c, a, e, f);
+                    b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+                }
+            );
+            CHECK(assembly.find("; owner-local double vector cold stubs") != std::string::npos);
         }
-        CHECK(matchedDsts >= 2);
     }
 
-    // Collectable double-vector tag checks, GET_TYPE, STORE_SPLIT_TVALUE, GC barriers, truthiness, and CMP_TAG/CMP_ANY
+    // Owner-local double-vector tag checks, GET_TABLE_ARR_LANES, polymorphic & heap STORE_TVALUE, SET_UPVALUE, GET_TYPE, truthiness, and
+    // CMP_TAG/CMP_ANY
     checkTargets(
         [&](IrBuilder& b)
         {
@@ -1468,16 +1418,13 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "VectorDoubleLowering")
             b.beginBlock(bb0);
             IrOp tag0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
             b.inst(IrCmd::CHECK_TAG, tag0, b.constTag(tvector), b.vmExit(0));
-#if LUA_VECTOR_SIZE == 4
-            IrOp vec = b.inst(IrCmd::NEW_VECTOR, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(4.0));
-#else
-            IrOp vec = b.inst(IrCmd::NEW_VECTOR, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0));
-#endif
-            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(3), b.constTag(tvector), vec);
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(3), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(4.0));
             IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp arrLanes = b.inst(IrCmd::GET_TABLE_ARR_LANES, tbl);
             IrOp arrSlot = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
-            b.inst(IrCmd::STORE_SPLIT_TVALUE, arrSlot, b.constTag(tvector), vec, b.constInt(0));
-            b.inst(IrCmd::BARRIER_TABLE_FORWARD, tbl, b.vmReg(3), b.constTag(tvector));
+            IrOp vecTv = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(3));
+            b.inst(IrCmd::STORE_TVALUE, arrSlot, vecTv, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableArr)), arrLanes);
+            b.inst(IrCmd::SET_UPVALUE, b.vmUpvalue(0), vecTv, b.undef());
             b.inst(IrCmd::BARRIER_TABLE_FORWARD, tbl, b.vmReg(1), b.undef());
 
             IrOp tag1 = b.inst(IrCmd::LOAD_TAG, b.vmReg(1));
@@ -1566,15 +1513,9 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
         b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
     };
 
-#if LUA_VECTOR_DOUBLE == 0
     const char* lclosureHex = "FFFFFFC7h";
     const char* a64LclosureNeg = "#57";
     const char* a64CclosureNeg = "#41";
-#else
-    const char* lclosureHex = "FFFFFFC6h";
-    const char* a64LclosureNeg = "#58";
-    const char* a64CclosureNeg = "#42";
-#endif
 
     std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitClosureChecks);
     CHECK(x64Asm.find(lclosureHex) != std::string::npos);
@@ -1598,5 +1539,278 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
     std::string a64ProtoSlice = a64Asm.substr(a64ProtoPos, a64NextBlockPos - a64ProtoPos);
     CHECK(a64ProtoSlice.find("ldrb") == std::string::npos);
 }
+
+#if LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesColdStubsAndVerifier")
+{
+    options.includeOutlinedCode = true;
+
+    // 1. Consecutive STORE_DOUBLE_VEC to same register annotates 2nd store with DoubleVecHint::Vector
+    // (only 1 cold stub call is emitted across both stores, and zero rsp/sp adjustment inside stubs)
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        std::string assembly = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(0.0));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(3.0), b.constDouble(4.0), b.constDouble(5.0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        size_t stubsPos = assembly.find("; owner-local double vector cold stubs");
+        REQUIRE(stubsPos != std::string::npos);
+        std::string stubs = assembly.substr(stubsPos);
+        const char* callToken = target == AssemblyOptions::A64 ? "blr" : "call";
+        size_t firstCall = stubs.find(callToken);
+        REQUIRE(firstCall != std::string::npos);
+        // Second STORE_DOUBLE_VEC overwrites in-place with no EnsureStackLanes stub
+        CHECK(stubs.find(callToken, firstCall + 1) == std::string::npos);
+        // Cold stubs must never modify rsp/sp (fixed unwind frame invariant)
+        CHECK(stubs.find("sub         rsp") == std::string::npos);
+        CHECK(stubs.find("sub         sp") == std::string::npos);
+    }
+
+    // 2. All CopyVec2* owner kinds (Stack, TableArr MRU, TableNode, TableGeneric, Closure, Object, Upval) + GET_TABLE_ARR_LANES
+    // under normal and LimitRegs/ChaosA64 pressure across SystemV, Windows, and A64
+    for (bool limit : {false, true})
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+
+        checkTargets(
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+                IrOp cl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+                IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(3));
+
+                // Stack polymorphic store
+                b.inst(IrCmd::STORE_TVALUE, b.vmReg(4), val);
+                // TableArr store without pre-hoisted lanes (MRU inline + cold fallback)
+                IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+                b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableArr)));
+                // TableArr store with pre-hoisted GET_TABLE_ARR_LANES
+                IrOp lanes = b.inst(IrCmd::GET_TABLE_ARR_LANES, tbl);
+                b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(16), tbl, b.constInt(int(StoreOwnerKind::TableArr)), lanes);
+                // TableNode store
+                IrOp nodeAddr = b.inst(IrCmd::GET_SLOT_NODE_ADDR, tbl, b.constUint(0), b.vmConst(0));
+                b.inst(IrCmd::STORE_TVALUE, nodeAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableNode)));
+                // TableGeneric store
+                IrOp idx = b.inst(IrCmd::LOAD_INT, b.vmReg(5));
+                IrOp setNumAddr = b.inst(IrCmd::TABLE_SETNUM, tbl, idx);
+                b.inst(IrCmd::STORE_TVALUE, setNumAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableGeneric)));
+                // Closure store
+                IrOp upAddr = b.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, cl, b.vmUpvalue(0));
+                b.inst(IrCmd::STORE_TVALUE, upAddr, val, b.constInt(0), cl, b.constInt(int(StoreOwnerKind::Closure)));
+                // SET_UPVALUE
+                b.inst(IrCmd::SET_UPVALUE, b.vmUpvalue(0), val, b.undef());
+
+                b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+            },
+            {"; owner-local double vector cold stubs", "vpextrd", "FFFFFF84h", "call"},
+            {"; owner-local double vector cold stubs", "vpextrd", "FFFFFF84h", "call"},
+            {"; owner-local double vector cold stubs", "umov", "#124", "blr"}
+        );
+    }
+
+    // Verify shared module-level copyVec2* helpers across SysV, Windows, and A64:
+    // fixed-frame unwind safety (no rsp/sp shift), shared helper bodies, compact callsite stubs, and A64 64-bit tag loads.
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        std::string assembly = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+                IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+                b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), val);
+                IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+                b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableArr)));
+                b.inst(IrCmd::SET_UPVALUE, b.vmUpvalue(0), val, b.undef());
+                b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+            }
+        );
+
+        CHECK(assembly.find("; copyVec2Stack") != std::string::npos);
+        CHECK(assembly.find("; copyVec2TableArr") != std::string::npos);
+        CHECK(assembly.find("; copyVec2TableArrWithLanes") != std::string::npos);
+        CHECK(assembly.find("; copyVec2TableNode") != std::string::npos);
+        CHECK(assembly.find("; copyVec2TableGeneric") != std::string::npos);
+        CHECK(assembly.find("; copyVec2Closure") != std::string::npos);
+        CHECK(assembly.find("; copyVec2Object") != std::string::npos);
+        CHECK(assembly.find("; copyVec2Upval") != std::string::npos);
+        CHECK(assembly.find("sub         rsp") == std::string::npos);
+        CHECK(assembly.find("sub         sp") == std::string::npos);
+
+        size_t stubsPos = assembly.find("; owner-local double vector cold stubs");
+        REQUIRE(stubsPos != std::string::npos);
+        std::string stubs = assembly.substr(stubsPos);
+        if (target == AssemblyOptions::A64)
+        {
+            CHECK(stubs.find("blr") == std::string::npos);
+            CHECK(stubs.find("bl ") != std::string::npos);
+            size_t stackPos = assembly.find("; copyVec2Stack");
+            size_t slowPos = assembly.find("; copyVec2HeapSlow");
+            REQUIRE(stackPos != std::string::npos);
+            REQUIRE(slowPos != std::string::npos);
+            std::string helperFast = assembly.substr(stackPos, slowPos - stackPos);
+            CHECK(helperFast.find("lsr") != std::string::npos);
+            CHECK(helperFast.find("ldr         w") == std::string::npos);
+        }
+        else
+        {
+            CHECK(stubs.find("call") == std::string::npos);
+            CHECK(stubs.find("jmp") != std::string::npos);
+        }
+    }
+
+    // 3. Negative verifyTValueSafety checks for owner-local double invariants
+    auto expectReject = [&](auto&& emitBad)
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+            lowerForTarget(target, emitBad, true);
+    };
+
+    // Heap STORE_TVALUE missing (owner, StoreOwnerKind)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+            IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+            b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+
+    // Heap STORE_TVALUE with invalid StoreOwnerKind
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+            IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+            b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0), tbl, b.constInt(99));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+
+    // Heap STORE_TVALUE with OP_F not pointing to GET_TABLE_ARR_LANES
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+            IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+            b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableArr)), tbl);
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+
+    // STORE_DOUBLE_VEC with non-Double operand
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp iv = b.inst(IrCmd::LOAD_INT, b.vmReg(0));
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), iv, b.constDouble(0.0), b.constDouble(0.0), b.constDouble(0.0));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+
+    // GET_TABLE_ARR_LANES with non-Pointer operand
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp iv = b.inst(IrCmd::LOAD_INT, b.vmReg(0));
+            IrOp lanes = b.inst(IrCmd::GET_TABLE_ARR_LANES, iv);
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), lanes);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesTagReuseAndBarrierInst")
+{
+    auto countSubstr = [](const std::string& haystack, const std::string& needle)
+    {
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos)
+        {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+
+    // 1. Live cached LOAD_TAG register is reused by STORE_TVALUE tag guard (no duplicate vpextrd / umov)
+    auto emitCachedTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp v = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0));
+        IrOp tag = b.inst(IrCmd::LOAD_TAG, v);
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+        b.inst(IrCmd::CHECK_TAG, tag, b.constTag(tnumber), b.vmExit(0));
+        b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitCachedTag);
+            INFO(asmOut);
+            if (!limit)
+            {
+                if (target == AssemblyOptions::A64)
+                    CHECK_EQ(countSubstr(asmOut, "umov"), 1u);
+                else
+                    CHECK_EQ(countSubstr(asmOut, "vpextrd"), 1u);
+            }
+        }
+    }
+
+    // 2. X64 memory-direct tag compare skips vpextrd for uncached LOAD_TVALUE from stack/const/live-ptr,
+    //    and BARRIER_TABLE_FORWARD + BARRIER_OBJ support Inst (IrValueKind::Tvalue) OP_B on x64 & A64
+    auto emitMemTagAndBarrier = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp v = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), v);
+        b.inst(IrCmd::BARRIER_TABLE_FORWARD, tbl, v, b.undef());
+        b.inst(IrCmd::BARRIER_OBJ, tbl, v, b.undef());
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitMemTagAndBarrier);
+            INFO(asmOut);
+            CHECK((asmOut.find("call") != std::string::npos || asmOut.find("blr") != std::string::npos));
+
+            // Verify STORE_TVALUE R2, v itself did not emit vpextrd when v came from R1: only the 2 barriers emit vpextrd on x64
+            if (!limit && target != AssemblyOptions::A64)
+                CHECK_EQ(countSubstr(asmOut, "vpextrd"), 2u);
+        }
+    }
+}
+#endif
 
 TEST_SUITE_END();

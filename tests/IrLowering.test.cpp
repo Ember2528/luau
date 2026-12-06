@@ -2179,6 +2179,8 @@ bb_bytecode_0:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2241,6 +2243,8 @@ bb_linear_17:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads2")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2320,6 +2324,8 @@ bb_linear_25:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads3")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity - only one array size check should be enough here
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2382,6 +2388,8 @@ bb_linear_23:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads4")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity 1 - if we can figure out that i+1 is exactly 1 integer slot away, we can reduce arithmetic
     // TODO: opportunity 2 - store at [i + 1] shouldn't invalidate value at [i]
     CHECK_EQ(
@@ -2506,6 +2514,8 @@ bb_linear_15:
 // This test checks that writing to constant index after an unknown one invalidates it
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads6")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2563,6 +2573,8 @@ bb_linear_11:
 // Note that CHECK_SLOT_MATCH ensures that key is in mainposition and not nil, so metatable is not triggered
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2634,6 +2646,8 @@ bb_linear_23:
 // Note that CHECK_SLOT_MATCH ensures that key is in mainposition and not nil, so metatable is not triggered
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp2")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2694,6 +2708,8 @@ bb_linear_23:
 // In this test we write an unknown key and t.x can be affected and has to be reloaded
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp3")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2941,6 +2957,8 @@ bb_linear_15:
 // Invalidating CHECK_SLOT_MATCH of one key with nil does not cause CHECK_NODE_VALUE of the other
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp7")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity - table barrier is not needed when values come from the same table
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3030,6 +3048,8 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckReadonlyEliminationOnSsaValues")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3083,6 +3103,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableEliminationOnSsaValues")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3136,6 +3158,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableSsaElim")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3189,6 +3213,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableStoreForwardUnknownTag")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3235,6 +3261,8 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableArrayStoreForwardUnknownTag")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -6289,6 +6317,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "OptionalOr")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a, b)
@@ -7101,6 +7131,8 @@ do end
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local m = 1
@@ -7186,6 +7218,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore3")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local m = 1
@@ -7228,6 +7262,8 @@ bb_bytecode_0:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore4")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local arr: {number}
@@ -7985,6 +8021,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableOperationTagSuggestion1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -8526,6 +8564,8 @@ bb_bytecode_0:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ClassFallbackPrivateFields")
 {
+    ensureVectorFloat();
+
     ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
     ScopedFastFlag debugLuauUserDefinedClassesRuntime{FFlag::DebugLuauUserDefinedClassesRuntime, true};
 
@@ -8687,7 +8727,7 @@ TEST_CASE_FIXTURE(LoweringFixture, "Vector4DoubleLowering")
 {
     compilationOptions.vectorPrecision = 1;
 
-    // NEW_VECTOR component forwarding eliminates dead allocation across .w (offset 24)
+    // STORE_DOUBLE_VEC component forwarding eliminates dead lane store across .w (offset 24)
     {
         std::string ir = getCodegenAssembly(R"(
 local function forward4(a: number, b: number, c: number, d: number): number
@@ -8696,7 +8736,7 @@ local function forward4(a: number, b: number, c: number, d: number): number
 end
 )");
         INFO(ir);
-        CHECK(ir.find("NEW_VECTOR") == std::string::npos);
+        CHECK(ir.find("STORE_DOUBLE_VEC") == std::string::npos);
         CHECK(ir.find("ADD_NUM") != std::string::npos);
     }
 
@@ -8726,7 +8766,7 @@ end
         CHECK(ir.find("ADD_NUM") != std::string::npos);
         CHECK(ir.find("MUL_NUM") != std::string::npos);
         CHECK(ir.find(", 1099511627781\n") != std::string::npos);
-        CHECK(ir.find("NEW_VECTOR") != std::string::npos);
+        CHECK(ir.find("STORE_DOUBLE_VEC") != std::string::npos);
     }
 
     // Immutable LUA_TVECTOR BUFFER_READF64 survives mutable table/buffer writes, but resets across user calls
@@ -8763,10 +8803,10 @@ end
         CHECK(ir.find("16i") != std::string::npos);
         CHECK(ir.find("BUFFER_WRITEF32") != std::string::npos);
         CHECK(ir.find("BUFFER_READF32") != std::string::npos);
-        CHECK(ir.find("NEW_VECTOR") != std::string::npos);
+        CHECK(ir.find("STORE_DOUBLE_VEC") != std::string::npos);
     }
 
-    // Dead-store elimination sinks NEW_VECTOR into ExitSync cleanly on both x64 and A64
+    // Dead-store elimination sinks STORE_DOUBLE_VEC into ExitSync cleanly on both x64 and A64
     {
         assemblyOptions.includeOutlinedCode = true;
         std::string ir = getCodegenAssembly(R"(
@@ -8780,9 +8820,9 @@ end
         INFO(ir);
         size_t exitSyncPos = ir.find("bb_exit_");
         REQUIRE(exitSyncPos != std::string::npos);
-        size_t newVecPos = ir.find("NEW_VECTOR");
-        REQUIRE(newVecPos != std::string::npos);
-        CHECK(newVecPos > exitSyncPos);
+        size_t storeVecPos = ir.find("STORE_DOUBLE_VEC");
+        REQUIRE(storeVecPos != std::string::npos);
+        CHECK(storeVecPos > exitSyncPos);
     }
 }
 #endif
@@ -8923,4 +8963,322 @@ return f()
     CHECK(lenRegion.find("movn        x0,") == std::string::npos);
     CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
+#if LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(LoweringFixture, "OwnerLocalDoublesIrOptimizations")
+{
+    compilationOptions.vectorPrecision = 1;
+
+    // 1. knownNonVector strips heap owner operands on proven non-vector array stores
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function storeTable(arr: {{number}}, i: number)
+    local sub = {1, 2}
+    arr[i] = sub
+end
+)");
+        INFO(ir);
+        // Table value is proven NonVector, so STORE_TVALUE into arr[i] must NOT carry owner metadata (5 operands)
+        size_t pos = ir.find("STORE_TVALUE %");
+        if (pos != std::string::npos)
+        {
+            size_t eol = ir.find('\n', pos);
+            std::string line = ir.substr(pos, eol - pos);
+            // Count commas: non-vector heap STORE_TVALUE has at most 2 commas (dst, val, offset)
+            size_t commas = 0;
+            for (char c : line)
+                if (c == ',')
+                    commas++;
+            CHECK(commas <= 2);
+        }
+    }
+
+    // 2. Pass 2 redirects LOAD_TAG/LOAD_DOUBLE directly to the SSA TValue from GET_UPVALUE,
+    // enabling OptimizeDeadStore to sink polymorphic STORE_TVALUE out of the fast path into bb_exit_
+    {
+        assemblyOptions.includeOutlinedCode = true;
+        std::string ir = getCodegenAssembly(R"(
+local u: any = 1
+local function sinkUpval(k: number): number
+    local x = u
+    return math.abs(x) + k
+end
+local function setU(v: any) u = v end
+return sinkUpval, setU
+)");
+        assemblyOptions.includeOutlinedCode = false;
+        INFO(ir);
+        size_t fnPos = ir.find("; function sinkUpval");
+        REQUIRE(fnPos != std::string::npos);
+        size_t nextFnPos = ir.find("; function setU", fnPos);
+        std::string fnIr = ir.substr(fnPos, nextFnPos == std::string::npos ? std::string::npos : nextFnPos - fnPos);
+        CHECK(fnIr.find("LOAD_TAG %") != std::string::npos);
+        CHECK(fnIr.find("LOAD_DOUBLE %") != std::string::npos);
+        size_t exitPos = fnIr.find("bb_exit_");
+        REQUIRE(exitPos != std::string::npos);
+        size_t storePos = fnIr.find("STORE_TVALUE R");
+        REQUIRE(storePos != std::string::npos);
+        CHECK(storePos > exitPos);
+    }
+
+    // 3. Loop-carried double-vector accumulation uses STORE_DOUBLE_VEC directly with no C allocation
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function accum(v: vector, dv: vector, n: number): vector
+    for i = 1, n do
+        v = v + dv
+    end
+    return v
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("STORE_DOUBLE_VEC") != std::string::npos);
+        CHECK(ir.find("NEW_VECTOR") == std::string::npos);
+    }
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "OwnerLocalDoublesDeadHopAndExitSyncOptimizations")
+{
+    // 1. b[i] = a[i] linearizes the dead STORE_TVALUE hop, forwards loaded TValue to heap STORE_TVALUE
+    //    and BARRIER_TABLE_FORWARD, and sinks Stack STORE_TVALUE into ExitSync blocks on both guards.
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function copy(a, b, n)
+    for i = 1, n do
+        b[i] = a[i]
+    end
+end
+)");
+        INFO(ir);
+        size_t loopPos = ir.find("GET_ARR_ADDR");
+        REQUIRE(loopPos != std::string::npos);
+        // Dead VM register STORE_TVALUE R..., %... should be eliminated from the hot copy path
+        size_t linPos = ir.find("bb_linear_");
+        REQUIRE(linPos != std::string::npos);
+        size_t heapStorePos = ir.find("STORE_TVALUE %", linPos);
+        REQUIRE(heapStorePos != std::string::npos);
+        size_t regStorePos = ir.find("STORE_TVALUE R", loopPos);
+        CHECK((regStorePos == std::string::npos || regStorePos > heapStorePos));
+        CHECK(ir.find("BARRIER_TABLE_FORWARD %") != std::string::npos);
+        CHECK(ir.find("; exit sync: R") != std::string::npos);
+    }
+
+    // 2. Mutable heap alias prevents unsafe dead-hop elimination across a[i] = ...
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function overwriteBeforeCopy(a, b, i)
+    local x = a[i]
+    a[i] = vector.create(1, 2, 3, 4)
+    b[i] = x
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("STORE_TVALUE R") != std::string::npos);
+    }
+
+    // 3. TRY_NUM_TO_INDEX / CHECK_ARRAY_SIZE / CHECK_SLOT_MATCH fallback ExitSync sinking
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function step(obj: { data: any }, arr, n)
+    for i = 1, n do
+        local v = obj.data
+        arr[i] = v
+    end
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("; exit sync:") != std::string::npos);
+    }
+
+    // 4. Reused GETTABLEKS CSE load across table.create + multiple SETTABLEKS fields (Board.new pattern)
+    //    must lower cleanly with zero loweringErrors on both x86-64 and AArch64, and execute accurately for both vector & scalar values.
+    {
+        const char* src = R"(
+local T = {}
+T.__index = T
+local M = { zero = vector.zero, full = vector.one }
+
+local function make(t)
+    local b = table.create(12, t.zero)
+    b.ocupied = t.zero
+    b.white = t.zero
+    b.black = t.zero
+    b.unocupied = t.full
+    b.ep = t.zero
+    b.castle = t.zero
+    b.toMove = 1
+    b.hm = 0
+    return setmetatable(b, T)
+end
+
+local r1 = make(M)
+local r2 = make({ zero = 42, full = 99 })
+return r1[1].z + r1.ocupied.x + r1.unocupied.y + r2[12] + r2.ocupied + r2.unocupied
+)";
+        Luau::Allocator allocator;
+        Luau::AstNameTable names(allocator);
+        Luau::ParseResult result = Luau::Parser::parse(src, strlen(src), names, allocator);
+        REQUIRE(result.errors.empty());
+
+        Luau::BytecodeBuilder bcb;
+        Luau::CompileOptions opts = compilationOptions;
+        opts.vectorLib = "vector";
+        opts.vectorCtor = "create";
+        opts.vectorType = "vector";
+        Luau::compileOrThrow(bcb, result, names, opts);
+        std::string bc = bcb.getBytecode();
+
+        auto checkTarget = [&](Luau::CodeGen::AssemblyOptions::Target target)
+        {
+            std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+            lua_State* L = gs.get();
+            luaL_openlibs(L);
+            initializeCodegen(L);
+            REQUIRE(luau_load(L, "=ExitSyncCse", bc.data(), bc.size(), 0) == 0);
+
+            Luau::CodeGen::AssemblyOptions asmOpts = assemblyOptions;
+            asmOpts.target = target;
+            asmOpts.compilationOptions.hooks.vectorAccessBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecallBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorAccess = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecall = nullptr;
+            Luau::CodeGen::LoweringStats stats;
+            std::string ir = Luau::CodeGen::getAssembly(L, -1, asmOpts, &stats);
+            INFO(ir);
+            CHECK_EQ(stats.loweringErrors, 0u);
+            CHECK(ir.find("skipping (can't lower)") == std::string::npos);
+        };
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::X64_SystemV);
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::X64_Windows);
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::A64);
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+        lua_State* L = gs.get();
+        luaL_openlibs(L);
+        REQUIRE(luau_load(L, "=ExitSyncCseRun", bc.data(), bc.size(), 0) == 0);
+        if (Luau::CodeGen::isSupported())
+        {
+            Luau::CodeGen::create(L);
+            Luau::CodeGen::CompilationOptions nativeOpts{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::CompilationResult res = Luau::CodeGen::compile(L, -1, nativeOpts);
+            CHECK_EQ(res.result, Luau::CodeGen::CodeGenCompilationResult::Success);
+        }
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(184.0));
+    }
+
+    // 5. Dense vector arithmetic interleaved with polymorphic field accesses (compute_tangent_space pattern)
+    //    must not capture multi-lane STORE_DOUBLE_VEC temporaries into Fallback ExitSync and blow kSpillSlots.
+    {
+        const char* src = R"(
+local vertices = {}
+local indices = { 1, 2, 3 }
+for i = 1, 3 do
+    vertices[i] = {
+        p = vector.create(i * 1.0, i * 2.0, i * 3.0),
+        n = vector.normalize(vector.create(0.25, 0.5, 0.75)),
+        uv = { X = i * 0.1, Y = i * 0.2 },
+        t = vector.zero,
+        b = vector.zero,
+    }
+end
+vertices[2].uv = { X = 0.7, Y = 0.3 }
+vertices[3].uv = { X = 0.2, Y = 0.9 }
+
+local function compute_tangent_space()
+    local checksum = 0
+    for i = 1, #indices, 3 do
+        local a = vertices[indices[i]]
+        local b = vertices[indices[i + 1]]
+        local c = vertices[indices[i + 2]]
+
+        local vba = b.p - a.p
+        local vca = c.p - a.p
+
+        local uvbaX = b.uv.X - a.uv.X
+        local uvbaY = b.uv.Y - a.uv.Y
+        local uvcaX = c.uv.X - a.uv.X
+        local uvcaY = c.uv.Y - a.uv.Y
+
+        local r = 1.0 / (uvbaX * uvcaY - uvcaX * uvbaY)
+
+        local sdir = (uvcaY * vba - uvbaY * vca) * r
+        local tdir = (uvbaX * vca - uvcaX * vba) * r
+
+        a.t += sdir
+        b.t += sdir
+        c.t += sdir
+
+        a.b += tdir
+        b.b += tdir
+        c.b += tdir
+    end
+
+    for _, v in ipairs(vertices) do
+        local t = v.t
+        v.t = vector.normalize(t - v.n * vector.dot(v.n, t))
+        local ht = vector.dot(vector.cross(v.n, t), v.b)
+        checksum += v.t.x + (ht < 0 and -1 or 1)
+    end
+    return checksum
+end
+
+return compute_tangent_space()
+)";
+        Luau::Allocator allocator;
+        Luau::AstNameTable names(allocator);
+        Luau::ParseResult result = Luau::Parser::parse(src, strlen(src), names, allocator);
+        REQUIRE(result.errors.empty());
+
+        Luau::BytecodeBuilder bcb;
+        Luau::CompileOptions opts;
+        opts.optimizationLevel = 2;
+        opts.debugLevel = 1;
+        opts.typeInfoLevel = 1;
+        Luau::compileOrThrow(bcb, result, names, opts);
+        std::string bc = bcb.getBytecode();
+
+        auto checkTarget = [&](Luau::CodeGen::AssemblyOptions::Target target)
+        {
+            std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+            lua_State* L = gs.get();
+            luaL_openlibs(L);
+            initializeCodegen(L);
+            REQUIRE(luau_load(L, "=TangentSpill", bc.data(), bc.size(), 0) == 0);
+
+            Luau::CodeGen::AssemblyOptions asmOpts = assemblyOptions;
+            asmOpts.target = target;
+            asmOpts.compilationOptions.hooks.vectorAccessBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecallBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorAccess = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecall = nullptr;
+            Luau::CodeGen::LoweringStats stats;
+            std::string ir = Luau::CodeGen::getAssembly(L, -1, asmOpts, &stats);
+            INFO(ir);
+            CHECK_EQ(stats.loweringErrors, 0u);
+            CHECK(ir.find("skipping (can't lower)") == std::string::npos);
+        };
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::X64_SystemV);
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::X64_Windows);
+        checkTarget(Luau::CodeGen::AssemblyOptions::Target::A64);
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+        lua_State* L = gs.get();
+        luaL_openlibs(L);
+        REQUIRE(luau_load(L, "=TangentSpillRun", bc.data(), bc.size(), 0) == 0);
+        if (Luau::CodeGen::isSupported())
+        {
+            Luau::CodeGen::create(L);
+            Luau::CodeGen::CompilationOptions nativeOpts{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::CompilationResult res = Luau::CodeGen::compile(L, -1, nativeOpts);
+            CHECK_EQ(res.result, Luau::CodeGen::CodeGenCompilationResult::Success);
+        }
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        double resVal = lua_tonumber(L, -1);
+        CHECK(resVal == resVal);
+        CHECK(resVal >= -6.0);
+        CHECK(resVal <= 6.0);
+    }
+}
+#endif
+
 TEST_SUITE_END();

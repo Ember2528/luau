@@ -6750,6 +6750,8 @@ collectgarbage()
 for i = 1, 150 do assert(barrierTbl[i] == vector.create(i, i + 1, big + i, big + i)) end
 assert(upvalVec == vector.create(150, 151, big + 150, big + 150))
 
+-- Owner-local double vectors are non-collectable value types (matching float32 vectors and numbers),
+-- so weak tables preserve vector keys/values while still collecting unreachable GC table keys/values.
 local liveK, liveV = vector.create(7, 8, big + 42, big + 42), vector.create(11, 12, big + 99, big + 99)
 local wk, wv, wkv = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "v" }), setmetatable({}, { __mode = "kv" })
 wk[liveK], wv["keepV"], wkv[liveK] = "keepK", liveV, liveV
@@ -6758,10 +6760,12 @@ for i = 1, 64 do
     wv[i] = vector.create(4, 5, big + 2000 + i, big + 2000 + i)
     wkv[vector.create(7, 8, big + 3000 + i, big + 3000 + i)] = vector.create(10, 11, big + 4000 + i, big + 4000 + i)
 end
+wk[{}] = vector.create(1, 2, big + 9001, big + 9001)
+wv[vector.create(1, 2, big + 9002, big + 9002)] = {}
 collectgarbage()
 assert(wk[liveK] == "keepK" and wv["keepV"] == liveV and wkv[liveK] == liveV)
 local function countKeys(tbl) local n = 0; for _ in pairs(tbl) do n += 1 end; return n end
-assert(countKeys(wk) == 1 and countKeys(wv) == 1 and countKeys(wkv) == 1)
+assert(countKeys(wk) == 65 and countKeys(wv) == 65 and countKeys(wkv) == 65)
 
 local function checkLazySpillLen()
     local keep = {}
