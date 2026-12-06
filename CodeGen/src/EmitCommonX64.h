@@ -60,6 +60,13 @@ inline uint8_t getXmmRegisterCount(ABIX64 abi)
 inline constexpr unsigned kStackAlign = 8; // Bytes we need to align the stack for non-vol xmm register storage
 inline constexpr unsigned kStackLocalStorage = 8 * kExtraLocals;
 inline constexpr unsigned kStackSpillStorage = 8 * kSpillSlots;
+#if LUA_VECTOR_DOUBLE == 1
+// Fixed unwind-safe save area used exclusively by out-of-line owner-local cold stubs:
+// 80 bytes (up to 9 volatile GPRs) + 256 bytes (up to 16 volatile XMMs), 16-byte aligned.
+inline constexpr unsigned kStackColdSaveStorage = 336;
+#else
+inline constexpr unsigned kStackColdSaveStorage = 0;
+#endif
 inline constexpr unsigned kStackExtraArgumentStorage = 2 * 8; // Bytes for 5th and 6th function call arguments used under Windows ABI
 inline constexpr unsigned kStackRegHomeStorage = 4 * 8;       // Register 'home' locations that can be used by callees under Windows ABI
 
@@ -79,10 +86,11 @@ inline unsigned getNonVolXmmStorageSize(ABIX64 abi, uint8_t xmmRegCount)
 // Useful offsets to specific parts
 inline constexpr unsigned kStackOffsetToLocals = kStackExtraArgumentStorage + kStackRegHomeStorage;
 inline constexpr unsigned kStackOffsetToSpillSlots = kStackOffsetToLocals + kStackLocalStorage;
+inline constexpr unsigned kStackOffsetToColdSave = kStackOffsetToSpillSlots + kStackSpillStorage;
 
 inline unsigned getFullStackSize(ABIX64 abi, uint8_t xmmRegCount)
 {
-    return kStackOffsetToSpillSlots + kStackSpillStorage + getNonVolXmmStorageSize(abi, xmmRegCount) + kStackAlign;
+    return kStackOffsetToColdSave + kStackColdSaveStorage + getNonVolXmmStorageSize(abi, xmmRegCount) + kStackAlign;
 }
 
 inline constexpr OperandX64 sClosure = qword[rsp + kStackOffsetToLocals + 0]; // Closure* cl
@@ -90,6 +98,9 @@ inline constexpr OperandX64 sCode = qword[rsp + kStackOffsetToLocals + 8];    //
 inline constexpr OperandX64 sTemporarySlot = addr[rsp + kStackOffsetToLocals + 16];
 
 inline constexpr OperandX64 sSpillArea = addr[rsp + kStackOffsetToSpillSlots];
+#if LUA_VECTOR_DOUBLE == 1
+inline constexpr OperandX64 sColdSaveArea = addr[rsp + kStackOffsetToColdSave];
+#endif
 
 inline OperandX64 luauReg(int ri)
 {
@@ -252,6 +263,87 @@ void emitUpdatePcForExit(AssemblyBuilderX64& build);
 
 void emitReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers);
 void emitDispatchLuauCall(AssemblyBuilderX64& build, ModuleHelpers& helpers);
+
+#if LUA_VECTOR_DOUBLE == 1
+inline constexpr uint16_t kFastScratchGprX64 = (1u << 0) | (1u << 10) | (1u << 11); // rax, r10, r11
+inline constexpr uint16_t kFastScratchXmmX64 = (1u << 0);                           // xmm0 (and ymm0 w/ vzeroupper)
+// Dedicated 8-byte slot in sColdSaveArea (between r11 at +64 and xmm0 at +80) used by shared copyVec2* helpers
+inline constexpr int32_t kColdRetAddrOffsetX64 = 72;
+
+inline uint16_t getVolatileGprMaskX64(ABIX64 abi)
+{
+    // SystemV volatile GPRs: rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8(8), r9(9), r10(10), r11(11)
+    // Windows volatile GPRs: rax(0), rcx(1), rdx(2), r8(8), r9(9), r10(10), r11(11)
+    return abi == ABIX64::SystemV ? 0x0fc7u : 0x0f07u;
+}
+
+inline uint16_t getVolatileXmmMaskX64(ABIX64 abi)
+{
+    return abi == ABIX64::SystemV ? 0xffffu : 0x003fu;
+}
+
+inline int32_t coldGprSlotOffsetX64(uint8_t regIdx)
+{
+    switch (regIdx)
+    {
+    case 0:
+        return 0; // rax
+    case 1:
+        return 8; // rcx
+    case 2:
+        return 16; // rdx
+    case 6:
+        return 24; // rsi
+    case 7:
+        return 32; // rdi
+    case 8:
+        return 40; // r8
+    case 9:
+        return 48; // r9
+    case 10:
+        return 56; // r10
+    case 11:
+        return 64; // r11
+    default:
+        CODEGEN_ASSERT(!"Non-volatile GPR in cold stub save mask");
+        return 0;
+    }
+}
+
+inline int32_t coldXmmSlotOffsetX64(uint8_t xmmIdx)
+{
+    CODEGEN_ASSERT(xmmIdx < 16);
+    return 80 + int32_t(xmmIdx) * 16;
+}
+
+inline void emitSaveColdRegsX64(AssemblyBuilderX64& build, uint16_t gprMask, uint16_t xmmMask)
+{
+    for (uint8_t i = 0; i < 16; ++i)
+    {
+        if (gprMask & (1u << i))
+            build.mov(qword[sColdSaveArea + coldGprSlotOffsetX64(i)], RegisterX64{SizeX64::qword, i});
+    }
+    for (uint8_t i = 0; i < 16; ++i)
+    {
+        if (xmmMask & (1u << i))
+            build.vmovups(xmmword[sColdSaveArea + coldXmmSlotOffsetX64(i)], RegisterX64{SizeX64::xmmword, i});
+    }
+}
+
+inline void emitRestoreColdRegsX64(AssemblyBuilderX64& build, uint16_t gprMask, uint16_t xmmMask)
+{
+    for (uint8_t i = 0; i < 16; ++i)
+    {
+        if (xmmMask & (1u << i))
+            build.vmovups(RegisterX64{SizeX64::xmmword, i}, xmmword[sColdSaveArea + coldXmmSlotOffsetX64(i)]);
+    }
+    for (uint8_t i = 0; i < 16; ++i)
+    {
+        if (gprMask & (1u << i))
+            build.mov(RegisterX64{SizeX64::qword, i}, qword[sColdSaveArea + coldGprSlotOffsetX64(i)]);
+    }
+}
+#endif
 
 } // namespace X64
 } // namespace CodeGen

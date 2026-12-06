@@ -251,6 +251,204 @@ void assembleHelpers(LogBuilder* logger, X64::AssemblyBuilderX64& build, ModuleH
         logger->append("; return\n");
     build.setLabel(helpers.return_);
     emitReturn(build, helpers);
+
+#if LUA_VECTOR_DOUBLE == 1
+    uint16_t volGpr = getVolatileGprMaskX64(build.abi);
+    uint16_t volXmm = getVolatileXmmMaskX64(build.abi);
+    uint16_t slowSaveGpr = uint16_t(volGpr & ~kFastScratchGprX64);
+    RegisterX64 arg0 = IrCallWrapperX64::suggestArgumentRegister<0>(SizeX64::qword, build);
+    RegisterX64 arg1 = IrCallWrapperX64::suggestArgumentRegister<1>(SizeX64::qword, build);
+    RegisterX64 arg2 = IrCallWrapperX64::suggestArgumentRegister<2>(SizeX64::qword, build);
+    RegisterX64 arg3 = IrCallWrapperX64::suggestArgumentRegister<3>(SizeX64::qword, build);
+
+    // copyVec2Stack: rax = TValue* dst, r10 = const double* srcPtr, r11 = return address
+    {
+        if (logger)
+            logger->append("; copyVec2Stack\n");
+        build.setLabel(helpers.copyVec2Stack);
+        Label notYetVec, slowCall;
+        build.cmp(dword[rax + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::NotEqual, notYetVec);
+
+        build.mov(rax, qword[rax + offsetof(TValue, value)]);
+        emitSaveColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.vmovupd(ymm0, ymmword[r10]);
+        build.vmovupd(ymmword[rax], ymm0);
+        build.vzeroupper();
+        emitRestoreColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.jmp(r11);
+
+        build.setLabel(notYetVec);
+        build.mov(qword[sColdSaveArea + kColdRetAddrOffsetX64], r11);
+        build.mov(r11, qword[rState + offsetof(lua_State, stacklanes)]);
+        build.test(r11, r11);
+        build.jcc(ConditionX64::Zero, slowCall);
+
+        build.mov(qword[sTemporarySlot + 0], rax);
+        build.sub(rax, qword[rState + offsetof(lua_State, stack)]);
+        build.lea(r11, addr[r11 + rax * 2]);
+        build.mov(rax, qword[sTemporarySlot + 0]);
+        emitSaveColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.vmovupd(ymm0, ymmword[r10]);
+        build.vmovupd(ymmword[r11], ymm0);
+        build.vzeroupper();
+        build.mov(qword[rax + offsetof(TValue, value)], r11);
+        build.mov(dword[rax + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+        emitRestoreColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+
+        build.setLabel(slowCall);
+        emitSaveColdRegsX64(build, slowSaveGpr, volXmm);
+        build.mov(arg0, rState);
+        build.mov(arg1, rax);
+        build.mov(arg2, r10);
+        build.call(qword[rNativeContext + offsetof(NativeContext, copyVecPtr2Stack)]);
+        emitRestoreColdRegsX64(build, slowSaveGpr, volXmm);
+        build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+    }
+
+    // copyVec2Upval: rax = UpVal* uv, r10 = const double* srcPtr, r11 = return address
+    {
+        if (logger)
+            logger->append("; copyVec2Upval\n");
+        build.setLabel(helpers.copyVec2Upval);
+        Label slowCall;
+        build.mov(qword[sColdSaveArea + kColdRetAddrOffsetX64], r11);
+        build.mov(r11, qword[rax + offsetof(UpVal, v)]);
+        build.cmp(dword[r11 + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::NotEqual, slowCall);
+
+        build.mov(r11, qword[r11 + offsetof(TValue, value)]);
+        emitSaveColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.vmovupd(ymm0, ymmword[r10]);
+        build.vmovupd(ymmword[r11], ymm0);
+        build.vzeroupper();
+        emitRestoreColdRegsX64(build, 0, kFastScratchXmmX64);
+        build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+
+        build.setLabel(slowCall);
+        emitSaveColdRegsX64(build, slowSaveGpr, volXmm);
+        build.mov(arg0, rState);
+        build.mov(arg1, rax);
+        build.mov(arg2, r10);
+        build.call(qword[rNativeContext + offsetof(NativeContext, copyVecPtr2Upval)]);
+        emitRestoreColdRegsX64(build, slowSaveGpr, volXmm);
+        build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+    }
+
+    // Shared heap tails (retAddr is always in qword[sColdSaveArea + kColdRetAddrOffsetX64])
+    Label sharedOverwriteInPlace, sharedHeapSlow;
+    Label copyVec2TableMruCheck, checkSlot1, haveTlInR11, tableBumpMiss;
+
+    if (logger)
+        logger->append("; copyVec2HeapOverwrite\n");
+    build.setLabel(sharedOverwriteInPlace);
+    build.mov(rax, qword[rax + offsetof(TValue, value)]);
+    emitSaveColdRegsX64(build, 0, kFastScratchXmmX64);
+    build.vmovupd(ymm0, ymmword[r10]);
+    build.vmovupd(ymmword[rax], ymm0);
+    build.vzeroupper();
+    emitRestoreColdRegsX64(build, 0, kFastScratchXmmX64);
+    build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+
+    if (logger)
+        logger->append("; copyVec2HeapSlow\n");
+    build.setLabel(sharedHeapSlow);
+    emitSaveColdRegsX64(build, slowSaveGpr, volXmm);
+    build.mov(arg0, rState);
+    build.mov(arg1, r11);
+    build.mov(arg2, rax);
+    build.mov(arg3, r10);
+    build.mov(eax, dword[sTemporarySlot + 0]);
+    build.call(qword[rNativeContext + rax]);
+    emitRestoreColdRegsX64(build, slowSaveGpr, volXmm);
+    build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+
+    // copyVec2Table{Generic,Node,Arr}: rax = dst, r10 = srcPtr, r11 = owner
+    if (logger)
+        logger->append("; copyVec2TableGeneric\n");
+    build.setLabel(helpers.copyVec2TableGeneric);
+    build.jmp(copyVec2TableMruCheck);
+
+    if (logger)
+        logger->append("; copyVec2TableNode\n");
+    build.setLabel(helpers.copyVec2TableNode);
+    build.jmp(copyVec2TableMruCheck);
+
+    if (logger)
+        logger->append("; copyVec2TableArr\n");
+    build.setLabel(helpers.copyVec2TableArr);
+
+    build.setLabel(copyVec2TableMruCheck);
+    build.cmp(dword[rax + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+    build.jcc(ConditionX64::Equal, sharedOverwriteInPlace);
+
+    build.mov(qword[sColdSaveArea + coldGprSlotOffsetX64(10)], r10);
+    build.mov(qword[sColdSaveArea + coldGprSlotOffsetX64(11)], r11);
+    build.mov(r10, qword[rState + offsetof(lua_State, global)]);
+    build.cmp(qword[r10 + offsetof(global_State, lastlanetable)], r11);
+    build.jcc(ConditionX64::NotEqual, checkSlot1);
+    build.mov(r11, qword[r10 + offsetof(global_State, lasttablelanes)]);
+    build.jmp(haveTlInR11);
+
+    build.setLabel(checkSlot1);
+    build.cmp(qword[r10 + offsetof(global_State, lastlanetable) + sizeof(void*)], r11);
+    build.jcc(ConditionX64::NotEqual, tableBumpMiss);
+    build.mov(r11, qword[r10 + offsetof(global_State, lasttablelanes) + sizeof(void*)]);
+    build.jmp(haveTlInR11);
+
+    // copyVec2TableArrWithLanes: rax = dst, r10 = srcPtr, r11 = owner, [sTemporarySlot + 0] = TableLanes* tl
+    if (logger)
+        logger->append("; copyVec2TableArrWithLanes\n");
+    build.setLabel(helpers.copyVec2TableArrWithLanes);
+    build.cmp(dword[rax + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+    build.jcc(ConditionX64::Equal, sharedOverwriteInPlace);
+    build.mov(qword[sColdSaveArea + coldGprSlotOffsetX64(10)], r10);
+    build.mov(qword[sColdSaveArea + coldGprSlotOffsetX64(11)], r11);
+    build.mov(r11, qword[sTemporarySlot + 0]);
+
+    build.setLabel(haveTlInR11);
+    build.test(r11, r11);
+    build.jcc(ConditionX64::Zero, tableBumpMiss);
+    build.mov(r10, qword[r11 + offsetof(TableLanes, bumpcur)]);
+    build.cmp(r10, qword[r11 + offsetof(TableLanes, bumpend)]);
+    build.jcc(ConditionX64::NotBelow, tableBumpMiss);
+
+    emitSaveColdRegsX64(build, 0, kFastScratchXmmX64);
+    build.add(r10, int32_t(sizeof(DoubleVectorLanes)));
+    build.mov(qword[r11 + offsetof(TableLanes, bumpcur)], r10);
+    build.sub(r10, int32_t(sizeof(DoubleVectorLanes)));
+    build.mov(r11, qword[sColdSaveArea + coldGprSlotOffsetX64(10)]);
+    build.vmovupd(ymm0, ymmword[r11]);
+    build.vmovupd(ymmword[r10], ymm0);
+    build.vzeroupper();
+    build.mov(dwordReg(r11), encodeTagImm(LUA_TVECTOR));
+    build.vmovq(xmm0, r10);
+    build.vpinsrd(xmm0, xmm0, dwordReg(r11), 3);
+    build.vmovups(xmmword[rax], xmm0);
+    emitRestoreColdRegsX64(build, 0, kFastScratchXmmX64);
+    build.jmp(qword[sColdSaveArea + kColdRetAddrOffsetX64]);
+
+    build.setLabel(tableBumpMiss);
+    build.mov(r10, qword[sColdSaveArea + coldGprSlotOffsetX64(10)]);
+    build.mov(r11, qword[sColdSaveArea + coldGprSlotOffsetX64(11)]);
+    build.mov(dword[sTemporarySlot + 0], int32_t(offsetof(NativeContext, copyVecPtr2Table)));
+    build.jmp(sharedHeapSlow);
+
+    auto emitHeapKindHelper = [&](const char* name, Label& label, int32_t helperOffset)
+    {
+        if (logger)
+            logger->formatAppend("; %s\n", name);
+        build.setLabel(label);
+        build.cmp(dword[rax + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::Equal, sharedOverwriteInPlace);
+        build.mov(dword[sTemporarySlot + 0], helperOffset);
+        build.jmp(sharedHeapSlow);
+    };
+
+    emitHeapKindHelper("copyVec2Closure", helpers.copyVec2Closure, int32_t(offsetof(NativeContext, copyVecPtr2Closure)));
+    emitHeapKindHelper("copyVec2Object", helpers.copyVec2Object, int32_t(offsetof(NativeContext, copyVecPtr2Object)));
+#endif
 }
 
 } // namespace X64

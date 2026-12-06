@@ -82,6 +82,37 @@ struct IrLoweringX64
     OperandX64 vectorClampMaskOp();
 #endif
 
+#if LUA_VECTOR_DOUBLE == 1
+    enum class ColdVecStubKind : uint8_t
+    {
+        EnsureStackLanes,
+        GetTableArrLanes,
+        CopyVec2Stack,
+        CopyVec2Heap,
+        CopyVec2Upval,
+    };
+
+    struct ColdVecStub
+    {
+        ColdVecStubKind kind;
+        StoreOwnerKind ownerKind = StoreOwnerKind::None;
+        Label self;
+        Label resume;
+        uint16_t liveGprMask = 0;
+        uint16_t liveXmmMask = 0;
+        RegisterX64 outReg = noreg;
+        RegisterX64 ownerReg = noreg;
+        RegisterX64 dstBaseReg = noreg;
+        RegisterX64 arrLanesReg = noreg;
+        RegisterX64 srcValReg = noreg;
+        int32_t dstDisp = 0;
+    };
+
+    void snapshotColdRegs(uint16_t& liveGprMask, uint16_t& liveXmmMask, RegisterX64 excludeGpr1 = noreg, RegisterX64 excludeGpr2 = noreg) const;
+    void emitCompareDoubleVecTagAndJump(ColdVecStub& stub, IrOp valOp, RegisterX64 srcVal, uint32_t index, RegisterX64 excludeGpr = noreg);
+    void emitColdVecStubs();
+#endif
+
     struct InterruptHandler
     {
         Label self;
@@ -109,6 +140,12 @@ struct IrLoweringX64
     std::vector<InterruptHandler> interruptHandlers;
     std::vector<ExitHandler> exitHandlers;
     DenseHashMap<uint32_t, uint32_t> exitHandlerMap;
+#if LUA_VECTOR_DOUBLE == 1
+    std::vector<ColdVecStub> coldVecStubs;
+    uint32_t currBlockStart = kInvalidInstIdx;
+    uint32_t cachedTagSrcInst = kInvalidInstIdx;
+    uint32_t cachedTagInst = kInvalidInstIdx;
+#endif
 
 #if LUA_VECTOR_DOUBLE == 0
     OperandX64 vectorClampMask = noreg;

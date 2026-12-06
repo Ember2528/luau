@@ -29,6 +29,63 @@ namespace CodeGen
 namespace X64
 {
 
+#if LUA_VECTOR_DOUBLE == 1
+static bool canInterfereWithMemoryTag(IrCmd cmd)
+{
+    if (hasSideEffects(cmd))
+    {
+        switch (cmd)
+        {
+        case IrCmd::CHECK_TAG:
+        case IrCmd::CHECK_READONLY:
+        case IrCmd::CHECK_NO_METATABLE:
+        case IrCmd::CHECK_SAFE_ENV:
+        case IrCmd::CHECK_YIELDABLE:
+        case IrCmd::CHECK_ARRAY_SIZE:
+        case IrCmd::CHECK_SLOT_MATCH:
+        case IrCmd::CHECK_NODE_NO_NEXT:
+        case IrCmd::CHECK_NODE_VALUE:
+        case IrCmd::CHECK_BUFFER_LEN:
+        case IrCmd::CHECK_USERDATA_TAG:
+        case IrCmd::CHECK_CMP_NUM:
+        case IrCmd::CHECK_CMP_INT:
+        case IrCmd::CHECK_CMP_INT64:
+        case IrCmd::CHECK_TRUTHY:
+        case IrCmd::CHECK_DIV_INT64:
+        case IrCmd::CHECK_FASTCALL_RES:
+        case IrCmd::SET_SAVEDPC:
+            return false;
+        default:
+            return true;
+        }
+    }
+
+    switch (cmd)
+    {
+    case IrCmd::TABLE_SETNUM:
+    case IrCmd::NEW_TABLE:
+    case IrCmd::DUP_TABLE:
+    case IrCmd::NEW_USERDATA:
+    case IrCmd::NEWCLOSURE:
+    case IrCmd::TRY_CALL_FASTGETTM:
+    case IrCmd::CMP_ANY:
+    case IrCmd::GET_TABLE_ARR_LANES:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void loadColdGprX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 input, uint16_t savedGprMask)
+{
+    CODEGEN_ASSERT(dst.size == SizeX64::qword && input != noreg);
+    RegisterX64 inputQ = qwordReg(input);
+    if (savedGprMask & (1u << inputQ.index))
+        build.mov(dst, qword[sColdSaveArea + coldGprSlotOffsetX64(inputQ.index)]);
+    else if (dst != inputQ)
+        build.mov(dst, inputQ);
+}
+
 static uint64_t getDoubleBits(double value)
 {
     uint64_t result;
@@ -36,6 +93,7 @@ static uint64_t getDoubleBits(double value)
     memcpy(&result, &value, sizeof(value));
     return result;
 }
+#endif
 
 IrLoweringX64::IrLoweringX64(LogBuilder* logger, AssemblyBuilderX64& build, ModuleHelpers& helpers, IrFunction& function, LoweringStats* stats)
     : logger(logger)
@@ -73,8 +131,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.mov(inst.regX64, luauRegTag(vmRegOp(OP_A(inst))));
         else if (OP_A(inst).kind == IrOpKind::VmConst)
             build.mov(inst.regX64, luauConstantTag(vmConstOp(OP_A(inst))));
-        // If we have a register, we assume it's a pointer to TValue
-        // We might introduce explicit operand types in the future to make this more robust
+        else if (OP_A(inst).kind == IrOpKind::Inst && getCmdValueKind(function.instOp(OP_A(inst)).cmd) == IrValueKind::Tvalue)
+        {
+            build.vpextrd(inst.regX64, regOp(OP_A(inst)), 3);
+#if LUA_VECTOR_DOUBLE == 1
+            cachedTagSrcInst = OP_A(inst).index;
+            cachedTagInst = index;
+#endif
+        }
+        // If we have a pointer register, we assume it's a pointer to TValue
         else if (OP_A(inst).kind == IrOpKind::Inst)
             build.mov(inst.regX64, dword[regOp(OP_A(inst)) + offsetof(TValue, tt)]);
         else
@@ -87,27 +152,41 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.mov(inst.regX64, luauRegValue(vmRegOp(OP_A(inst))));
         else if (OP_A(inst).kind == IrOpKind::VmConst)
             build.mov(inst.regX64, luauConstantValue(vmConstOp(OP_A(inst))));
-        // If we have a register, we assume it's a pointer to TValue
-        // We might introduce explicit operand types in the future to make this more robust
+        else if (OP_A(inst).kind == IrOpKind::Inst && getCmdValueKind(function.instOp(OP_A(inst)).cmd) == IrValueKind::Tvalue)
+            build.vmovq(inst.regX64, regOp(OP_A(inst)));
+        // If we have a pointer register, we assume it's a pointer to TValue
         else if (OP_A(inst).kind == IrOpKind::Inst)
             build.mov(inst.regX64, qword[regOp(OP_A(inst)) + offsetof(TValue, value)]);
         else
             CODEGEN_ASSERT(!"Unsupported instruction form");
         break;
     case IrCmd::LOAD_DOUBLE:
-        inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
-
-        if (OP_A(inst).kind == IrOpKind::VmReg)
-            build.vmovsd(inst.regX64, luauRegValue(vmRegOp(OP_A(inst))));
-        else if (OP_A(inst).kind == IrOpKind::VmConst)
-            build.vmovsd(inst.regX64, luauConstantValue(vmConstOp(OP_A(inst))));
+        if (OP_A(inst).kind == IrOpKind::Inst && getCmdValueKind(function.instOp(OP_A(inst)).cmd) == IrValueKind::Tvalue)
+        {
+            inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
+            RegisterX64 src = regOp(OP_A(inst));
+            if (inst.regX64 != src)
+                build.vmovapd(inst.regX64, src);
+        }
         else
-            CODEGEN_ASSERT(!"Unsupported instruction form");
+        {
+            inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
+
+            if (OP_A(inst).kind == IrOpKind::VmReg)
+                build.vmovsd(inst.regX64, luauRegValue(vmRegOp(OP_A(inst))));
+            else if (OP_A(inst).kind == IrOpKind::VmConst)
+                build.vmovsd(inst.regX64, luauConstantValue(vmConstOp(OP_A(inst))));
+            else
+                CODEGEN_ASSERT(!"Unsupported instruction form");
+        }
         break;
     case IrCmd::LOAD_INT:
         inst.regX64 = regs.allocReg(SizeX64::dword, index);
 
-        build.mov(inst.regX64, luauRegValueInt(vmRegOp(OP_A(inst))));
+        if (OP_A(inst).kind == IrOpKind::Inst && getCmdValueKind(function.instOp(OP_A(inst)).cmd) == IrValueKind::Tvalue)
+            build.vpextrd(inst.regX64, regOp(OP_A(inst)), 0);
+        else
+            build.mov(inst.regX64, luauRegValueInt(vmRegOp(OP_A(inst))));
         break;
     case IrCmd::LOAD_FLOAT:
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
@@ -166,6 +245,44 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             CODEGEN_ASSERT(!"Unsupported instruction form");
         }
         break;
+    case IrCmd::GET_TABLE_ARR_LANES:
+#if LUA_VECTOR_DOUBLE == 1
+    {
+        RegisterX64 table = regOp(OP_A(inst));
+        inst.regX64 = regs.allocReg(SizeX64::qword, index);
+        ScopedRegX64 globalTmp{regs, SizeX64::qword};
+
+        ColdVecStub stub;
+        stub.kind = ColdVecStubKind::GetTableArrLanes;
+        stub.outReg = inst.regX64;
+        stub.ownerReg = table;
+        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, inst.regX64, globalTmp.reg);
+
+        Label checkSlot1, done;
+        build.mov(globalTmp.reg, qword[rState + offsetof(lua_State, global)]);
+        build.cmp(qword[globalTmp.reg + offsetof(global_State, lastlanetable)], table);
+        build.jcc(ConditionX64::NotEqual, checkSlot1);
+        build.mov(inst.regX64, qword[globalTmp.reg + offsetof(global_State, lasttablelanes)]);
+        build.test(inst.regX64, inst.regX64);
+        build.jcc(ConditionX64::NotZero, done);
+        build.jmp(stub.self);
+
+        build.setLabel(checkSlot1);
+        build.cmp(qword[globalTmp.reg + offsetof(global_State, lastlanetable) + sizeof(void*)], table);
+        build.jcc(ConditionX64::NotEqual, stub.self);
+        build.mov(inst.regX64, qword[globalTmp.reg + offsetof(global_State, lasttablelanes) + sizeof(void*)]);
+        build.test(inst.regX64, inst.regX64);
+        build.jcc(ConditionX64::Zero, stub.self);
+
+        build.setLabel(done);
+        stub.resume = build.setLabel();
+        coldVecStubs.push_back(stub);
+        break;
+    }
+#else
+        CODEGEN_ASSERT(!"GET_TABLE_ARR_LANES is only used when LUA_VECTOR_DOUBLE == 1");
+        break;
+#endif
     case IrCmd::GET_SLOT_NODE_ADDR:
     {
         inst.regX64 = regs.allocReg(SizeX64::qword, index);
@@ -324,6 +441,74 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         int addrOffset = HAS_OP_C(inst) ? intOp(OP_C(inst)) : 0;
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (inst.doubleVecHint != DoubleVecHint::NonVector)
+        {
+            if (OP_A(inst).kind == IrOpKind::VmReg)
+            {
+                RegisterX64 srcVal = regOp(OP_B(inst));
+                int ra = vmRegOp(OP_A(inst));
+
+                ColdVecStub stub;
+                stub.kind = ColdVecStubKind::CopyVec2Stack;
+                stub.srcValReg = srcVal;
+                stub.dstDisp = ra;
+
+                if (inst.doubleVecHint == DoubleVecHint::Vector)
+                {
+                    snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask);
+                    build.jmp(stub.self);
+                }
+                else
+                {
+                    emitCompareDoubleVecTagAndJump(stub, OP_B(inst), srcVal, index);
+                    build.vmovups(luauReg(ra), srcVal);
+                }
+
+                stub.resume = build.setLabel();
+                coldVecStubs.push_back(stub);
+                break;
+            }
+            else if (OP_A(inst).kind == IrOpKind::Inst)
+            {
+                RegisterX64 dstBase = regOp(OP_A(inst));
+                RegisterX64 srcVal = regOp(OP_B(inst));
+                RegisterX64 owner = regOp(OP_D(inst));
+                StoreOwnerKind ownerKind = StoreOwnerKind(intOp(OP_E(inst)));
+                RegisterX64 arrLanes = HAS_OP_F(inst) ? regOp(OP_F(inst)) : noreg;
+
+                ColdVecStub stub;
+                stub.kind = ColdVecStubKind::CopyVec2Heap;
+                stub.ownerKind = ownerKind;
+                stub.ownerReg = owner;
+                stub.dstBaseReg = dstBase;
+                stub.arrLanesReg = arrLanes;
+                stub.srcValReg = srcVal;
+                stub.dstDisp = addrOffset;
+
+                if (inst.doubleVecHint == DoubleVecHint::Vector)
+                {
+                    snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask);
+                    build.jmp(stub.self);
+                }
+                else
+                {
+                    emitCompareDoubleVecTagAndJump(stub, OP_B(inst), srcVal, index);
+                    build.vmovups(xmmword[dstBase + addrOffset], srcVal);
+                }
+
+                stub.resume = build.setLabel();
+                coldVecStubs.push_back(stub);
+                break;
+            }
+            else
+            {
+                CODEGEN_ASSERT(!"Unsupported instruction form");
+                break;
+            }
+        }
+#endif
+
         if (OP_A(inst).kind == IrOpKind::VmReg)
             build.vmovups(luauReg(vmRegOp(OP_A(inst))), regOp(OP_B(inst)));
         else if (OP_A(inst).kind == IrOpKind::Inst)
@@ -372,7 +557,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 build.vmovq(xtmp.reg, qwordReg(regOp(OP_C(inst))));
                 build.vpinsrd(xtmp.reg, xtmp.reg, tagTmp.reg, 3);
             }
-            else if (isGCO(tag))
+            else if (isGCO(tag) || (LUA_VECTOR_DOUBLE == 1 && tag == LUA_TVECTOR))
             {
                 build.vmovq(xtmp.reg, qwordReg(regOp(OP_C(inst))));
                 build.vpinsrd(xtmp.reg, xtmp.reg, build.i32(encodeTagImm(tag)), 3);
@@ -425,7 +610,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 build.vmovsd(valueLhs, regOp(OP_C(inst)));
             }
         }
-        else if (isGCO(tagOp(OP_B(inst))))
+        else if (isGCO(tagOp(OP_B(inst))) || (LUA_VECTOR_DOUBLE == 1 && tagOp(OP_B(inst)) == LUA_TVECTOR))
         {
             build.mov(tagLhs, encodeTagImm(tagOp(OP_B(inst))));
             OperandX64 valueLhs = OP_A(inst).kind == IrOpKind::Inst ? qword[regOp(OP_A(inst)) + offsetof(TValue, value) + addrOffset]
@@ -2019,7 +2204,17 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         ScopedRegX64 tmp{regs, SizeX64::xmmword};
 
-        convertNumberToIndexOrJump(build, tmp.reg, regOp(OP_A(inst)), inst.regX64, labelOp(OP_B(inst)));
+        Label fresh;
+        convertNumberToIndexOrJump(build, tmp.reg, regOp(OP_A(inst)), inst.regX64, getTargetLabel(OP_B(inst), index, fresh));
+        if (OP_B(inst).kind == IrOpKind::Undef)
+        {
+            Label skip;
+            build.jmp(skip);
+            build.setLabel(fresh);
+            build.ud2();
+            build.setLabel(skip);
+        }
+        finalizeTargetLabel(OP_B(inst), index, fresh);
         break;
     }
     case IrCmd::TRY_CALL_FASTGETTM:
@@ -2085,30 +2280,86 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regX64 = regs.takeReg(rax, index);
         break;
     }
-    case IrCmd::NEW_VECTOR:
+    case IrCmd::STORE_DOUBLE_VEC:
+#if LUA_VECTOR_DOUBLE == 1
     {
-        IrCallWrapperX64 callWrap(regs, build, index);
-        callWrap.addArgument(SizeX64::qword, rState);
+        int ra = vmRegOp(OP_A(inst));
+        ScopedRegX64 lane{regs, SizeX64::qword};
+        bool knownVec = (inst.doubleVecHint == DoubleVecHint::Vector);
 
-        auto addDoubleArg = [&](IrOp op)
+        if (knownVec)
         {
-            // +0.0 (and omitted w) lowers to vxorpd in XMM registers and immediate 0 on Windows stack slots, preserving -0.0.
-            if (op.kind == IrOpKind::None || (op.kind == IrOpKind::Constant && getDoubleBits(doubleOp(op)) == 0))
-                callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
-            else
-                callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(op), op);
-        };
+            // Destination R[ra] is statically proven to hold a live LUA_TVECTOR whose value.p already points to its stacklanes slot.
+            build.mov(lane.reg, luauRegValue(ra));
+        }
+        else
+        {
+            build.mov(lane.reg, qword[rState + offsetof(lua_State, stacklanes)]);
+            build.test(lane.reg, lane.reg);
 
-        addDoubleArg(OP_A(inst));
-        addDoubleArg(OP_B(inst));
-        addDoubleArg(OP_C(inst));
-#if LUA_VECTOR_SIZE == 4
-        addDoubleArg(HAS_OP_D(inst) ? OP_D(inst) : IrOp());
-#endif
-        callWrap.call(qword[rNativeContext + offsetof(NativeContext, newVector)]);
-        inst.regX64 = regs.takeReg(rax, index);
+            ColdVecStub stub;
+            stub.kind = ColdVecStubKind::EnsureStackLanes;
+            stub.outReg = lane.reg;
+            snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, lane.reg);
+            build.jcc(ConditionX64::Zero, stub.self);
+            stub.resume = build.setLabel();
+            coldVecStubs.push_back(stub);
+
+            ScopedRegX64 tmp{regs, SizeX64::qword};
+            build.mov(tmp.reg, rBase);
+            build.sub(tmp.reg, qword[rState + offsetof(lua_State, stack)]);
+            build.lea(lane.reg, addr[lane.reg + tmp.reg * 2 + int32_t(ra * sizeof(DoubleVectorLanes))]);
+        }
+
+        // Store register operands before constant operands so no temporary XMM register competes with regOp restores under LimitRegs.
+        for (int k = 0; k < 4; ++k)
+        {
+            IrOp comp = getOp(inst, 1 + k);
+            if (comp.kind == IrOpKind::Inst)
+                build.vmovsd(qword[lane.reg + k * 8], regOp(comp));
+        }
+
+        ScopedRegX64 tmpXmm{regs};
+        bool hasLastConst = false;
+        uint64_t lastConstBits = 0;
+
+        for (int k = 0; k < 4; ++k)
+        {
+            IrOp comp = getOp(inst, 1 + k);
+            if (comp.kind == IrOpKind::Constant)
+            {
+                double val = doubleOp(comp);
+                uint64_t bits = getDoubleBits(val);
+                if (bits == 0)
+                {
+                    build.mov(qword[lane.reg + k * 8], 0);
+                }
+                else
+                {
+                    if (tmpXmm.reg == noreg)
+                        tmpXmm.alloc(SizeX64::xmmword);
+                    if (!hasLastConst || lastConstBits != bits)
+                    {
+                        build.vmovsd(tmpXmm.reg, build.f64(val));
+                        hasLastConst = true;
+                        lastConstBits = bits;
+                    }
+                    build.vmovsd(qword[lane.reg + k * 8], tmpXmm.reg);
+                }
+            }
+        }
+
+        if (!knownVec)
+        {
+            build.mov(luauRegValue(ra), lane.reg);
+            build.mov(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+        }
         break;
     }
+#else
+        CODEGEN_ASSERT(!"STORE_DOUBLE_VEC is only used when LUA_VECTOR_DOUBLE == 1");
+        break;
+#endif
     case IrCmd::INT_TO_NUM:
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
 
@@ -2264,11 +2515,45 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
             build.mov(argsAlt.reg, qword[rState + offsetof(lua_State, top)]);
 
+#if LUA_VECTOR_DOUBLE == 1
+            auto copyFastcallArg = [&](int srcReg, int dstSlot)
+            {
+                Label vecCopy, done;
+                build.cmp(luauRegTag(srcReg), encodeTagImm(LUA_TVECTOR));
+                build.jcc(ConditionX64::Equal, vecCopy);
+                build.vmovups(tmp.reg, luauReg(srcReg));
+                build.vmovups(xmmword[argsAlt.reg + dstSlot * int(sizeof(TValue))], tmp.reg);
+                build.jmp(done);
+
+                build.setLabel(vecCopy);
+                {
+                    // Source is a live stack vector on L, so L->stacklanes is guaranteed non-null.
+                    // Destination L->top[dstSlot] is strictly past all frame registers, so src and dst never overlap.
+                    ScopedRegX64 laneDst{regs, SizeX64::qword};
+                    ScopedRegX64 srcPtr{regs, SizeX64::qword};
+                    build.mov(laneDst.reg, qword[rState + offsetof(lua_State, stacklanes)]);
+                    build.mov(srcPtr.reg, argsAlt.reg);
+                    build.sub(srcPtr.reg, qword[rState + offsetof(lua_State, stack)]);
+                    build.lea(laneDst.reg, addr[laneDst.reg + srcPtr.reg * 2 + int32_t(dstSlot * sizeof(DoubleVectorLanes))]);
+                    build.mov(srcPtr.reg, luauRegValue(srcReg));
+                    build.vmovups(tmp.reg, xmmword[srcPtr.reg]);
+                    build.vmovups(xmmword[laneDst.reg], tmp.reg);
+                    build.vmovups(tmp.reg, xmmword[srcPtr.reg + 16]);
+                    build.vmovups(xmmword[laneDst.reg + 16], tmp.reg);
+                    build.mov(qword[argsAlt.reg + dstSlot * int(sizeof(TValue)) + offsetof(TValue, value)], laneDst.reg);
+                    build.mov(dword[argsAlt.reg + dstSlot * int(sizeof(TValue)) + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+                }
+                build.setLabel(done);
+            };
+            copyFastcallArg(vmRegOp(OP_D(inst)), 0);
+            copyFastcallArg(vmRegOp(OP_E(inst)), 1);
+#else
             build.vmovups(tmp.reg, luauReg(vmRegOp(OP_D(inst))));
             build.vmovups(xmmword[argsAlt.reg], tmp.reg);
 
             build.vmovups(tmp.reg, luauReg(vmRegOp(OP_E(inst))));
             build.vmovups(xmmword[argsAlt.reg + sizeof(TValue)], tmp.reg);
+#endif
         }
         else
         {
@@ -2326,8 +2611,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         RegisterX64 res = regOp(OP_A(inst));
 
-        build.test(res, res);                               // test here will set SF=1 for a negative number and it always sets OF to 0
-        build.jcc(ConditionX64::Less, labelOp(OP_B(inst))); // jl jumps if SF != OF
+        build.test(res, res);                                            // test here will set SF=1 for a negative number and it always sets OF to 0
+        jumpOrAbortOnUndef(ConditionX64::Less, OP_B(inst), index, next); // jl jumps if SF != OF
         break;
     }
     case IrCmd::INVOKE_FASTPCALL:
@@ -2459,7 +2744,22 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ScopedRegX64 tmp1{regs, SizeX64::xmmword};
 
         build.vmovups(tmp1.reg, luauConstant(vmConstOp(OP_B(inst))));
+#if LUA_VECTOR_DOUBLE == 1
+        ColdVecStub stub;
+        stub.kind = ColdVecStubKind::CopyVec2Stack;
+        stub.srcValReg = tmp1.reg;
+        stub.dstDisp = vmRegOp(OP_A(inst));
+        stub.liveGprMask = 0;
+        stub.liveXmmMask = 0;
+
+        build.cmp(luauConstantTag(vmConstOp(OP_B(inst))), encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::Equal, stub.self);
         build.vmovups(luauReg(vmRegOp(OP_A(inst))), tmp1.reg);
+        stub.resume = build.setLabel();
+        coldVecStubs.push_back(stub);
+#else
+        build.vmovups(luauReg(vmRegOp(OP_A(inst))), tmp1.reg);
+#endif
         build.setLabel(exit);
         break;
     }
@@ -2505,8 +2805,36 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.mov(tmp1.reg, sClosure);
         build.mov(tmp2.reg, qword[tmp1.reg + offsetof(Closure, l.uprefs) + sizeof(TValue) * vmUpvalueOp(OP_A(inst)) + offsetof(TValue, value.gc)]);
 
-        build.mov(tmp1.reg, qword[tmp2.reg + offsetof(UpVal, v)]);
-        build.vmovups(xmmword[tmp1.reg], regOp(OP_B(inst)));
+#if LUA_VECTOR_DOUBLE == 1
+        if (inst.doubleVecHint != DoubleVecHint::NonVector)
+        {
+            RegisterX64 srcVal = regOp(OP_B(inst));
+            ColdVecStub stub;
+            stub.kind = ColdVecStubKind::CopyVec2Upval;
+            stub.ownerReg = tmp2.reg;
+            stub.srcValReg = srcVal;
+
+            if (inst.doubleVecHint == DoubleVecHint::Vector)
+            {
+                snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, tmp1.reg);
+                build.jmp(stub.self);
+            }
+            else
+            {
+                emitCompareDoubleVecTagAndJump(stub, OP_B(inst), srcVal, index, tmp1.reg);
+                build.mov(tmp1.reg, qword[tmp2.reg + offsetof(UpVal, v)]);
+                build.vmovups(xmmword[tmp1.reg], srcVal);
+            }
+
+            stub.resume = build.setLabel();
+            coldVecStubs.push_back(stub);
+        }
+        else
+#endif
+        {
+            build.mov(tmp1.reg, qword[tmp2.reg + offsetof(UpVal, v)]);
+            build.vmovups(xmmword[tmp1.reg], regOp(OP_B(inst)));
+        }
 
         tmp1.free();
 
@@ -2607,38 +2935,49 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::JUMP_SLOT_MATCH:
     case IrCmd::CHECK_SLOT_MATCH:
     {
-        Label abort; // Used when guard aborts execution
+        Label fresh; // Used when guard aborts execution or jumps to a VM exit
         const IrOp& mismatchOp = inst.cmd == IrCmd::JUMP_SLOT_MATCH ? OP_D(inst) : OP_C(inst);
-        Label& mismatch = mismatchOp.kind == IrOpKind::Undef ? abort : labelOp(mismatchOp);
+        Label& mismatch = inst.cmd == IrCmd::JUMP_SLOT_MATCH ? (mismatchOp.kind == IrOpKind::Undef ? fresh : labelOp(mismatchOp))
+                                                             : getTargetLabel(mismatchOp, index, fresh);
 
         ScopedRegX64 tmp{regs, SizeX64::qword};
+        RegisterX64 node = regOp(OP_A(inst));
+        if (inst.cmd == IrCmd::CHECK_SLOT_MATCH && mismatchOp.kind == IrOpKind::Block && blockOp(mismatchOp).kind == IrBlockKind::ExitSync)
+        {
+            exitSyncInstIdx = index;
+            exitSyncAllocToken = regs.getAllocToken();
+        }
 
         // Check if node key tag is a string
-        build.mov(dwordReg(tmp.reg), luauNodeKeyTag(regOp(OP_A(inst))));
+        build.mov(dwordReg(tmp.reg), luauNodeKeyTag(node));
         build.and_(dwordReg(tmp.reg), kTKeyTagMask);
         build.cmp(dwordReg(tmp.reg), LUA_TSTRING);
         build.jcc(ConditionX64::NotEqual, mismatch);
 
         // Check that node key value matches the expected one
         build.mov(tmp.reg, luauConstantValue(vmConstOp(OP_B(inst))));
-        build.cmp(tmp.reg, luauNodeKeyValue(regOp(OP_A(inst))));
+        build.cmp(tmp.reg, luauNodeKeyValue(node));
         build.jcc(ConditionX64::NotEqual, mismatch);
 
         // Check that node value is not nil
-        build.cmp(dword[regOp(OP_A(inst)) + offsetof(LuaNode, val) + offsetof(TValue, tt)], encodeTagImm(LUA_TNIL));
+        build.cmp(dword[node + offsetof(LuaNode, val) + offsetof(TValue, tt)], encodeTagImm(LUA_TNIL));
         build.jcc(ConditionX64::Equal, mismatch);
 
         if (inst.cmd == IrCmd::JUMP_SLOT_MATCH)
         {
             jumpOrFallthrough(blockOp(OP_C(inst)), next);
         }
-        else if (mismatchOp.kind == IrOpKind::Undef)
+        else
         {
-            Label skip;
-            build.jmp(skip);
-            build.setLabel(abort);
-            build.ud2();
-            build.setLabel(skip);
+            if (mismatchOp.kind == IrOpKind::Undef)
+            {
+                Label skip;
+                build.jmp(skip);
+                build.setLabel(fresh);
+                build.ud2();
+                build.setLabel(skip);
+            }
+            finalizeTargetLabel(mismatchOp, index, fresh);
         }
         break;
     }
@@ -2917,8 +3256,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         break;
     }
     case IrCmd::BARRIER_OBJ:
-        callBarrierObject(regs, build, regOp(OP_A(inst)), OP_A(inst), noreg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)));
+    {
+        RegisterX64 objReg = regOp(OP_A(inst));
+        RegisterX64 valReg = OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+        callBarrierObject(regs, build, objReg, OP_A(inst), valReg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)));
         break;
+    }
     case IrCmd::BARRIER_TABLE_BACK:
         callBarrierTableFast(regs, build, regOp(OP_A(inst)), OP_A(inst));
         break;
@@ -2927,17 +3270,17 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         Label skip;
 
         ScopedRegX64 tmp{regs, SizeX64::qword};
+        RegisterX64 objReg = regOp(OP_A(inst));
+        RegisterX64 valReg = OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
 
-        checkObjectBarrierConditions(
-            build, tmp.reg, regOp(OP_A(inst)), noreg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)), skip
-        );
+        checkObjectBarrierConditions(build, tmp.reg, objReg, valReg, OP_B(inst), OP_C(inst).kind == IrOpKind::Undef ? -1 : tagOp(OP_C(inst)), skip);
 
         {
             ScopedSpills spillGuard(regs);
 
             IrCallWrapperX64 callWrap(regs, build, index);
             callWrap.addArgument(SizeX64::qword, rState);
-            callWrap.addArgument(SizeX64::qword, regOp(OP_A(inst)), OP_A(inst));
+            callWrap.addArgument(SizeX64::qword, objReg, OP_A(inst));
             callWrap.addArgument(SizeX64::qword, tmp);
             callWrap.call(qword[rNativeContext + offsetof(NativeContext, luaC_barriertable)]);
         }
@@ -3011,7 +3354,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::RETURN:
         regs.assertAllFree();
         regs.assertNoSpills();
-        emitInstReturn(build, helpers, vmRegOp(OP_A(inst)), intOp(OP_B(inst)), function.variadic);
+        emitInstReturn(build, helpers, vmRegOp(OP_A(inst)), intOp(OP_B(inst)), function.variadic, inst.doubleVecHint == DoubleVecHint::NonVector);
         break;
     case IrCmd::FORGLOOP:
         regs.assertAllFree();
@@ -4123,6 +4466,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
 void IrLoweringX64::startBlock(const IrBlock& curr)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    currBlockStart = curr.start;
+    cachedTagSrcInst = kInvalidInstIdx;
+    cachedTagInst = kInvalidInstIdx;
+#endif
     if (curr.startpc != kBlockNoStartPc)
         allocAndIncrementCounterAt(
             curr.kind == IrBlockKind::Fallback ? CodeGenCounter::FallbackBlockExecuted : CodeGenCounter::RegularBlockExecuted, curr.startpc
@@ -4188,6 +4536,10 @@ void IrLoweringX64::finishFunction()
         }
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+    emitColdVecStubs();
+#endif
+
     // An undefined instruction is placed after the function to be used as an aborting jump offset
     function.endLocation = build.getLabelOffset(build.setLabel());
     build.ud2();
@@ -4201,6 +4553,266 @@ void IrLoweringX64::finishFunction()
             stats->maxSpillSlotsUsed = regs.maxUsedSlot;
     }
 }
+
+#if LUA_VECTOR_DOUBLE == 1
+void IrLoweringX64::snapshotColdRegs(uint16_t& liveGprMask, uint16_t& liveXmmMask, RegisterX64 excludeGpr1, RegisterX64 excludeGpr2) const
+{
+    uint16_t volGpr = getVolatileGprMaskX64(build.abi);
+    uint16_t volXmm = getVolatileXmmMaskX64(build.abi);
+
+    liveGprMask = 0;
+    for (uint8_t i = 0; i < 16; ++i)
+    {
+        if (!regs.freeGprMap[i] && (volGpr & (1u << i)))
+            liveGprMask |= uint16_t(1u << i);
+    }
+
+    if (excludeGpr1 != noreg)
+        liveGprMask &= uint16_t(~(1u << excludeGpr1.index));
+    if (excludeGpr2 != noreg)
+        liveGprMask &= uint16_t(~(1u << excludeGpr2.index));
+
+    liveXmmMask = 0;
+    for (uint8_t i = 0; i < regs.usableXmmRegCount; ++i)
+    {
+        if (!regs.freeXmmMap[i] && (volXmm & (1u << i)))
+            liveXmmMask |= uint16_t(1u << i);
+    }
+}
+
+void IrLoweringX64::emitCompareDoubleVecTagAndJump(ColdVecStub& stub, IrOp valOp, RegisterX64 srcVal, uint32_t index, RegisterX64 excludeGpr)
+{
+    if (cachedTagSrcInst == valOp.index && cachedTagInst != kInvalidInstIdx)
+    {
+        IrInst& tagInst = function.instructions[cachedTagInst];
+        if (tagInst.lastUse >= index && !tagInst.spilled && !tagInst.needsReload && tagInst.regX64 != noreg)
+        {
+            build.cmp(tagInst.regX64, encodeTagImm(LUA_TVECTOR));
+            snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, excludeGpr);
+            build.jcc(ConditionX64::Equal, stub.self);
+            return;
+        }
+    }
+
+    if (valOp.kind == IrOpKind::Inst && currBlockStart != kInvalidInstIdx)
+    {
+        uint32_t srcIdx = valOp.index;
+        if (srcIdx >= currBlockStart && srcIdx < index)
+        {
+            IrInst& srcInst = function.instructions[srcIdx];
+            if (srcInst.cmd == IrCmd::LOAD_TVALUE)
+            {
+                bool safe = true;
+                for (uint32_t k = srcIdx + 1; k < index; ++k)
+                {
+                    if (canInterfereWithMemoryTag(function.instructions[k].cmd))
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe)
+                {
+                    IrOp srcOp = OP_A(srcInst);
+                    int srcOff = HAS_OP_B(srcInst) ? intOp(OP_B(srcInst)) : 0;
+                    if (srcOp.kind == IrOpKind::VmReg && srcOff == 0)
+                    {
+                        build.cmp(luauRegTag(vmRegOp(srcOp)), encodeTagImm(LUA_TVECTOR));
+                        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, excludeGpr);
+                        build.jcc(ConditionX64::Equal, stub.self);
+                        return;
+                    }
+                    if (srcOp.kind == IrOpKind::VmConst && srcOff == 0)
+                    {
+                        build.cmp(luauConstantTag(vmConstOp(srcOp)), encodeTagImm(LUA_TVECTOR));
+                        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, excludeGpr);
+                        build.jcc(ConditionX64::Equal, stub.self);
+                        return;
+                    }
+                    if (srcOp.kind == IrOpKind::Inst)
+                    {
+                        const IrInst& ptrInst = function.instructions[srcOp.index];
+                        if (ptrInst.lastUse >= index && !ptrInst.spilled && !ptrInst.needsReload && ptrInst.regX64 != noreg)
+                        {
+                            build.cmp(dword[ptrInst.regX64 + srcOff + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+                            snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, excludeGpr);
+                            build.jcc(ConditionX64::Equal, stub.self);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (excludeGpr != noreg)
+    {
+        build.vpextrd(dwordReg(excludeGpr), srcVal, 3);
+        build.cmp(dwordReg(excludeGpr), encodeTagImm(LUA_TVECTOR));
+        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, excludeGpr);
+        build.jcc(ConditionX64::Equal, stub.self);
+    }
+    else
+    {
+        ScopedRegX64 tagTmp{regs, SizeX64::dword};
+        build.vpextrd(tagTmp.reg, srcVal, 3);
+        build.cmp(tagTmp.reg, encodeTagImm(LUA_TVECTOR));
+        snapshotColdRegs(stub.liveGprMask, stub.liveXmmMask, tagTmp.reg);
+        build.jcc(ConditionX64::Equal, stub.self);
+    }
+}
+
+void IrLoweringX64::emitColdVecStubs()
+{
+    if (coldVecStubs.empty())
+        return;
+
+    if (logger && logger->options.includeAssembly)
+        logger->formatAppend("; owner-local double vector cold stubs\n");
+
+    uint16_t volGpr = getVolatileGprMaskX64(build.abi);
+    RegisterX64 arg0 = IrCallWrapperX64::suggestArgumentRegister<0>(SizeX64::qword, build);
+    RegisterX64 arg1 = IrCallWrapperX64::suggestArgumentRegister<1>(SizeX64::qword, build);
+
+    for (ColdVecStub& stub : coldVecStubs)
+    {
+        build.setLabel(stub.self);
+
+        switch (stub.kind)
+        {
+        case ColdVecStubKind::EnsureStackLanes:
+        {
+            emitSaveColdRegsX64(build, stub.liveGprMask, stub.liveXmmMask);
+            build.mov(arg0, rState);
+            build.call(qword[rNativeContext + offsetof(NativeContext, ensureStackLanes)]);
+            if (stub.outReg != rax)
+                build.mov(stub.outReg, rax);
+            emitRestoreColdRegsX64(build, stub.liveGprMask, stub.liveXmmMask);
+            build.jmp(stub.resume);
+            break;
+        }
+        case ColdVecStubKind::GetTableArrLanes:
+        {
+            uint16_t inputGpr = (volGpr & (1u << stub.ownerReg.index)) ? uint16_t(1u << stub.ownerReg.index) : 0;
+            uint16_t saveGpr = stub.liveGprMask | inputGpr;
+            emitSaveColdRegsX64(build, saveGpr, stub.liveXmmMask);
+            build.mov(arg0, rState);
+            loadColdGprX64(build, arg1, stub.ownerReg, saveGpr);
+            build.call(qword[rNativeContext + offsetof(NativeContext, getTableArrLanes)]);
+            if (stub.outReg != rax)
+                build.mov(stub.outReg, rax);
+            emitRestoreColdRegsX64(build, stub.liveGprMask, stub.liveXmmMask);
+            build.jmp(stub.resume);
+            break;
+        }
+        case ColdVecStubKind::CopyVec2Stack:
+        {
+            uint16_t fastGpr = stub.liveGprMask & kFastScratchGprX64;
+            emitSaveColdRegsX64(build, fastGpr, 0);
+
+            Label afterHelper;
+            Label& retTarget = fastGpr == 0 ? stub.resume : afterHelper;
+
+            build.lea(rax, luauRegAddress(stub.dstDisp));
+            build.vmovq(r10, stub.srcValReg);
+            build.lea(r11, retTarget);
+            build.jmp(helpers.copyVec2Stack);
+
+            if (fastGpr != 0)
+            {
+                build.setLabel(afterHelper);
+                emitRestoreColdRegsX64(build, fastGpr, 0);
+                build.jmp(stub.resume);
+            }
+            break;
+        }
+        case ColdVecStubKind::CopyVec2Heap:
+        {
+            uint16_t inputGpr = 0;
+            if (stub.ownerReg != noreg && (volGpr & (1u << stub.ownerReg.index)))
+                inputGpr |= uint16_t(1u << stub.ownerReg.index);
+            if (stub.dstBaseReg != noreg && (volGpr & (1u << stub.dstBaseReg.index)))
+                inputGpr |= uint16_t(1u << stub.dstBaseReg.index);
+            if (stub.arrLanesReg != noreg && (volGpr & (1u << stub.arrLanesReg.index)))
+                inputGpr |= uint16_t(1u << stub.arrLanesReg.index);
+
+            uint16_t fastSaveGpr = (stub.liveGprMask | inputGpr) & kFastScratchGprX64;
+            uint16_t fastRestoreGpr = stub.liveGprMask & kFastScratchGprX64;
+            emitSaveColdRegsX64(build, fastSaveGpr, 0);
+
+            Label afterHelper;
+            Label& retTarget = fastRestoreGpr == 0 ? stub.resume : afterHelper;
+            build.lea(rax, retTarget);
+            build.mov(qword[sColdSaveArea + kColdRetAddrOffsetX64], rax);
+
+            if (stub.arrLanesReg != noreg)
+            {
+                loadColdGprX64(build, rax, stub.arrLanesReg, fastSaveGpr);
+                build.mov(qword[sTemporarySlot + 0], rax);
+            }
+
+            loadColdGprX64(build, rax, stub.dstBaseReg, fastSaveGpr);
+            if (stub.dstDisp != 0)
+                build.add(rax, stub.dstDisp);
+            loadColdGprX64(build, r11, stub.ownerReg, fastSaveGpr);
+            build.vmovq(r10, stub.srcValReg);
+
+            Label* helperTarget = nullptr;
+            switch (stub.ownerKind)
+            {
+            case StoreOwnerKind::TableArr:
+                helperTarget = stub.arrLanesReg != noreg ? &helpers.copyVec2TableArrWithLanes : &helpers.copyVec2TableArr;
+                break;
+            case StoreOwnerKind::TableNode:
+                helperTarget = &helpers.copyVec2TableNode;
+                break;
+            case StoreOwnerKind::TableGeneric:
+                helperTarget = &helpers.copyVec2TableGeneric;
+                break;
+            case StoreOwnerKind::Closure:
+                helperTarget = &helpers.copyVec2Closure;
+                break;
+            default:
+                CODEGEN_ASSERT(!"Unexpected StoreOwnerKind in CopyVec2Heap");
+                break;
+            }
+
+            build.jmp(*helperTarget);
+
+            if (fastRestoreGpr != 0)
+            {
+                build.setLabel(afterHelper);
+                emitRestoreColdRegsX64(build, fastRestoreGpr, 0);
+                build.jmp(stub.resume);
+            }
+            break;
+        }
+        case ColdVecStubKind::CopyVec2Upval:
+        {
+            uint16_t inputGpr = (volGpr & (1u << stub.ownerReg.index)) ? uint16_t(1u << stub.ownerReg.index) : 0;
+            uint16_t fastSaveGpr = (stub.liveGprMask | inputGpr) & kFastScratchGprX64;
+            uint16_t fastRestoreGpr = stub.liveGprMask & kFastScratchGprX64;
+            emitSaveColdRegsX64(build, fastSaveGpr, 0);
+
+            Label afterHelper;
+            Label& retTarget = fastRestoreGpr == 0 ? stub.resume : afterHelper;
+            loadColdGprX64(build, rax, stub.ownerReg, fastSaveGpr);
+            build.vmovq(r10, stub.srcValReg);
+            build.lea(r11, retTarget);
+            build.jmp(helpers.copyVec2Upval);
+
+            if (fastRestoreGpr != 0)
+            {
+                build.setLabel(afterHelper);
+                emitRestoreColdRegsX64(build, fastRestoreGpr, 0);
+                build.jmp(stub.resume);
+            }
+            break;
+        }
+        }
+    }
+}
+#endif
 
 bool IrLoweringX64::hasError() const
 {
@@ -4586,7 +5198,7 @@ RegisterX64 IrLoweringX64::regOp(IrOp op)
 OperandX64 IrLoweringX64::bufferAddrOp(IrOp bufferOp, IrOp indexOp, uint8_t tag)
 {
     CODEGEN_ASSERT(tag == LUA_TUSERDATA || tag == LUA_TBUFFER || tag == LUA_TVECTOR);
-    int dataOffset = tag == LUA_TBUFFER ? offsetof(Buffer, data) : tag == LUA_TVECTOR ? offsetof(LuauVector, v) : offsetof(Udata, data);
+    int dataOffset = tag == LUA_TBUFFER ? offsetof(Buffer, data) : tag == LUA_TVECTOR ? 0 : offsetof(Udata, data);
 
     if (indexOp.kind == IrOpKind::Inst)
     {

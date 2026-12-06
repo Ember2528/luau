@@ -148,6 +148,43 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
 
         if (nresults == 1)
         {
+#if LUA_VECTOR_DOUBLE == 1
+            Label copyNil, vecCopy, copyDone;
+            build.test(results, results);
+            build.jcc(ConditionX64::Zero, copyNil);
+
+            build.mov(vali, qword[rState + offsetof(lua_State, top)]);
+            build.shl(results, kTValueSizeLog2);
+            build.sub(vali, qwordReg(results));
+
+            build.cmp(dword[vali + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+            build.jcc(ConditionX64::Equal, vecCopy);
+
+            build.vmovups(xmm0, xmmword[vali]);
+            build.vmovups(luauReg(ra), xmm0);
+            build.jmp(copyDone);
+
+            build.setLabel(vecCopy);
+            // Source is a live stack vector on L, so L->stacklanes is guaranteed non-null.
+            // Preserve ci (rdx) and cip (rcx); r8/r9 are free volatile registers here.
+            build.mov(r8, qword[rState + offsetof(lua_State, stacklanes)]);
+            build.mov(r9, rBase);
+            build.sub(r9, qword[rState + offsetof(lua_State, stack)]);
+            build.lea(r8, addr[r8 + r9 * 2 + int32_t(ra * sizeof(DoubleVectorLanes))]);
+            build.mov(r9, qword[vali + offsetof(TValue, value)]);
+            build.vmovups(xmm0, xmmword[r9]);
+            build.vmovups(xmm1, xmmword[r9 + 16]);
+            build.vmovups(xmmword[r8], xmm0);
+            build.vmovups(xmmword[r8 + 16], xmm1);
+            build.mov(luauRegValue(ra), r8);
+            build.mov(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+            build.jmp(copyDone);
+
+            build.setLabel(copyNil);
+            build.mov(luauRegTag(ra), encodeTagImm(LUA_TNIL));
+
+            build.setLabel(copyDone);
+#else
             // Opportunistically copy the result we expected from (L->top - results)
             build.mov(vali, qword[rState + offsetof(lua_State, top)]);
             build.shl(results, kTValueSizeLog2);
@@ -162,6 +199,7 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
             build.jcc(ConditionX64::NotZero, skipnil);
             build.mov(luauRegTag(ra), encodeTagImm(LUA_TNIL));
             build.setLabel(skipnil);
+#endif
         }
 
         // L->ci = cip
@@ -173,7 +211,7 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
     }
 }
 
-void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, int actualResults, bool functionVariadic)
+void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, int actualResults, bool functionVariadic, bool knownNonVector)
 {
     RegisterX64 res = rdi;
     RegisterX64 written = ecx;
@@ -197,8 +235,41 @@ void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, i
     {
         // fast path: minimizes res adjustments
         // note that we skipped res computation for this specific case above
+#if LUA_VECTOR_DOUBLE == 1
+        if (knownNonVector)
+        {
+            build.vmovups(xmm0, luauReg(ra));
+            build.vmovups(xmmword[rBase - sizeof(TValue)], xmm0);
+        }
+        else
+        {
+            Label vecCopy, copyDone;
+            build.cmp(luauRegTag(ra), encodeTagImm(LUA_TVECTOR));
+            build.jcc(ConditionX64::Equal, vecCopy);
+            build.vmovups(xmm0, luauReg(ra));
+            build.vmovups(xmmword[rBase - sizeof(TValue)], xmm0);
+            build.jmp(copyDone);
+
+            build.setLabel(vecCopy);
+            build.mov(rax, qword[rState + offsetof(lua_State, stacklanes)]);
+            build.mov(rdx, rBase);
+            build.sub(rdx, qword[rState + offsetof(lua_State, stack)]);
+            build.lea(rax, addr[rax + rdx * 2 + (-int32_t(sizeof(DoubleVectorLanes)))]);
+            build.mov(rsi, luauRegValue(ra));
+            build.vmovups(xmm0, xmmword[rsi]);
+            build.vmovups(xmm1, xmmword[rsi + 16]);
+            build.vmovups(xmmword[rax], xmm0);
+            build.vmovups(xmmword[rax + 16], xmm1);
+            build.mov(qword[rBase - sizeof(TValue) + offsetof(TValue, value)], rax);
+            build.mov(dword[rBase - sizeof(TValue) + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+
+            build.setLabel(copyDone);
+        }
+#else
+        (void)knownNonVector;
         build.vmovups(xmm0, luauReg(ra));
         build.vmovups(xmmword[rBase - sizeof(TValue)], xmm0);
+#endif
         build.mov(res, rBase);
         build.mov(written, 1);
         build.jmp(helpers.return_);
@@ -207,8 +278,40 @@ void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, i
     {
         for (int r = 0; r < actualResults; ++r)
         {
+#if LUA_VECTOR_DOUBLE == 1
+            if (knownNonVector)
+            {
+                build.vmovups(xmm0, luauReg(ra + r));
+                build.vmovups(xmmword[res + r * sizeof(TValue)], xmm0);
+            }
+            else
+            {
+                Label vecCopy, copyDone;
+                build.cmp(luauRegTag(ra + r), encodeTagImm(LUA_TVECTOR));
+                build.jcc(ConditionX64::Equal, vecCopy);
+                build.vmovups(xmm0, luauReg(ra + r));
+                build.vmovups(xmmword[res + r * sizeof(TValue)], xmm0);
+                build.jmp(copyDone);
+
+                build.setLabel(vecCopy);
+                build.mov(rax, qword[rState + offsetof(lua_State, stacklanes)]);
+                build.mov(rdx, res);
+                build.sub(rdx, qword[rState + offsetof(lua_State, stack)]);
+                build.lea(rax, addr[rax + rdx * 2 + int32_t(r * sizeof(DoubleVectorLanes))]);
+                build.mov(rsi, luauRegValue(ra + r));
+                build.vmovups(xmm0, xmmword[rsi]);
+                build.vmovups(xmm1, xmmword[rsi + 16]);
+                build.vmovups(xmmword[rax], xmm0);
+                build.vmovups(xmmword[rax + 16], xmm1);
+                build.mov(qword[res + r * sizeof(TValue) + offsetof(TValue, value)], rax);
+                build.mov(dword[res + r * sizeof(TValue) + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+
+                build.setLabel(copyDone);
+            }
+#else
             build.vmovups(xmm0, luauReg(ra + r));
             build.vmovups(xmmword[res + r * sizeof(TValue)], xmm0);
+#endif
         }
         build.add(res, actualResults * sizeof(TValue));
         build.mov(written, actualResults);
@@ -238,9 +341,62 @@ void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, i
             build.jcc(ConditionX64::NotBelow, exitValueLoop);
         }
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (!knownNonVector)
+        {
+            Label vecLoop, fastLoop;
+            build.cmp(qword[rState + offsetof(lua_State, stacklanes)], 0);
+            build.jcc(ConditionX64::NotEqual, vecLoop);
+
+            build.setLabel(fastLoop);
+            build.vmovups(xmm0, xmmword[vali]);
+            build.vmovups(xmmword[res], xmm0);
+            build.add(vali, sizeof(TValue));
+            build.add(res, sizeof(TValue));
+            build.inc(written);
+            build.cmp(vali, valend);
+            build.jcc(ConditionX64::Below, fastLoop);
+            build.jmp(helpers.return_);
+
+            build.setLabel(vecLoop);
+        }
+#endif
+
         build.setLabel(repeatValueLoop);
+#if LUA_VECTOR_DOUBLE == 1
+        if (knownNonVector)
+        {
+            build.vmovups(xmm0, xmmword[vali]);
+            build.vmovups(xmmword[res], xmm0);
+        }
+        else
+        {
+            Label vecCopy, elemDone;
+            build.cmp(dword[vali + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+            build.jcc(ConditionX64::Equal, vecCopy);
+            build.vmovups(xmm0, xmmword[vali]);
+            build.vmovups(xmmword[res], xmm0);
+            build.jmp(elemDone);
+
+            build.setLabel(vecCopy);
+            build.mov(r8, qword[rState + offsetof(lua_State, stacklanes)]);
+            build.mov(r9, res);
+            build.sub(r9, qword[rState + offsetof(lua_State, stack)]);
+            build.lea(r8, addr[r8 + r9 * 2]);
+            build.mov(r9, qword[vali + offsetof(TValue, value)]);
+            build.vmovups(xmm0, xmmword[r9]);
+            build.vmovups(xmm1, xmmword[r9 + 16]);
+            build.vmovups(xmmword[r8], xmm0);
+            build.vmovups(xmmword[r8 + 16], xmm1);
+            build.mov(qword[res + offsetof(TValue, value)], r8);
+            build.mov(dword[res + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+
+            build.setLabel(elemDone);
+        }
+#else
         build.vmovups(xmm0, xmmword[vali]);
         build.vmovups(xmmword[res], xmm0);
+#endif
         build.add(vali, sizeof(TValue));
         build.add(res, sizeof(TValue));
         build.inc(written);
@@ -313,6 +469,12 @@ void emitInstSetList(IrRegAllocX64& regs, AssemblyBuilderX64& build, int ra, int
 
     build.mov(arrayDst, qword[table + offsetof(LuaTable, array)]);
 
+#if LUA_VECTOR_DOUBLE == 1
+    Label vecSetList, afterSetList;
+    build.cmp(qword[rState + offsetof(lua_State, stacklanes)], 0);
+    build.jcc(ConditionX64::NotEqual, vecSetList);
+#endif
+
     const int kUnrollSetListLimit = 4;
 
     if (count != LUA_MULTRET && count <= kUnrollSetListLimit)
@@ -354,6 +516,41 @@ void emitInstSetList(IrRegAllocX64& regs, AssemblyBuilderX64& build, int ra, int
 
         build.setLabel(endLoop);
     }
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.jmp(afterSetList);
+
+    build.setLabel(vecSetList);
+    {
+        RegisterX64 dstPtr = regs.takeReg(arrayDst, kInvalidInstIdx);
+        if (index != 1)
+            build.add(dstPtr, int32_t((index - 1) * sizeof(TValue)));
+
+        RegisterX64 cnt = noreg;
+        if (count == LUA_MULTRET)
+        {
+            cnt = regs.takeReg(ecx, kInvalidInstIdx);
+            build.mov(cnt, dwordReg(cscaled));
+            build.shr(cnt, kTValueSizeLog2);
+        }
+
+        IrCallWrapperX64 callWrapper(regs, build);
+        callWrapper.addArgument(SizeX64::qword, rState);
+        callWrapper.addArgument(SizeX64::qword, table);
+        callWrapper.addArgument(SizeX64::qword, dstPtr);
+        callWrapper.addArgument(SizeX64::qword, luauRegAddress(rb));
+        if (count == LUA_MULTRET)
+            callWrapper.addArgument(SizeX64::dword, cnt);
+        else
+            callWrapper.addArgument(SizeX64::dword, count);
+        callWrapper.call(qword[rNativeContext + offsetof(NativeContext, copyRange2TableArr)]);
+
+        table = regs.takeReg(rax, kInvalidInstIdx);
+        build.mov(table, luauRegValue(ra));
+    }
+
+    build.setLabel(afterSetList);
+#endif
 
     callBarrierTableFast(regs, build, table, {});
 }
@@ -408,9 +605,29 @@ void emitInstForGLoop(IrRegAllocX64& regs, AssemblyBuilderX64& build, int ra, in
     build.mov(luauRegTag(ra + 3), encodeTagImm(LUA_TNUMBER));
 
     // setobj2s(L, ra + 4, e);
+#if LUA_VECTOR_DOUBLE == 1
+    {
+        Label copyVec;
+        build.cmp(dword[elemPtr + offsetof(TValue, tt)], encodeTagImm(LUA_TVECTOR));
+        build.jcc(ConditionX64::Equal, copyVec);
+        setLuauReg(build, xmm2, ra + 4, xmmword[elemPtr]);
+        build.jmp(loopRepeat);
+
+        build.setLabel(copyVec);
+        RegisterX64 srcPtr = regs.takeReg(elemPtr, kInvalidInstIdx);
+        build.mov(srcPtr, qword[srcPtr + offsetof(TValue, value)]);
+        IrCallWrapperX64 callWrapper(regs, build);
+        callWrapper.addArgument(SizeX64::qword, rState);
+        callWrapper.addArgument(SizeX64::qword, luauRegAddress(ra + 4));
+        callWrapper.addArgument(SizeX64::qword, srcPtr);
+        callWrapper.call(qword[rNativeContext + offsetof(NativeContext, copyVecPtr2Stack)]);
+        build.jmp(loopRepeat);
+    }
+#else
     setLuauReg(build, xmm2, ra + 4, xmmword[elemPtr]);
 
     build.jmp(loopRepeat);
+#endif
 
     build.setLabel(skipArrayNil);
 
