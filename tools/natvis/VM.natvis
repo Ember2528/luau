@@ -7,7 +7,7 @@
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TBOOLEAN">{(tt.bits &amp; 0x10) != 0}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TLIGHTUSERDATA">lightuserdata {(uintptr_t)value.p,h} tag: {extra}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TNUMBER">number = {value.n}</DisplayString>
-    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TVECTOR">vector = {value.gc-&gt;vec}</DisplayString>
+    <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TVECTOR">vector = {((double*)value.p)[0]}, {((double*)value.p)[1]}, {((double*)value.p)[2]}, {((double*)value.p)[3]}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TSTRING">{value.gc->ts}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TTABLE">{value.gc->h}</DisplayString>
     <DisplayString Condition="(tt.bits &amp; 0x0f) == lua_Type::LUA_TFUNCTION">function {value.gc->cl,view(short)}</DisplayString>

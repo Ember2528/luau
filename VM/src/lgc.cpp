@@ -294,11 +294,6 @@ static void reallymarkobject(global_State* g, GCObject* o)
         g->gray = o;
         break;
     }
-    case LUA_TVECTOR:
-    {
-        gray2black(o); // vectors are never gray
-        return;
-    }
     case LUA_TBUFFER:
     {
         gray2black(o); // buffers are never gray
@@ -806,9 +801,6 @@ static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
     case LUA_TUSERDATA:
         luaU_freeudata(L, gco2u(o), page);
         break;
-    case LUA_TVECTOR:
-        luaM_freevector(L, gco2vec(o), page);
-        break;
     case LUA_TBUFFER:
         luaB_freebuffer(L, gco2buf(o), page);
         break;
@@ -1188,9 +1180,6 @@ static size_t sweeppageset(lua_State* L, lua_Page*& pageset, size_t cost, size_t
             break;
         case LUA_TBUFFER:
             steps = sweepgcopage<LUA_TBUFFER>(L, pageset);
-            break;
-        case LUA_TVECTOR:
-            steps = luaM_sweepvectorpage(L, pageset, otherwhite(L->global), luaC_white(L->global));
             break;
         default:
             LUAU_ASSERT(!"unexpected sweep pageset type");

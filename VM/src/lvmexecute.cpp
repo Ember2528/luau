@@ -456,7 +456,7 @@ reentry:
 
                 if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                 {
-                    setobj2t(L, gval(n), ra);
+                    setobj2tablenode(L, h, gval(n), ra);
                     luaC_barriert(L, h, ra);
                     VM_NEXT();
                 }
@@ -491,7 +491,7 @@ reentry:
                 TValue* ur = VM_UV(LUAU_INSN_B(insn));
                 UpVal* uv = upvalue(ur);
 
-                setobj(L, uv->v, ra);
+                setobj2upval(L, uv, ra);
                 luaC_barrier(L, uv, ra);
                 VM_NEXT();
             }
@@ -747,7 +747,7 @@ reentry:
                     // fast-path: value is in expected slot
                     if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n)) && !h->readonly))
                     {
-                        setobj2t(L, gval(n), ra);
+                        setobj2tablenode(L, h, gval(n), ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -759,7 +759,7 @@ reentry:
                         int cachedslot = gval2slot(h, res);
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, cachedslot);
-                        setobj2t(L, res, ra);
+                        setobj2tablenode(L, h, res, ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -827,14 +827,12 @@ reentry:
                             VM_NEXT();
                         }
                     }
-#if LUA_VECTOR_DOUBLE == 0
                     else if (ttisvector(rc) && !h->metatable)
                     {
                         const TValue* res = luaH_getvectorinline(h, vvalue(rc));
                         setobj2s(L, ra, res);
                         VM_NEXT();
                     }
-#endif
 
                     // fall through to slow path
                 }
@@ -862,7 +860,7 @@ reentry:
                     // index has to be an exact integer and in-bounds for the array portion
                     if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && !h->readonly && double(index) == indexd))
                     {
-                        setobj2t(L, &h->array[unsigned(index - 1)], ra);
+                        setobj2tablearr(L, h, int(unsigned(index - 1)), ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -917,7 +915,7 @@ reentry:
 
                     if (LUAU_LIKELY(unsigned(c) < unsigned(h->sizearray) && !h->metatable && !h->readonly))
                     {
-                        setobj2t(L, &h->array[c], ra);
+                        setobj2tablearr(L, h, c, ra);
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
@@ -954,7 +952,7 @@ reentry:
                     switch (LUAU_INSN_A(uinsn))
                     {
                     case LCT_VAL:
-                        setobj(L, &ncl->l.uprefs[ui], VM_REG(LUAU_INSN_B(uinsn)));
+                        setobj2closure(L, ncl, &ncl->l.uprefs[ui], VM_REG(LUAU_INSN_B(uinsn)));
                         break;
 
                     case LCT_REF:
@@ -962,7 +960,7 @@ reentry:
                         break;
 
                     case LCT_UPVAL:
-                        setobj(L, &ncl->l.uprefs[ui], VM_UV(LUAU_INSN_B(uinsn)));
+                        setobj2closure(L, ncl, &ncl->l.uprefs[ui], VM_UV(LUAU_INSN_B(uinsn)));
                         break;
 
                     default:
@@ -1189,8 +1187,21 @@ reentry:
                     StkId valend = L->top;
 
                     int i;
+#if LUA_VECTOR_DOUBLE == 1
+                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    {
+                        for (i = nresults; i != 0 && vali < valend; i--)
+                            setobj2s_novec(L, res++, vali++);
+                    }
+                    else
+                    {
+                        for (i = nresults; i != 0 && vali < valend; i--)
+                            setobj2s(L, res++, vali++);
+                    }
+#else
                     for (i = nresults; i != 0 && vali < valend; i--)
                         setobj2s(L, res++, vali++);
+#endif
                     while (i-- > 0)
                         setnilvalue(res++);
 
@@ -1304,8 +1315,21 @@ reentry:
                     StkId valend = L->top;
 
                     int i;
+#if LUA_VECTOR_DOUBLE == 1
+                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    {
+                        for (i = nresults; i != 0 && vali < valend; i--)
+                            setobj2s_novec(L, res++, vali++);
+                    }
+                    else
+                    {
+                        for (i = nresults; i != 0 && vali < valend; i--)
+                            setobj2s(L, res++, vali++);
+                    }
+#else
                     for (i = nresults; i != 0 && vali < valend; i--)
                         setobj2s(L, res++, vali++);
+#endif
                     while (i-- > 0)
                         setnilvalue(res++);
 
@@ -1341,8 +1365,21 @@ reentry:
                 // copy return values into parent stack (but only up to nresults!), fill the rest with nil
                 // note: in MULTRET context nresults starts as -1 so i != 0 condition never activates intentionally
                 int i;
+#if LUA_VECTOR_DOUBLE == 1
+                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                {
+                    for (i = nresults; i != 0 && vali < valend; i--)
+                        setobj2s_novec(L, res++, vali++);
+                }
+                else
+                {
+                    for (i = nresults; i != 0 && vali < valend; i--)
+                        setobj2s(L, res++, vali++);
+                }
+#else
                 for (i = nresults; i != 0 && vali < valend; i--)
                     setobj2s(L, res++, vali++);
+#endif
                 while (i-- > 0)
                     setnilvalue(res++);
 
@@ -2542,8 +2579,21 @@ reentry:
 
                 TValue* array = h->array;
 
+#if LUA_VECTOR_DOUBLE == 1
+                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                {
+                    for (int i = 0; i < c; ++i)
+                        setobj(L, &array[index + i - 1], rb + i);
+                }
+                else
+                {
+                    for (int i = 0; i < c; ++i)
+                        setobj2tablearr(L, h, index + i - 1, rb + i);
+                }
+#else
                 for (int i = 0; i < c; ++i)
-                    setobj2t(L, &array[index + i - 1], rb + i);
+                    setobj2table(L, h, &array[index + i - 1], rb + i);
+#endif
 
                 luaC_barrierfast(L, h);
                 VM_NEXT();
@@ -2948,8 +2998,21 @@ reentry:
                     VM_PROTECT(luaD_checkstack(L, n));
                     VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn)); // previous call may change the stack
 
+#if LUA_VECTOR_DOUBLE == 1
+                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    {
+                        for (int j = 0; j < n; j++)
+                            setobj2s_novec(L, ra + j, base - n + j);
+                    }
+                    else
+                    {
+                        for (int j = 0; j < n; j++)
+                            setobj2s(L, ra + j, base - n + j);
+                    }
+#else
                     for (int j = 0; j < n; j++)
                         setobj2s(L, ra + j, base - n + j);
+#endif
 
                     L->top = ra + n;
                     VM_NEXT();
@@ -2958,8 +3021,21 @@ reentry:
                 {
                     VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
+#if LUA_VECTOR_DOUBLE == 1
+                    if (LUAU_LIKELY(L->stacklanes == nullptr))
+                    {
+                        for (int j = 0; j < b && j < n; j++)
+                            setobj2s_novec(L, ra + j, base - n + j);
+                    }
+                    else
+                    {
+                        for (int j = 0; j < b && j < n; j++)
+                            setobj2s(L, ra + j, base - n + j);
+                    }
+#else
                     for (int j = 0; j < b && j < n; j++)
                         setobj2s(L, ra + j, base - n + j);
+#endif
                     for (int j = n; j < b; j++)
                         setnilvalue(ra + j);
                     VM_NEXT();
@@ -3009,7 +3085,7 @@ reentry:
                     }
 
                     // this updates a newly created closure, or an existing closure created during preload, in which case we need a barrier
-                    setobj(L, &ncl->l.uprefs[ui], uv);
+                    setobj2closure(L, ncl, &ncl->l.uprefs[ui], uv);
                     luaC_barrier(L, ncl, uv);
                 }
 
@@ -3038,11 +3114,30 @@ reentry:
                 StkId fixed = base; // first fixed argument
                 base = L->top;      // final position of first argument
 
+#if LUA_VECTOR_DOUBLE == 1
+                if (LUAU_LIKELY(L->stacklanes == nullptr))
+                {
+                    for (int i = 0; i < numparams; ++i)
+                    {
+                        setobj2s_novec(L, base + i, fixed + i);
+                        setnilvalue(fixed + i);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < numparams; ++i)
+                    {
+                        setobj2s(L, base + i, fixed + i);
+                        setnilvalue(fixed + i);
+                    }
+                }
+#else
                 for (int i = 0; i < numparams; ++i)
                 {
                     setobj2s(L, base + i, fixed + i);
                     setnilvalue(fixed + i);
                 }
+#endif
 
                 // rewire our stack frame to point to the new base
                 L->ci->base = base;
@@ -3695,8 +3790,21 @@ reentry:
                         StkId valend = L->top;
 
                         int i;
+#if LUA_VECTOR_DOUBLE == 1
+                        if (LUAU_LIKELY(L->stacklanes == nullptr))
+                        {
+                            for (i = nresults; i != 0 && vali < valend; i--)
+                                setobj2s_novec(L, res++, vali++);
+                        }
+                        else
+                        {
+                            for (i = nresults; i != 0 && vali < valend; i--)
+                                setobj2s(L, res++, vali++);
+                        }
+#else
                         for (i = nresults; i != 0 && vali < valend; i--)
                             setobj2s(L, res++, vali++);
+#endif
                         while (i-- > 0)
                             setnilvalue(res++);
 
@@ -4001,7 +4109,7 @@ reentry:
                 uint32_t pindex = (aux & 0xffu) + cls->ownprivatefieldsstart;
                 LUAU_ASSERT(pindex < inst->numberofmembers);
 
-                setobj2class(L, &inst->members[pindex], ra);
+                setobj2object(L, inst, &inst->members[pindex], ra);
                 luaC_barrier(L, inst, ra);
 
                 VM_NEXT();
@@ -4144,8 +4252,21 @@ int luau_precall(lua_State* L, StkId func, int nresults)
         StkId valend = L->top;
 
         int i;
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_LIKELY(L->stacklanes == nullptr))
+        {
+            for (i = nresults; i != 0 && vali < valend; i--)
+                setobj2s_novec(L, res++, vali++);
+        }
+        else
+        {
+            for (i = nresults; i != 0 && vali < valend; i--)
+                setobj2s(L, res++, vali++);
+        }
+#else
         for (i = nresults; i != 0 && vali < valend; i--)
             setobj2s(L, res++, vali++);
+#endif
         while (i-- > 0)
             setnilvalue(res++);
 
@@ -4192,8 +4313,21 @@ void luau_poscall(lua_State* L, StkId first)
     StkId valend = L->top;
 
     int i;
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
+    {
+        for (i = ci->nresults; i != 0 && vali < valend; i--)
+            setobj2s_novec(L, res++, vali++);
+    }
+    else
+    {
+        for (i = ci->nresults; i != 0 && vali < valend; i--)
+            setobj2s(L, res++, vali++);
+    }
+#else
     for (i = ci->nresults; i != 0 && vali < valend; i--)
         setobj2s(L, res++, vali++);
+#endif
     while (i-- > 0)
         setnilvalue(res++);
 
@@ -4220,8 +4354,21 @@ void luau_pospcallsuccess(lua_State* L)
     {
         StkId vali = L->base + ci->errfunc;
         StkId valend = (calleeresults == LUA_MULTRET) ? L->top : (vali + calleeresults);
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_LIKELY(L->stacklanes == nullptr))
+        {
+            while (vali < valend)
+                setobj2s_novec(L, res++, vali++);
+        }
+        else
+        {
+            while (vali < valend)
+                setobj2s(L, res++, vali++);
+        }
+#else
         while (vali < valend)
             setobj2s(L, res++, vali++);
+#endif
     }
     else
     {

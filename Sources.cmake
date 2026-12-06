@@ -406,6 +406,7 @@ target_sources(Luau.VM PRIVATE
     VM/src/lnumprint.cpp
     VM/src/lobject.cpp
     VM/src/loslib.cpp
+    VM/src/lowner.cpp
     VM/src/lperf.cpp
     VM/src/lstate.cpp
     VM/src/lstring.cpp
@@ -435,6 +436,7 @@ target_sources(Luau.VM PRIVATE
     VM/src/lmem.h
     VM/src/lnumutils.h
     VM/src/lobject.h
+    VM/src/lowner.h
     VM/src/lstate.h
     VM/src/lstring.h
     VM/src/ltable.h

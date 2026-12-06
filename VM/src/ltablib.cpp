@@ -129,21 +129,47 @@ static void moveelements(lua_State* L, int srct, int dstt, int f, int e, int t, 
 
         if (t > e || t <= f || (dstt != srct && dst != src))
         {
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_LIKELY((src->marked & MARK_VEC_TABLE_LANES) == 0))
+            {
+                for (int i = 0; i < n; ++i)
+                    setobj(L, &dstarray[t + i - 1], &srcarray[f + i - 1]);
+            }
+            else
+            {
+                for (int i = 0; i < n; ++i)
+                    setobj2tablearr(L, dst, t + i - 1, &srcarray[f + i - 1]);
+            }
+#else
             for (int i = 0; i < n; ++i)
             {
                 TValue* s = &srcarray[f + i - 1];
                 TValue* d = &dstarray[t + i - 1];
-                setobj2t(L, d, s);
+                setobj2table(L, dst, d, s);
             }
+#endif
         }
         else
         {
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_LIKELY((src->marked & MARK_VEC_TABLE_LANES) == 0))
+            {
+                for (int i = n - 1; i >= 0; i--)
+                    setobj(L, &dstarray[(t + i) - 1], &srcarray[(f + i) - 1]);
+            }
+            else
+            {
+                for (int i = n - 1; i >= 0; i--)
+                    setobj2tablearr(L, dst, (t + i) - 1, &srcarray[(f + i) - 1]);
+            }
+#else
             for (int i = n - 1; i >= 0; i--)
             {
                 TValue* s = &srcarray[(f + i) - 1];
                 TValue* d = &dstarray[(t + i) - 1];
-                setobj2t(L, d, s);
+                setobj2table(L, dst, d, s);
             }
+#endif
         }
 
         luaC_barrierfast(L, dst);
@@ -347,11 +373,24 @@ static int tpack(lua_State* L)
 
     LuaTable* t = hvalue(L->top - 1);
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
+    {
+        for (int i = 0; i < n; ++i)
+            setobj(L, &t->array[i], L->base + i);
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
+            setobj2tablearr(L, t, i, L->base + i);
+    }
+#else
     for (int i = 0; i < n; ++i)
     {
         TValue* e = &t->array[i];
-        setobj2t(L, e, L->base + i);
+        setobj2table(L, t, e, L->base + i);
     }
+#endif
 
     // t.n = number of elements
     TValue* nv = luaH_setstr(L, t, luaS_newliteral(L, "n"));
@@ -376,8 +415,21 @@ static int tunpack(lua_State* L)
     // fast-path: direct array-to-stack copy
     if (i == 1 && int(n) <= t->sizearray)
     {
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_LIKELY((t->marked & MARK_VEC_TABLE_LANES) == 0))
+        {
+            for (i = 0; i < int(n); i++)
+                setobj2s_novec(L, L->top + i, &t->array[i]);
+        }
+        else
+        {
+            for (i = 0; i < int(n); i++)
+                setobj2s(L, L->top + i, &t->array[i]);
+        }
+#else
         for (i = 0; i < int(n); i++)
             setobj2s(L, L->top + i, &t->array[i]);
+#endif
         L->top += n;
     }
     else
@@ -413,10 +465,18 @@ inline void sort_swap(lua_State* L, LuaTable* t, int i, int j)
     LUAU_ASSERT(unsigned(i) < unsigned(n) && unsigned(j) < unsigned(n)); // contract maintained in sort_less after predicate call
 
     // no barrier required because both elements are in the array before and after the swap
+#if LUA_VECTOR_DOUBLE == 1
+    // Same-table TValues keep their existing owner-local lane pointers when swapped in place.
+    TValue temp;
+    setobj_sametable(L, &temp, &arr[i]);
+    setobj_sametable(L, &arr[i], &arr[j]);
+    setobj_sametable(L, &arr[j], &temp);
+#else
     TValue temp;
     setobj2s(L, &temp, &arr[i]);
-    setobj2t(L, &arr[i], &arr[j]);
-    setobj2t(L, &arr[j], &temp);
+    setobj2table(L, t, &arr[i], &arr[j]);
+    setobj2table(L, t, &arr[j], &temp);
+#endif
 }
 
 inline int sort_less(lua_State* L, LuaTable* t, int i, int j, SortPredicate pred)
@@ -579,11 +639,23 @@ static int tcreate(lua_State* L)
 
         StkId v = L->base + 1;
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_UNLIKELY(ttisvector(v)))
+        {
+            luaV_filltablearrvec(L, t, size, v);
+        }
+        else
+        {
+            for (int i = 0; i < size; ++i)
+                setobj(L, &t->array[i], v);
+        }
+#else
         for (int i = 0; i < size; ++i)
         {
             TValue* e = &t->array[i];
-            setobj2t(L, e, v);
+            setobj2table(L, t, e, v);
         }
+#endif
     }
     else
     {

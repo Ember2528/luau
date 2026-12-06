@@ -62,8 +62,3 @@ LUAI_FUNC lua_Page* luaM_getnextpage(lua_Page* page);
 
 LUAI_FUNC void luaM_visitpage(lua_Page* page, void* context, bool (*visitor)(void* context, lua_Page* page, GCObject* gco));
 LUAI_FUNC void luaM_visitgco(lua_State* L, void* context, bool (*visitor)(void* context, lua_Page* page, GCObject* gco));
-
-// specialized allocator for heap-allocated vectors
-LUAI_FUNC struct LuauVector* luaM_newvector(lua_State* L, double x, double y, double z, double w);
-LUAI_FUNC void luaM_freevector(lua_State* L, struct LuauVector* v, lua_Page* page);
-LUAI_FUNC int luaM_sweepvectorpage(lua_State* L, lua_Page* page, uint8_t deadmask, uint8_t newwhite);

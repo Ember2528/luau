@@ -1005,7 +1005,7 @@ static int luauF_rawset(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
             return -1;
 
         setobj2s(L, res, arg0);
-        setobj2t(L, luaH_set(L, t, args), args + 1);
+        setobj2table(L, t, luaH_set(L, t, args), args + 1);
         luaC_barriert(L, t, args + 1);
         return 1;
     }
@@ -1022,7 +1022,7 @@ static int luauF_tinsert(lua_State* L, StkId res, TValue* arg0, int nresults, St
             return -1;
 
         int pos = luaH_getn(t) + 1;
-        setobj2t(L, luaH_setnum(L, t, pos), args);
+        setobj2table(L, t, luaH_setnum(L, t, pos), args);
         luaC_barriert(L, t, args);
         return 0;
     }
@@ -1045,8 +1045,21 @@ static int luauF_tunpack(lua_State* L, StkId res, TValue* arg0, int nresults, St
         if (n >= 0 && n <= t->sizearray && cast_int(L->stack_last - res) >= n && n + nparams <= LUAI_MAXCSTACK)
         {
             TValue* array = t->array;
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_LIKELY((t->marked & MARK_VEC_TABLE_LANES) == 0))
+            {
+                for (int i = 0; i < n; ++i)
+                    setobj2s_novec(L, res + i, array + i);
+            }
+            else
+            {
+                for (int i = 0; i < n; ++i)
+                    setobj2s(L, res + i, array + i);
+            }
+#else
             for (int i = 0; i < n; ++i)
                 setobj2s(L, res + i, array + i);
+#endif
             expandstacklimit(L, res + n);
             return n;
         }
@@ -1975,8 +1988,20 @@ static int luauF_tablecreate(lua_State* L, StkId res, TValue* arg0, int nresults
         if (nparams >= 2)
         {
             TValue* v = args;
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY(ttisvector(v)))
+            {
+                luaV_filltablearrvec(L, t, size, v);
+            }
+            else
+            {
+                for (int i = 0; i < size; ++i)
+                    setobj(L, &t->array[i], v);
+            }
+#else
             for (int i = 0; i < size; ++i)
-                setobj2t(L, &t->array[i], v);
+                setobj2table(L, t, &t->array[i], v);
+#endif
         }
 
         sethvalue(L, res, t);

@@ -213,8 +213,21 @@ void lua_xmove(lua_State* from, lua_State* to, int n)
 
     StkId ttop = to->top;
     StkId ftop = from->top - n;
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(from->stacklanes == nullptr))
+    {
+        for (int i = 0; i < n; i++)
+            setobj2s_novec(to, ttop + i, ftop + i);
+    }
+    else
+    {
+        for (int i = 0; i < n; i++)
+            setobj2stack_err(from, to, ttop + i, ftop + i);
+    }
+#else
     for (int i = 0; i < n; i++)
         setobj2s(to, ttop + i, ftop + i);
+#endif
 
     from->top = ftop;
     to->top = ttop + n;
@@ -225,7 +238,7 @@ void lua_xpush(lua_State* from, lua_State* to, int idx)
     api_check(from, from->global == to->global);
     luaC_threadbarrier(to);
     ensure_stack_impl(to, from, 1);
-    setobj2s(to, to->top, index2addr(from, idx));
+    setobj2stack_err(from, to, to->top, index2addr(from, idx));
     api_incr_top(to);
 }
 
@@ -317,11 +330,19 @@ void lua_replace(lua_State* L, int idx)
         api_check(L, ttistable(L->top - 1));
         L->gt = hvalue(L->top - 1);
     }
-    else
+    else if (idx < LUA_GLOBALSINDEX) // function upvalue?
+    {
+        Closure* func = curr_func(L);
+        setobj2closure(L, func, o, L->top - 1);
+        luaC_barrier(L, func, L->top - 1);
+    }
+    else if (idx == LUA_REGISTRYINDEX)
     {
         setobj(L, o, L->top - 1);
-        if (idx < LUA_GLOBALSINDEX) // function upvalue?
-            luaC_barrier(L, curr_func(L), L->top - 1);
+    }
+    else
+    {
+        setobj2s(L, o, L->top - 1);
     }
     L->top--;
 }
@@ -768,7 +789,7 @@ void lua_pushcclosurek(lua_State* L, lua_CFunction fn, const char* debugname, in
 
     L->top -= nup;
     while (nup--)
-        setobj2n(L, &cl->c.upvals[nup], L->top + nup);
+        setobj2closure(L, cl, &cl->c.upvals[nup], L->top + nup);
     setclvalue(L, L->top, cl);
     LUAU_ASSERT(iswhite(obj2gco(cl)));
     api_incr_top(L);
@@ -985,10 +1006,11 @@ void lua_rawsetfield(lua_State* L, int idx, const char* k)
     api_checknelems(L, 1);
     StkId t = index2addr(L, idx);
     api_check(L, ttistable(t));
-    if (hvalue(t)->readonly)
+    LuaTable* h = hvalue(t);
+    if (h->readonly)
         luaG_readonlyerror(L);
-    setobj2t(L, luaH_setstr(L, hvalue(t), luaS_new(L, k)), L->top - 1);
-    luaC_barriert(L, hvalue(t), L->top - 1);
+    setobj2table(L, h, luaH_setstr(L, h, luaS_new(L, k)), L->top - 1);
+    luaC_barriert(L, h, L->top - 1);
     L->top--;
 }
 
@@ -997,10 +1019,11 @@ void lua_rawset(lua_State* L, int idx)
     api_checknelems(L, 2);
     StkId t = index2addr(L, idx);
     api_check(L, ttistable(t));
-    if (hvalue(t)->readonly)
+    LuaTable* h = hvalue(t);
+    if (h->readonly)
         luaG_readonlyerror(L);
-    setobj2t(L, luaH_set(L, hvalue(t), L->top - 2), L->top - 1);
-    luaC_barriert(L, hvalue(t), L->top - 1);
+    setobj2table(L, h, luaH_set(L, h, L->top - 2), L->top - 1);
+    luaC_barriert(L, h, L->top - 1);
     L->top -= 2;
 }
 
@@ -1009,10 +1032,11 @@ void lua_rawseti(lua_State* L, int idx, int n)
     api_checknelems(L, 1);
     StkId o = index2addr(L, idx);
     api_check(L, ttistable(o));
-    if (hvalue(o)->readonly)
+    LuaTable* h = hvalue(o);
+    if (h->readonly)
         luaG_readonlyerror(L);
-    setobj2t(L, luaH_setnum(L, hvalue(o), n), L->top - 1);
-    luaC_barriert(L, hvalue(o), L->top - 1);
+    setobj2table(L, h, luaH_setnum(L, h, n), L->top - 1);
+    luaC_barriert(L, h, L->top - 1);
     L->top--;
 }
 
@@ -1021,10 +1045,11 @@ void lua_rawsetptagged(lua_State* L, int idx, void* p, int tag)
     api_checknelems(L, 1);
     StkId o = index2addr(L, idx);
     api_check(L, ttistable(o));
-    if (hvalue(o)->readonly)
+    LuaTable* h = hvalue(o);
+    if (h->readonly)
         luaG_readonlyerror(L);
-    setobj2t(L, luaH_setp(L, hvalue(o), p, tag), L->top - 1);
-    luaC_barriert(L, hvalue(o), L->top - 1);
+    setobj2table(L, h, luaH_setp(L, h, p, tag), L->top - 1);
+    luaC_barriert(L, h, L->top - 1);
     L->top--;
 }
 
@@ -1376,7 +1401,7 @@ void lua_addfinalizer(lua_State* L, lua_State* co, int idx)
 
     // add a new item
     TValue* slot = luaH_setnum(L, co->finalizers, luaH_getn(co->finalizers) + 1);
-    setobj2t(L, slot, cb);
+    setobj2table(L, co->finalizers, slot, cb);
     luaC_barriert(L, co->finalizers, cb);
 }
 
@@ -1743,9 +1768,14 @@ const char* lua_setupvalue(lua_State* L, int funcindex, int n)
     const char* name = aux_upvalue(fi, n, &val);
     if (name)
     {
+        Closure* f = clvalue(fi);
+        const TValue* src = L->top - 1;
+        if (!f->isC && ttisupval(&f->l.uprefs[n - 1]))
+            setobj2upval(L, upvalue(&f->l.uprefs[n - 1]), src);
+        else
+            setobj2closure(L, f, val, src);
+        luaC_barrier(L, f, src);
         L->top--;
-        setobj(L, val, L->top);
-        luaC_barrier(L, clvalue(fi), L->top);
     }
     return name;
 }
@@ -1878,7 +1908,7 @@ int lua_ref(lua_State* L, int idx)
         TValue* slot = luaH_setnum(L, reg, ref);
         if (g->registryfree != 0)
             g->registryfree = int(nvalue(slot));
-        setobj2t(L, slot, p);
+        setobj2table(L, reg, slot, p);
         luaC_barriert(L, reg, p);
     }
     return ref;
@@ -1965,7 +1995,7 @@ int lua_weakref(lua_State* L, int idx)
             slot = luaH_setnum(L, weakregistry, ref);
         }
 
-        setobj2t(L, slot, p);
+        setobj2table(L, weakregistry, slot, p);
         luaC_barriert(L, weakregistry, p);
     }
     return ref;
@@ -2113,7 +2143,7 @@ void lua_clonefunction(lua_State* L, int idx)
     Closure* cl = clvalue(p);
     Closure* newcl = luaF_newLclosure(L, cl->nupvalues, L->gt, cl->l.p);
     for (int i = 0; i < cl->nupvalues; ++i)
-        setobj2n(L, &newcl->l.uprefs[i], &cl->l.uprefs[i]);
+        setobj2closure(L, newcl, &newcl->l.uprefs[i], &cl->l.uprefs[i]);
     setclvalue(L, L->top, newcl);
     api_incr_top(L);
 }

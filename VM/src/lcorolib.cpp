@@ -69,8 +69,21 @@ static LUAU_FORCEINLINE int auxresumefinishsuccess(lua_State* L, lua_State* co)
         StkId totop = L->top;
         StkId fromtop = co->top - nres;
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_LIKELY(co->stacklanes == nullptr))
+        {
+            for (int i = 0; i < nres; i++)
+                setobj2s_novec(L, totop + i, fromtop + i);
+        }
+        else
+        {
+            for (int i = 0; i < nres; i++)
+                setobj2s(L, totop + i, fromtop + i);
+        }
+#else
         for (int i = 0; i < nres; i++)
             setobj2s(L, totop + i, fromtop + i);
+#endif
 
         co->top = fromtop;
         L->top = totop + nres;

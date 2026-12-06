@@ -48,10 +48,13 @@ static_assert(
 );
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
-    luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
-    "Double vector NaNTag must use LUA_NANTAG_GC_BASE | LUA_TVECTOR"
+    LUA_NANTAG_DOUBLE_VEC == 0xffffff84u && luai_encodenantag(LUA_TVECTOR) == LUA_NANTAG_DOUBLE_VEC,
+    "Owner-local double vector NaNTag must occupy 0xffffff84 (LUA_NANTAG_BASE | LUA_TVECTOR)"
 );
-static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Double vector NaNTag must satisfy iscollectable");
+static_assert(
+    LUA_NANTAG_DOUBLE_VEC < LUA_NANTAG_COLLECTABLE_MIN && luai_decodenantag(LUA_NANTAG_DOUBLE_VEC) == LUA_TVECTOR,
+    "Owner-local double vector NaNTag must be non-collectable and decode to LUA_TVECTOR"
+);
 #endif
 const TValue luaO_nilobject_ = {};
 
@@ -97,22 +100,23 @@ static_assert(
     luai_fastnodekeytag(LUA_TBOOLEAN) == 0u && luai_fastnodekeytag(LUA_TFUNCTION) == 0u,
     "Special node key types must route to luaO_getspecialnodekey"
 );
-#if LUA_VECTOR_DOUBLE == 0
-static_assert(luai_fastnodekeytag(LUA_TVECTOR) == 0u, "Inline float vector node keys must route to luaO_getspecialnodekey");
-#else
-static_assert(luai_fastnodekeytag(LUA_TVECTOR) == luai_encodenantag(LUA_TVECTOR), "GC double vector node keys must use fast NaNTag LUT");
-#endif
+static_assert(luai_fastnodekeytag(LUA_TVECTOR) == 0u, "Vector node keys must route to luaO_getspecialnodekey");
 
-LUAU_NOINLINE void luaO_getspecialnodekey(TValue* out, const LuaNode* node)
+LUAU_NOINLINE void luaO_getspecialnodekey(lua_State* L, TValue* out, const LuaNode* node)
 {
-    uint32_t tt = node->key.tt;
 #if LUA_VECTOR_DOUBLE == 0
+    (void)L;
+#endif
+    uint32_t tt = node->key.tt;
     if (tt == LUA_TVECTOR)
     {
+#if LUA_VECTOR_DOUBLE == 0
         memcpy(out, node->key.value.p, sizeof(TValue));
+#else
+        luaV_copyvecptr2stack(L, out, static_cast<const double*>(node->key.value.p));
+#endif
         return;
     }
-#endif
     out->value = node->key.value;
     out->extra = 0;
     if (tt == LUA_TBOOLEAN)

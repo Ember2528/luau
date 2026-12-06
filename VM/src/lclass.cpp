@@ -145,7 +145,7 @@ void luaR_registerstaticmember(
     LUAU_ASSERT(iswhite(obj2gco(classObject)));
     LUAU_ASSERT(memberName != NULL);
 
-    setobj2class(L, &classObject->staticmembers[staticMemberOffset], val);
+    setobj2class(L, classObject, &classObject->staticmembers[staticMemberOffset], val);
 
     classObject->offsettomember[offset] = memberName;
 
@@ -315,7 +315,7 @@ LuauClass* luaR_inheritclass(lua_State* L, const LuauClass* child, LuauClass* pa
     // Private methods have no offsettomember/memberstooffset entries
     for (uint32_t i = 0; i < child->numberofprivatestaticmembers; i++)
     {
-        setobj2class(L, &newClass->privatestaticmembers[i], &child->privatestaticmembers[i]);
+        setobj2class(L, newClass, &newClass->privatestaticmembers[i], &child->privatestaticmembers[i]);
         numStaticMembersCopied++;
     }
 
@@ -339,7 +339,7 @@ void luaR_addpublicstaticmember(lua_State* L, LuauClass* classobject, TString* n
     const uint32_t offsetint = uint32_t(nvalue(offset));
     LUAU_ASSERT(offsetint >= classobject->numberofinstancemembers && offsetint < classobject->numberofmembers);
     LUAU_ASSERT(ttisfunction(value) && value->value.gc->gch.tt == LUA_TFUNCTION);
-    setobj2class(L, &classobject->staticmembers[offsetint - classobject->numberofinstancemembers], value);
+    setobj2class(L, classobject, &classobject->staticmembers[offsetint - classobject->numberofinstancemembers], value);
     luaC_barrier(L, classobject, value);
 
     classobject->hasuserinitinchain |= (name == luaS_newlstr(L, "__init", 6));
@@ -372,7 +372,7 @@ void luaR_addpublicstaticmember(lua_State* L, LuauClass* classobject, TString* n
             }
         }
         TValue* dest = luaH_setstr(L, classobject->instancemetatable, name);
-        setobj2t(L, dest, value);
+        setobj2table(L, classobject->instancemetatable, dest, value);
         luaC_barrier(L, classobject->instancemetatable, value);
     }
 }
@@ -393,7 +393,7 @@ void luaR_addprivatestaticmember(lua_State* L, LuauClass* classobject, uint8_t p
 {
     LUAU_ASSERT(classobject->staticmembers != nullptr);
     TValue* slot = luaR_privatestaticmember(classobject, pindex);
-    setobj2class(L, slot, value);
+    setobj2class(L, classobject, slot, value);
     luaC_barrier(L, classobject, value);
 }
 
@@ -487,7 +487,7 @@ int luaR_defaultcreateobject(lua_State* L)
         TValue key;
         setsvalue(L, &key, classobject->offsettomember[idx]);
         luaV_gettable(L, L->base + propSlot, &key, L->top - 1);
-        setobj(L, &classinst->members[idx], L->top - 1);
+        setobj2object(L, classinst, &classinst->members[idx], L->top - 1);
         luaC_barrier(L, classinst, &classinst->members[idx]);
     }
 
@@ -548,7 +548,7 @@ static void luaR_constructobjectpartial(lua_State* L, StkId target, LuauClass* k
     else
     {
         for (uint32_t i = 0; i < klass->numberofinstancemembers; i++)
-            setobj2n(L, &self->members[i], luaH_getstr(shape, klass->offsettomember[i]));
+            setobj2object(L, self, &self->members[i], luaH_getstr(shape, klass->offsettomember[i]));
     }
 
     setobjectvalue(L, target, self);
@@ -621,6 +621,11 @@ bool luaR_issubclass(const LuauClass* child, const LuauClass* ancestor)
 
 void luaR_freeclass(lua_State* L, LuauClass* classobject, lua_Page* page)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (classobject->marked & MARK_OBJ_LANES)
+        luaV_freeclasslanes(L, classobject);
+#endif
+
     if (classobject->staticmembers)
     {
         luaM_freearray(
@@ -636,6 +641,10 @@ void luaR_freeclass(lua_State* L, LuauClass* classobject, lua_Page* page)
 
 void luaR_freeobject(lua_State* L, LuauObject* classinstance, lua_Page* page)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (classinstance->marked & MARK_OBJ_LANES)
+        luaV_freeobjectlanes(L, classinstance);
+#endif
     if (classinstance->members)
         luaM_freearray(L, classinstance->members, classinstance->numberofmembers, TValue, classinstance->memcat);
 

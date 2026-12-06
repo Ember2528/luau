@@ -244,14 +244,6 @@ l_noret luaM_toobig(lua_State* L, const char* msg, size_t max)
 template<AllocationPath path, int type>
 static LUAU_FORCEINLINE lua_Page** freegcopages(global_State* g)
 {
-#if LUA_VECTOR_DOUBLE == 1
-    if (type == LUA_TVECTOR)
-    {
-        LUAU_ASSERT(unsigned(type - TAGGED_PAGESET_BASE) < TAGGED_PAGESET_SIZE);
-        return g->taggedpageset[type - TAGGED_PAGESET_BASE].freepages;
-    }
-#endif
-
     if (type == LUA_TBUFFER)
     {
         LUAU_ASSERT(unsigned(type - TAGGED_PAGESET_BASE) < TAGGED_PAGESET_SIZE);
@@ -267,14 +259,6 @@ static LUAU_FORCEINLINE lua_Page** freegcopages(global_State* g)
 template<AllocationPath path, int type>
 static LUAU_FORCEINLINE lua_Page** allgcopages(global_State* g)
 {
-#if LUA_VECTOR_DOUBLE == 1
-    if (type == LUA_TVECTOR)
-    {
-        LUAU_ASSERT(unsigned(type - TAGGED_PAGESET_BASE) < TAGGED_PAGESET_SIZE);
-        return &g->taggedpageset[type - TAGGED_PAGESET_BASE].allpages;
-    }
-#endif
-
     if (type == LUA_TBUFFER)
     {
         LUAU_ASSERT(unsigned(type - TAGGED_PAGESET_BASE) < TAGGED_PAGESET_SIZE);
@@ -823,9 +807,6 @@ GCObject* luaM_newgcofixed_(lua_State* L, uint8_t memcat)
     return (GCObject*)block;
 }
 
-// Instantiations for known uses
-template GCObject* luaM_newgcofixed_<AllocationPath::Frealloc, LUA_TVECTOR, sizeof(LuauVector)>(lua_State* L, uint8_t);
-
 void luaM_free_(lua_State* L, void* block, size_t osize, uint8_t memcat)
 {
     global_State* g = L->global;
@@ -892,9 +873,6 @@ void luaM_freegcofixed_(lua_State* L, GCObject* block, uint8_t memcat, lua_Page*
     g->totalbytes -= size;
     g->memcatbytes[memcat] -= size;
 }
-
-// Instantiations for known uses
-template void luaM_freegcofixed_<AllocationPath::Frealloc, LUA_TVECTOR, sizeof(LuauVector)>(lua_State* L, GCObject*, uint8_t, lua_Page*);
 
 void luaM_freegcocaged_(lua_State* L, GCObject* block, size_t osize, uint8_t memcat, lua_Page* page)
 {
@@ -1107,130 +1085,4 @@ void luaM_visitgco(lua_State* L, void* context, bool (*visitor)(void* context, l
             curr = next;
         }
     }
-}
-
-static LUAU_FORCEINLINE LuauVector* luaM_initvector(lua_State* L, LuauVector* v, double x, double y, double z, double w)
-{
-    luaC_init(L, v, LUA_TVECTOR);
-    v->memcat = 0;
-    v->v[0] = (LUA_VECTOR_TYPE)x;
-    v->v[1] = (LUA_VECTOR_TYPE)y;
-    v->v[2] = (LUA_VECTOR_TYPE)z;
-    condvector4(v->v[3] = (LUA_VECTOR_TYPE)w, (void)w);
-    return v;
-}
-
-static LUAU_NOINLINE LuauVector* luaM_newvectorslow(lua_State* L, double x, double y, double z, double w)
-{
-    LuauVector* v = luaM_newgcofixed(L, LuauVector, sizeof(LuauVector), 0, AllocationPath::Frealloc, LUA_TVECTOR);
-    return luaM_initvector(L, v, x, y, z, w);
-}
-
-LuauVector* luaM_newvector(lua_State* L, double x, double y, double z, double w)
-{
-    int nclass = LUA_VECTOR_SIZE == 3 ? 3 : 4; // Precomputed size class value for 32 and 48 size pages
-    LUAU_ASSERT(nclass == sizeclass(sizeof(LuauVector)));
-    global_State* g = L->global;
-    lua_Page** freepages = freegcopages<AllocationPath::Frealloc, LUA_TVECTOR>(g);
-
-    if (LUAU_UNLIKELY(!freepages[nclass]))
-        return luaM_newvectorslow(L, x, y, z, w);
-
-    LuauVector* v = (LuauVector*)newgcoblock<AllocationPath::Frealloc, LUA_TVECTOR, false, sizeof(LuauVector)>(L, nclass);
-
-    g->totalbytes += sizeof(LuauVector);
-    g->memcatbytes[0] += sizeof(LuauVector);
-
-    return luaM_initvector(L, v, x, y, z, w);
-}
-
-void luaM_freevector(lua_State* L, LuauVector* v, lua_Page* page)
-{
-    luaM_freegcofixed(L, v, sizeof(LuauVector), 0, AllocationPath::Frealloc, LUA_TVECTOR, page);
-}
-
-template<bool checkholes>
-static int luaM_sweepvectorpageimpl(lua_State* L, lua_Page* page, uint8_t deadmask, uint8_t newwhite)
-{
-    char* start;
-    char* end;
-    int busyBlocks;
-    int blockSize;
-    luaM_getpagewalkinfo(page, &start, &end, &busyBlocks, &blockSize);
-
-    void* freeList = page->freeList;
-    int freed = 0;
-
-    for (char* pos = start; pos != end; pos += blockSize)
-    {
-        GCObject* gco = (GCObject*)pos;
-
-        // skip memory blocks that are already freed
-        if (checkholes && gco->gch.tt == LUA_TNIL)
-            continue;
-
-        // is the object alive?
-        if ((gco->gch.marked ^ WHITEBITS) & deadmask)
-        {
-            // make it white (for next cycle)
-            gco->gch.marked = cast_byte((gco->gch.marked & maskmarks) | newwhite);
-        }
-        else
-        {
-            gco->gch.tt = LUA_TNIL;
-            freegcolink(gco) = freeList;
-            freeList = gco;
-
-            ASAN_POISON_MEMORY_REGION((char*)gco + sizeof(GCheader), blockSize - sizeof(GCheader));
-
-            if (++freed == busyBlocks)
-                break;
-        }
-    }
-
-    global_State* g = L->global;
-    g->memcatbytes[0] -= size_t(freed) * blockSize;
-    g->totalbytes -= size_t(freed) * blockSize;
-
-    if (freed != 0)
-    {
-        int oclass = sizeclass(blockSize);
-        lua_Page** freepages = freegcopages<AllocationPath::Frealloc, LUA_TVECTOR>(g);
-        lua_Page** allpages = allgcopages<AllocationPath::Frealloc, LUA_TVECTOR>(g);
-
-        if (freed == busyBlocks)
-        {
-            freeclasspage<AllocationPath::Frealloc, LUA_TVECTOR>(L, freepages, allpages, page, oclass);
-        }
-        else
-        {
-            if (!page->freeList && page->freeNext < 0)
-            {
-                LUAU_ASSERT(!page->prev);
-                LUAU_ASSERT(!page->next);
-
-                page->next = freepages[oclass];
-                if (page->next)
-                    page->next->prev = page;
-                freepages[oclass] = page;
-            }
-
-            page->freeList = freeList;
-            page->busyBlocks = busyBlocks - freed;
-        }
-    }
-
-    return int(end - start) / blockSize;
-}
-
-int luaM_sweepvectorpage(lua_State* L, lua_Page* page, uint8_t deadmask, uint8_t newwhite)
-{
-    int blockSize = sizeof(LuauVector);
-    int blockCount = (page->pageSize - offsetof(lua_Page, data)) / blockSize;
-    int allocated = blockCount - (page->freeNext + blockSize) / blockSize;
-
-    if (page->busyBlocks == allocated)
-        return luaM_sweepvectorpageimpl<false>(L, page, deadmask, newwhite);
-    else
-        return luaM_sweepvectorpageimpl<true>(L, page, deadmask, newwhite);
 }

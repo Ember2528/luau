@@ -51,6 +51,10 @@ static void stack_init(lua_State* L1, lua_State* L)
 
 static void freestack(lua_State* L, lua_State* L1)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(L1->stacklanes != nullptr))
+        luaV_freestacklanes(L, L1);
+#endif
     luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo, L1->memcat);
     luaM_freearray(L, L1->stack, L1->stacksize, TValue, L1->memcat);
 }
@@ -94,6 +98,9 @@ static void close_state(lua_State* L)
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
     freestack(L, L);
+#if LUA_VECTOR_DOUBLE == 1
+    luaV_freelanemap(L);
+#endif
     for (int i = 0; i < LUA_SIZECLASSES; i++)
     {
         LUAU_ASSERT(g->freepages[i] == NULL);
@@ -170,6 +177,11 @@ void lua_resetthread(lua_State* L)
     L->top = L->ci->base;
     L->nCcalls = L->baseCcalls = 0;
     // clear thread stack
+#if LUA_VECTOR_DOUBLE == 1
+    // Free owner-local stack lanes before shrinking/resetting stack so reset threads return to zero-overhead scalar state.
+    if (LUAU_UNLIKELY(L->stacklanes != nullptr))
+        luaV_freestacklanes(L, L);
+#endif
     if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
         luaD_reallocstack(L, BASIC_STACK_SIZE, 0);
     for (int i = 0; i < L->stacksize; i++)

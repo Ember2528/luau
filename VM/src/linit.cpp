@@ -2,6 +2,7 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lualib.h"
 #include "lstate.h"
+#include "ltable.h"
 
 #include <stdlib.h>
 
@@ -66,6 +67,11 @@ void luaL_sandbox(lua_State* L)
 
     if (FFlag::LuauSandboxFreezesVectorMetatable)
     {
+#if LUA_VECTOR_DOUBLE == 1
+        // Freeze the vector metatable directly without touching L->stack so scalar threads stay stacklanes-free.
+        if (LuaTable* mt = L->global->mt[LUA_TVECTOR])
+            luaH_setreadonly(L, mt, true);
+#else
 #if LUA_VECTOR_SIZE == 4
         lua_pushvector(L, 0.0f, 0.0f, 0.0f, 0.0f);
 #else
@@ -80,6 +86,7 @@ void luaL_sandbox(lua_State* L)
         {
             lua_pop(L, 1);
         }
+#endif
     }
 
     // set globals to readonly and activate safeenv since the env is immutable

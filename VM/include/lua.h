@@ -78,11 +78,7 @@ enum lua_Type
 
     LUA_TLIGHTUSERDATA,
     LUA_TNUMBER,
-
-    // When vector components are 'float', vector fits into the TValue
-#if LUA_VECTOR_DOUBLE == 0
     LUA_TVECTOR,
-#endif
 
     LUA_TSTRING, // all types above this must be value types, all types below this must be GC types - see iscollectable
 
@@ -93,11 +89,6 @@ enum lua_Type
     LUA_TBUFFER,
     LUA_TCLASS,
     LUA_TOBJECT,
-
-    // When vector components are 'double', it is a GCObject with heap-allocated data
-#if LUA_VECTOR_DOUBLE == 1
-    LUA_TVECTOR,
-#endif
 
     // values below this line are used in GCObject tags but may never show up in TValue type tags
 

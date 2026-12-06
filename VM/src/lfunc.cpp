@@ -64,6 +64,9 @@ Proto* luaF_newproto(lua_State* L)
     f->deoptimized = nullptr;
     f->cost = 0;
     f->lazychunk = nullptr;
+#if LUA_VECTOR_DOUBLE == 1
+    f->klanes = nullptr;
+#endif
 
     return f;
 }
@@ -101,6 +104,10 @@ Proto* luaF_cloneproto(lua_State* L, Proto* source)
 
     p->k = copyArray<TValue>(L, source->k, source->sizek, memcat);
     p->sizek = source->sizek;
+#if LUA_VECTOR_DOUBLE == 1
+    if (source->klanes)
+        luaV_cloneprotolanes(L, p, source);
+#endif
 
     p->code = copyArray<Instruction>(L, source->code, source->sizecode, memcat);
     p->sizecode = source->sizecode;
@@ -193,9 +200,23 @@ UpVal* luaF_findupval(lua_State* L, StkId level)
     LUAU_ASSERT(L->isactive);
     LUAU_ASSERT(!isblack(obj2gco(L))); // we don't use luaC_threadbarrier because active threads never turn black
 
+#if LUA_VECTOR_DOUBLE == 1
+    bool reservelane = (L->stacklanes != nullptr);
+    if (reservelane && !luaV_upvallanepoolreserve(L, g->upvallanepool, 1))
+        luaD_throw(L, LUA_ERRMEM);
+#endif
+
     UpVal* uv = luaM_newgco(L, UpVal, sizeof(UpVal), L->activememcat, LUA_TUPVAL); // not found: create a new one
     luaC_init(L, uv, LUA_TUPVAL);
     uv->markedopen = 0;
+#if LUA_VECTOR_DOUBLE == 1
+    uv->laneslot = 0;
+    if (reservelane)
+    {
+        uv->marked |= MARK_UV_RESERVED;
+        g->upvallanepool.reserved++;
+    }
+#endif
     uv->v = level; // current value lives in the stack
 
     // chain the upvalue in the threads open upvalue list at the proper position
@@ -214,6 +235,19 @@ UpVal* luaF_findupval(lua_State* L, StkId level)
 
 void luaF_freeupval(lua_State* L, UpVal* uv, lua_Page* page)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(uv->marked & (MARK_UV_RESERVED | MARK_UPVAL_LANE)))
+    {
+        if (uv->marked & MARK_UV_RESERVED)
+        {
+            uv->marked &= uint8_t(~MARK_UV_RESERVED);
+            LUAU_ASSERT(L->global->upvallanepool.reserved > 0);
+            L->global->upvallanepool.reserved--;
+        }
+        if (uv->marked & MARK_UPVAL_LANE)
+            luaV_freeupvallane(L, uv);
+    }
+#endif
     luaM_freegco(L, uv, sizeof(UpVal), uv->memcat, page); // free upvalue
 }
 
@@ -241,12 +275,43 @@ void luaF_closeupval(lua_State* L, UpVal* uv, bool dead)
     uv->u.open.next->u.open.prev = uv->u.open.prev;
     uv->u.open.prev->u.open.next = uv->u.open.next;
 
+#if LUA_VECTOR_DOUBLE == 1
+    bool wasreserved = (uv->marked & MARK_UV_RESERVED) != 0;
+    if (wasreserved)
+    {
+        uv->marked &= uint8_t(~MARK_UV_RESERVED);
+        LUAU_ASSERT(L->global->upvallanepool.reserved > 0);
+        L->global->upvallanepool.reserved--;
+    }
+
+    if (dead)
+    {
+        if (wasreserved)
+            luaV_upvallanepooltrim(L, L->global->upvallanepool);
+        return;
+    }
+
+    if (LUAU_UNLIKELY(ttisvector(uv->v)))
+    {
+        LUAU_ASSERT(wasreserved);
+        luaV_closeupvalvec(L, uv);
+    }
+    else
+    {
+        setobj(L, upvalvalue(uv), uv->v);
+        uv->v = upvalvalue(uv);
+        if (wasreserved)
+            luaV_upvallanepooltrim(L, L->global->upvallanepool);
+    }
+    luaC_upvalclosed(L, uv);
+#else
     if (dead)
         return;
 
-    setobj(L, &uv->u.value, uv->v);
-    uv->v = &uv->u.value;
+    setobj(L, upvalvalue(uv), uv->v);
+    uv->v = upvalvalue(uv);
     luaC_upvalclosed(L, uv);
+#endif
 }
 
 void luaF_freeproto(lua_State* L, Proto* f, lua_Page* page)
@@ -257,6 +322,10 @@ void luaF_freeproto(lua_State* L, Proto* f, lua_Page* page)
     else
         luaM_freearray(L, f->code, f->sizecode, Instruction, f->memcat);
     luaM_freearray(L, f->p, f->sizep, Proto*, f->memcat);
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(f->klanes != nullptr))
+        luaV_freeprotolanes(L, f);
+#endif
     luaM_freearray(L, f->k, f->sizek, TValue, f->memcat);
     if (f->lineinfo)
         luaM_freearray(L, f->lineinfo, f->sizelineinfo, uint8_t, f->memcat);
@@ -279,6 +348,10 @@ void luaF_freeproto(lua_State* L, Proto* f, lua_Page* page)
 
 void luaF_freeclosure(lua_State* L, Closure* c, lua_Page* page)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (c->marked & MARK_OBJ_LANES)
+        luaV_freeclosurelanes(L, c);
+#endif
     int size = c->isC ? sizeCclosure(c->nupvalues) : sizeLclosure(c->nupvalues);
     luaM_freegco(L, c, size, c->memcat, page);
 }

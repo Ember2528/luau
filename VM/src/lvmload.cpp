@@ -626,7 +626,11 @@ static void loadProto(
             float z = read<float>(data, size, offset);
             float w = read<float>(data, size, offset);
             (void)w;
+#if LUA_VECTOR_DOUBLE == 1
+            luaV_setprotovec(L, p, j, double(x), double(y), double(z), condvector4(double(w), 0.0));
+#else
             setvvalue(L, &p->k[j], x, y, z, w);
+#endif
             break;
         }
 
@@ -637,7 +641,11 @@ static void loadProto(
             double z = read<double>(data, size, offset);
             double w = read<double>(data, size, offset);
             (void)w;
+#if LUA_VECTOR_DOUBLE == 1
+            luaV_setprotovec(L, p, j, x, y, z, condvector4(w, 0.0));
+#else
             setvvalue(L, &p->k[j], x, y, z, w);
+#endif
             break;
         }
 
@@ -652,7 +660,7 @@ static void loadProto(
         {
             uint32_t iid = read<uint32_t>(data, size, offset);
             resolveImportSafe(L, importenv, p->k, iid);
-            setobj(L, &p->k[j], L->top - 1);
+            setobj2proto(L, p, j, L->top - 1);
             L->top--;
             break;
         }
@@ -694,7 +702,7 @@ static void loadProto(
                     }
                     else
                     {
-                        setobj2t(L, val, constant);
+                        setobj2table(L, h, val, constant);
                         luaC_barriert(L, h, constant);
                         continue;
                     }
