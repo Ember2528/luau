@@ -1,5 +1,6 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 
+#include "Luau/CodeGen.h"
 #include "Luau/Compiler.h"
 
 #include "ScopedFlags.h"
@@ -389,6 +390,431 @@ TEST_CASE("handler_setvector_result")
             CHECK(observedW == 0xffffff7fu);
         }
 #endif
+    }
+}
+
+TEST_CASE("handler_fast_immutable_userdata_tag")
+{
+    constexpr int kFastTag = 5;
+
+    for (bool codegen : {false, true})
+    {
+        if (codegen && !luau_codegen_supported())
+            continue;
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> state(luaL_newstate(), lua_close);
+        lua_State* L = state.get();
+
+        lua_setuserdatatagimmutable(L, kFastTag);
+
+        lua_registeruserdatadirectfieldget(
+            L,
+            kFastTag,
+            "Sum",
+            [](void* ud, void* res)
+            {
+                const Vec2* v = static_cast<const Vec2*>(ud);
+                lua_userdatadirectfield_setnumber(res, v->x + v->y);
+            }
+        );
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                Vec2* p = static_cast<Vec2*>(lua_newuserdatatagged(L, sizeof(Vec2), kFastTag));
+                p->x = luaL_checknumber(L, 1);
+                p->y = luaL_checknumber(L, 2);
+                return 1;
+            },
+            "createFastVec2"
+        );
+        lua_setglobal(L, "createFastVec2");
+
+        const char* source = R"(
+            local function readSum(u)
+                return u.Sum
+            end
+            local v = createFastVec2(12.5, 7.25)
+            local total = 0
+            for i = 1, 4 do
+                total += readSum(v)
+            end
+            return total
+        )";
+
+        Luau::CompileOptions copts;
+        copts.optimizationLevel = 2;
+        std::string bytecode = Luau::compile(source, copts);
+
+        if (codegen)
+            luau_codegen_create(L);
+
+        REQUIRE(luau_load(L, "test_fast_udata", bytecode.data(), bytecode.size(), 0) == 0);
+        if (codegen)
+            luau_codegen_compile(L, -1);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        REQUIRE(lua_isnumber(L, -1));
+        CHECK(lua_tonumber(L, -1) == 79.0);
+    }
+}
+
+TEST_CASE("handler_valuetype_and_fathandle_direct_fields")
+{
+    struct InlinePair
+    {
+        float a, b, c;
+    };
+    constexpr int kValueTag = 9;
+    constexpr int kFatKind = 3;
+
+    for (bool codegen : {false, true})
+    {
+        if (codegen && !luau_codegen_supported())
+            continue;
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> state(luaL_newstate(), lua_close);
+        lua_State* L = state.get();
+        luaL_openlibs(L);
+
+        lua_registerlightuserdatadirectfieldget(
+            L,
+            kValueTag,
+            "Sum",
+            [](void* ud, void* res)
+            {
+                const InlinePair* p = static_cast<const InlinePair*>(ud);
+                lua_userdatadirectfield_setnumber(res, double(p->a) + double(p->b) + double(p->c));
+            }
+        );
+        lua_registerlightuserdatadirectfieldget(
+            L,
+            kValueTag,
+            "Doubled",
+            [](void* ud, void* res)
+            {
+                const InlinePair* p = static_cast<const InlinePair*>(ud);
+                InlinePair out{p->a * 2.0f, p->b * 2.0f, p->c * 2.0f};
+                lua_userdatadirectfield_setvaluetype(res, &out, sizeof(out), kValueTag);
+            }
+        );
+
+        lua_registerfathandledirectfieldget(
+            L,
+            kFatKind,
+            "Byte",
+            [](void* ownerdata, uint32_t subid, void* res)
+            {
+                const uint8_t* bytes = static_cast<const uint8_t*>(ownerdata);
+                lua_userdatadirectfield_setnumber(res, double(bytes[subid]));
+            }
+        );
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                InlinePair p;
+                p.a = float(luaL_checknumber(L, 1));
+                p.b = float(luaL_checknumber(L, 2));
+                p.c = float(luaL_checknumber(L, 3));
+                lua_pushvaluetype(L, &p, sizeof(p), kValueTag);
+                return 1;
+            },
+            "makePair"
+        );
+        lua_setglobal(L, "makePair");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                uint32_t off = uint32_t(luaL_checkinteger(L, 2));
+                lua_pushfathandle(L, 1, off, kFatKind);
+                return 1;
+            },
+            "makeByteView"
+        );
+        lua_setglobal(L, "makeByteView");
+
+        const char* source = R"(
+            local p = makePair(1, 2, 3)
+            local p2 = p.Doubled
+            local b = buffer.create(4)
+            buffer.writeu8(b, 2, 55)
+            local view = makeByteView(b, 2)
+            local total = 0
+            for i = 1, 4 do
+                total += p2.Sum + view.Byte
+            end
+            return total
+        )";
+
+        Luau::CompileOptions copts;
+        copts.optimizationLevel = 2;
+        std::string bytecode = Luau::compile(source, copts);
+
+        if (codegen)
+            luau_codegen_create(L);
+
+        REQUIRE(luau_load(L, "test_vt_fh_direct", bytecode.data(), bytecode.size(), 0) == 0);
+        if (codegen)
+            luau_codegen_compile(L, -1);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        REQUIRE(lua_isnumber(L, -1));
+        CHECK(lua_tonumber(L, -1) == 268.0);
+    }
+}
+
+TEST_CASE("declarative_valuetype_and_fathandle_inline_fields")
+{
+    struct Color3Val
+    {
+        float r, g, b;
+    };
+    struct DoubleIntVal
+    {
+        double d;
+        int32_t i;
+    };
+    struct PackedIntVal
+    {
+        uint32_t u32;
+        uint16_t u16;
+        uint8_t u8a;
+        uint8_t u8b;
+        uint8_t flag0;
+        uint8_t flag1;
+        uint16_t tail;
+    };
+    struct AltRVal
+    {
+        uint8_t pad;
+        uint8_t r;
+    };
+
+    static_assert(sizeof(Color3Val) == 12);
+    static_assert(sizeof(DoubleIntVal) == 12 || sizeof(DoubleIntVal) == 16);
+    static_assert(sizeof(PackedIntVal) == 12);
+
+    constexpr int kColorTag = 11;
+    constexpr int kDoubleIntTag = 12;
+    constexpr int kPackedTag = 13;
+    constexpr int kAltRTag = 14;
+    constexpr int kFatKind = 5;
+
+    for (bool codegen : {false, true})
+    {
+        if (codegen && !luau_codegen_supported())
+            continue;
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> state(luaL_newstate(), lua_close);
+        lua_State* L = state.get();
+        luaL_openlibs(L);
+
+        // Declarative fields covering all 7 LUA_DFIELD_* types + non-4-aligned offsets
+        lua_registervaluetypefield(L, kColorTag, "r", 0, LUA_DFIELD_F32);
+        lua_registervaluetypefield(L, kColorTag, "g", 4, LUA_DFIELD_F32);
+        lua_registervaluetypefield(L, kColorTag, "b", 8, LUA_DFIELD_F32);
+        // Declarative field later overridden by a callback to verify callback wins
+        lua_registervaluetypefield(L, kColorTag, "dyn", 0, LUA_DFIELD_F32);
+        lua_registerlightuserdatadirectfieldget(
+            L,
+            kColorTag,
+            "dyn",
+            [](void* ud, void* res)
+            {
+                const Color3Val* c = static_cast<const Color3Val*>(ud);
+                lua_userdatadirectfield_setnumber(res, double(c->r) * 100.0 + double(c->b));
+            }
+        );
+
+        lua_registervaluetypefield(L, kDoubleIntTag, "d", 0, LUA_DFIELD_F64);
+        lua_registervaluetypefield(L, kDoubleIntTag, "i", 8, LUA_DFIELD_I32);
+
+        lua_registervaluetypefield(L, kPackedTag, "u32", 0, LUA_DFIELD_U32);
+        lua_registervaluetypefield(L, kPackedTag, "u16", 4, LUA_DFIELD_U16);
+        lua_registervaluetypefield(L, kPackedTag, "u8a", 6, LUA_DFIELD_U8);
+        lua_registervaluetypefield(L, kPackedTag, "u8b", 7, LUA_DFIELD_U8);
+        lua_registervaluetypefield(L, kPackedTag, "flag0", 8, LUA_DFIELD_BOOL);
+        lua_registervaluetypefield(L, kPackedTag, "flag1", 9, LUA_DFIELD_BOOL);
+        lua_registervaluetypefield(L, kPackedTag, "tail", 10, LUA_DFIELD_U16);
+
+        // Second value type sharing field name "r" with different type/offset (polymorphic dispatch)
+        lua_registervaluetypefield(L, kAltRTag, "r", 1, LUA_DFIELD_U8);
+
+        // Declarative fat-handle subid bitfields (byte-aligned, unaligned, signed, full 32-bit)
+        lua_registerfathandlesubidfield(L, kFatKind, "off", 0, 16, 0);
+        lua_registerfathandlesubidfield(L, kFatKind, "len", 16, 16, 0);
+        lua_registerfathandlesubidfield(L, kFatKind, "mid", 5, 11, 0);
+        lua_registerfathandlesubidfield(L, kFatKind, "sdelta", 16, 12, 1);
+        lua_registerfathandlesubidfield(L, kFatKind, "fullu", 0, 32, 0);
+        lua_registerfathandlesubidfield(L, kFatKind, "fulls", 0, 32, 1);
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                Color3Val c;
+                c.r = float(luaL_checknumber(L, 1));
+                c.g = float(luaL_checknumber(L, 2));
+                c.b = float(luaL_checknumber(L, 3));
+                lua_pushvaluetype(L, &c, sizeof(c), kColorTag);
+                return 1;
+            },
+            "makeColor"
+        );
+        lua_setglobal(L, "makeColor");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                DoubleIntVal v;
+                v.d = luaL_checknumber(L, 1);
+                v.i = int32_t(luaL_checkinteger(L, 2));
+                lua_pushvaluetype(L, &v, 12, kDoubleIntTag);
+                return 1;
+            },
+            "makeDI"
+        );
+        lua_setglobal(L, "makeDI");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                PackedIntVal p;
+                p.u32 = 0xF0000001u;
+                p.u16 = uint16_t(65000);
+                p.u8a = uint8_t(12);
+                p.u8b = uint8_t(245);
+                p.flag0 = uint8_t(0);
+                p.flag1 = uint8_t(7);
+                p.tail = uint16_t(43210);
+                lua_pushvaluetype(L, &p, sizeof(p), kPackedTag);
+                return 1;
+            },
+            "makePacked"
+        );
+        lua_setglobal(L, "makePacked");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                AltRVal v;
+                v.pad = 0;
+                v.r = uint8_t(luaL_checkinteger(L, 1));
+                lua_pushvaluetype(L, &v, sizeof(v), kAltRTag);
+                return 1;
+            },
+            "makeAltR"
+        );
+        lua_setglobal(L, "makeAltR");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                uint32_t subid = uint32_t(luaL_checkunsigned(L, 2));
+                lua_pushfathandle(L, 1, subid, kFatKind);
+                return 1;
+            },
+            "makeSlice"
+        );
+        lua_setglobal(L, "makeSlice");
+
+        const char* source = R"(
+            local function sumColor(c)
+                return c.r + c.g + c.b
+            end
+            local function aliasRead(c)
+                c = c.r
+                return c
+            end
+            local function readR(x)
+                return x.r
+            end
+            local function checkDI(v)
+                return v.d, v.i
+            end
+            local function checkPacked(p)
+                assert(p.u32 == 4026531841)
+                assert(p.u16 == 65000)
+                assert(p.u8a == 12)
+                assert(p.u8b == 245)
+                assert(p.flag0 == false)
+                assert(p.flag1 == true)
+                assert(p.tail == 43210)
+                return p.u16 + p.u8a + p.u8b + p.tail
+            end
+            local function readSlice(s)
+                return s.off, s.len, s.mid, s.sdelta, s.fullu, s.fulls
+            end
+
+            local c = makeColor(1.5, 2.25, 3.75)
+            local total = 0
+            for i = 1, 5 do
+                total += sumColor(c)
+            end
+            assert(total == 37.5)
+            assert(aliasRead(c) == 1.5)
+            assert(c.dyn == 153.75)
+
+            -- Polymorphic field name "r" across table, tag 11 (f32), and tag 14 (u8)
+            local tbl = { r = 100 }
+            local alt = makeAltR(77)
+            assert(readR(tbl) == 100)
+            assert(readR(c) == 1.5)
+            assert(readR(alt) == 77)
+            assert(readR(tbl) == 100)
+
+            -- f64 + signed i32
+            local di = makeDI(123.625, -987654)
+            local d, iv = checkDI(di)
+            assert(d == 123.625 and iv == -987654)
+
+            -- u32 (>2^31), u16, u8 (unaligned), bool, u16@10
+            local pk = makePacked()
+            assert(checkPacked(pk) == 65000 + 12 + 245 + 43210)
+
+            -- Fat handle subid bitfields: negative signed 12-bit (-5 = 0xffb) and positive (+123)
+            local buf = buffer.create(16)
+            local sNeg = makeSlice(buf, bit32.bor(bit32.lshift(0x8FFB, 16), 0x1234))
+            local off, len, mid, sdelta, fullu, fulls = readSlice(sNeg)
+            assert(off == 0x1234)
+            assert(len == 0x8FFB)
+            assert(mid == bit32.extract(0x1234, 5, 11))
+            assert(sdelta == -5)
+            assert(fullu == 0x8FFB1234)
+            assert(fulls == 0x8FFB1234 - 0x100000000)
+
+            local sPos = makeSlice(buf, bit32.bor(bit32.lshift(0x007B, 16), 0x0042))
+            local off2, len2, mid2, sdelta2, fullu2, fulls2 = readSlice(sPos)
+            assert(off2 == 0x0042 and len2 == 0x007B and mid2 == bit32.extract(0x0042, 5, 11))
+            assert(sdelta2 == 123 and fullu2 == 0x007B0042 and fulls2 == 0x007B0042)
+            return 1
+        )";
+
+        Luau::CompileOptions copts;
+        copts.optimizationLevel = 2;
+        std::string bytecode = Luau::compile(source, copts);
+
+        if (codegen)
+            Luau::CodeGen::create(L);
+
+        REQUIRE(luau_load(L, "test_decl_inline_fields", bytecode.data(), bytecode.size(), 0) == 0);
+        if (codegen)
+        {
+            Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::compile(L, -1, nativeOptions);
+        }
+        int status = lua_pcall(L, 0, 1, 0);
+        if (status != 0)
+            FAIL_CHECK(std::string(lua_tostring(L, -1)));
+        REQUIRE(status == LUA_OK);
+        CHECK(lua_tonumber(L, -1) == 1.0);
     }
 }
 

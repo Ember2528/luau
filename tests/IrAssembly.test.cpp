@@ -186,7 +186,10 @@ public:
             std::string assembly = lowerForTarget(target, emitIr);
             const auto& subs = target == AssemblyOptions::X64_SystemV ? sysvSubs : (target == AssemblyOptions::X64_Windows ? winSubs : a64Subs);
             for (const char* sub : subs)
+            {
+                CAPTURE(sub);
                 CHECK(assembly.find(sub) != std::string::npos);
+            }
         }
     }
 
@@ -208,6 +211,7 @@ public:
     // Luau.VM headers are not accessible
     int tnil = parseTagName("tnil");
     int tboolean = parseTagName("tboolean");
+    int tlightuserdata = parseTagName("tlightuserdata");
     int tnumber = parseTagName("tnumber");
     int tvector = parseTagName("tvector");
     int tstring = parseTagName("tstring");
@@ -1689,6 +1693,174 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagPrivateFieldCodeGenX64AndA64")
             IrOp a = b.inst(IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR, cls, b.constInt(-1));
             IrOp v = b.inst(IrCmd::LOAD_TVALUE, a);
             b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+}
+
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagHostUserdataAndLudX64AndA64")
+{
+    auto emitFastUdataAndLud = [&](IrBuilder& b)
+    {
+        // Static low tag 12 -> slot 12 (0xffffffec); high tag 80 -> dynamic slot 3 (0xffffffe3);
+        // high tag 100 -> UDATA_EXTRA (0xffffffd8 float / 0xffffffd7 double) + extra byte check (100 = 0x64)
+        b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+        b.function.envInfo.setUdataImmutable(80, /*fastSlot=*/3, /*caps=*/1);
+        b.function.envInfo.setUdataImmutable(100, /*fastSlot=*/0xff, /*caps=*/2);
+
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp isUd = b.block(IrBlockKind::Internal);
+        IrOp isLud = b.block(IrBlockKind::Internal);
+        IrOp done = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        // 1. CHECK_TAG(LUA_TUSERDATA) + CHECK_USERDATA_TAG(12) fuses into CHECK_FAST_UDATA_TAG(R0, 12)
+        b.loadAndCheckTag(b.vmReg(0), tuserdata, b.vmExit(0));
+        IrOp ud0 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, ud0, b.constInt(12), b.vmExit(0));
+
+        // 2. Dynamic fast-slot Udata fusion (utag=80 -> slot 3 -> 0xffffffe3)
+        b.loadAndCheckTag(b.vmReg(1), tuserdata, b.vmExit(1));
+        IrOp u1 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, u1, b.constInt(80), b.vmExit(1));
+
+        // 3. UDATA_EXTRA fusion (utag=100 -> byte[extra] == 100)
+        b.loadAndCheckTag(b.vmReg(2), tuserdata, b.vmExit(2));
+        IrOp u2 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, u2, b.constInt(100), b.vmExit(2));
+
+        // 4. NEW_USERDATA(16, 12) + STORE_POINTER + STORE_TAG(tuserdata) fuses into static fast tag store (0xffffffec)
+        IrOp udNew = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(3), udNew);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tuserdata));
+
+        // 5. Generic tuserdata checks, CMP_TAG, CMP_ANY, GET_TYPE, JUMP_EQ_TAG
+        IrOp t4 = b.inst(IrCmd::LOAD_TAG, b.vmReg(4));
+        IrOp cmpUd = b.inst(IrCmd::CMP_TAG, t4, b.constTag(tuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(5), b.constTag(tboolean), cmpUd);
+        IrOp eqAny = b.inst(IrCmd::CMP_ANY, b.vmReg(0), b.vmReg(4), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(6), b.constTag(tboolean), eqAny);
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(7), b.inst(IrCmd::GET_TYPE, t4));
+        b.inst(IrCmd::STORE_TAG, b.vmReg(7), b.constTag(tstring));
+
+        // 6. Fast & generic tlightuserdata checks + 1-instruction CHECK_FAST_LUD_TAG (tag 5 -> 0xffffffa5)
+        b.inst(IrCmd::CHECK_FAST_LUD_TAG, b.vmReg(8), b.constInt(5), b.vmExit(3));
+        IrOp t9 = b.inst(IrCmd::LOAD_TAG, b.vmReg(9));
+        b.inst(IrCmd::CHECK_TAG, t9, b.constTag(tlightuserdata), b.vmExit(4));
+        IrOp cmpLud = b.inst(IrCmd::CMP_TAG, t9, b.constTag(tlightuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(10), b.constTag(tboolean), cmpLud);
+        b.inst(IrCmd::JUMP_EQ_TAG, t4, b.constTag(tuserdata), isUd, isLud);
+
+        b.beginBlock(isUd);
+        b.loadAndCheckTag(b.vmReg(4), tuserdata, b.vmExit(5));
+        b.inst(IrCmd::JUMP, done);
+
+        b.beginBlock(isLud);
+        b.inst(IrCmd::JUMP_EQ_TAG, t9, b.constTag(tlightuserdata), done, done);
+
+        b.beginBlock(done);
+        b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(8));
+    };
+
+    checkTargets(
+        emitFastUdataAndLud,
+        {"CHECK_FAST_UDATA_TAG", "FFFFFFECh", "FFFFFFE3h", "64h", "+020h]", "20h", "FFFFFF82h", "FFFFFFA5h"},
+        {"CHECK_FAST_UDATA_TAG", "FFFFFFECh", "FFFFFFE3h", "64h", "+020h]", "20h", "FFFFFF82h", "FFFFFFA5h"},
+        {"CHECK_FAST_UDATA_TAG", "#20", "#29", "#32", "#100", "#96", "#126", "#91"}
+    );
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitFastUdataAndLud);
+    CHECK(x64Asm.find("CHECK_USERDATA_TAG") == std::string::npos);
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitFastUdataAndLud);
+    CHECK(a64Asm.find("CHECK_USERDATA_TAG") == std::string::npos);
+
+    // verifyTValueSafety must reject out-of-range CHECK_FAST_UDATA_TAG (>= LUA_UTAG_FAST_SLOTS) and CHECK_FAST_LUD_TAG (>= 32)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FAST_UDATA_TAG, b.vmReg(0), b.constInt(LUA_UTAG_FAST_SLOTS), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FAST_LUD_TAG, b.vmReg(0), b.constInt(32), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFatHandleInlineFieldsAndCmpAnyX64AndA64")
+{
+    auto emitAll = [&](IrBuilder& b)
+    {
+        b.function.envInfo.setUdataImmutable(2, /*fastSlot=*/0, /*caps=*/VmEnvironmentInfo::kUdataCapNoMt);
+
+        IrOp entry = b.block(IrBlockKind::Internal);
+        b.beginBlock(entry);
+
+        // 1. Fat-handle kind guard + LOAD_INLINE_INT (widths 1, 2, 4 including non-4-aligned offsets)
+        b.inst(IrCmd::CHECK_FATHANDLE_KIND, b.vmReg(0), b.constInt(5), b.vmExit(0));
+        IrOp subid = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(8), b.constInt(4));
+        IrOp u16v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(1), b.constInt(6), b.constInt(2));
+        IrOp u8v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(1), b.constInt(9), b.constInt(1));
+        IrOp sum = b.inst(IrCmd::ADD_INT, subid, b.inst(IrCmd::ADD_INT, u16v, u8v));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, sum));
+
+        // 2. Inline CMP_ANY with hasNoMtUdata=true and fastlud fast paths
+        IrOp cmpEq = b.inst(IrCmd::CMP_ANY, b.vmReg(3), b.vmReg(4), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(5), b.constTag(tboolean), cmpEq);
+
+        // 3. Dynamic LOAD_POINTER + STORE_TAG(tuserdata) with hasImmutableUdata=true (exercises global_State::ext offset on A64)
+        IrOp udPtr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(3));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(6), udPtr);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(6), b.constTag(tuserdata));
+
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(5));
+    };
+
+    checkTargets(emitAll, {"FFFFFFF5h", "200h", "movzx"}, {"FFFFFFF5h", "200h", "movzx"}, {"#11", "ldrh", "ldrb", "tbz"});
+
+    // Out-of-range fat-handle kind
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FATHANDLE_KIND, b.vmReg(0), b.constInt(8), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // Invalid LOAD_INLINE_INT width (3)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(0), b.constInt(3));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // Out-of-bounds LOAD_INLINE_INT offset (offset=10, width=4 -> 14 > 12)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(10), b.constInt(4));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // Unaligned LOAD_INLINE_INT offset (offset=5, width=2)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(5), b.constInt(2));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
             b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
         }
     );
