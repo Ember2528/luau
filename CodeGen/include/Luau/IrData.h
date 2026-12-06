@@ -543,20 +543,16 @@ enum class IrCmd : uint8_t
     // A: float
     FLOAT_TO_VEC,
 
-    // Packs four float components into a vector TValue register (LUA_NANTAG_INLINE_VEC)
+    // Packs four float components into a vector TValue register (LUA_VECTOR_DOUBLE == 0)
     // A: float
     // B: float
     // C: float
     // D: float
     BUILD_VEC,
 
-    // Adds VECTOR type tag to a vector, preserving X/Y/Z components
+    // Canonicalizes lane 3 of a float vector so it stays below LUA_NANTAG_BASE (< 0xffffff80u)
     // A: TValue
     TAG_VECTOR,
-
-    // Clear the fourth lane to be zero, preserving X/Y/Z components
-    // A: TValue (vector)
-    UNTAG_VECTOR,
 
     // Clear high register bits of an unsigned integer register. Used to sanitize value of 'producesDirtyHighRegisterBits' instructions.
     // A: uint

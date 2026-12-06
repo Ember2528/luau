@@ -215,7 +215,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::STORE_TAG:
         if (OP_B(inst).kind == IrOpKind::Constant)
         {
-#if LUA_NANTAG
             if (tagOp(OP_B(inst)) == LUA_TNIL)
             {
                 // Write a full 16-byte nil TValue so subsequent 16-byte LOAD_TVALUE ops avoid a 4B->16B STLF stall.
@@ -228,13 +227,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                     build.vmovups(luauReg(vmRegOp(OP_A(inst))), tmp.reg);
                 break;
             }
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             int32_t tagImm = tagOp(OP_B(inst)) == LUA_TVECTOR ? 0 : encodeTagImm(tagOp(OP_B(inst)));
 #else
             int32_t tagImm = encodeTagImm(tagOp(OP_B(inst)));
-#endif
-#else
-            int32_t tagImm = tagOp(OP_B(inst));
 #endif
             if (OP_A(inst).kind == IrOpKind::Inst)
                 build.mov(dword[regOp(OP_A(inst)) + offsetof(TValue, tt)], tagImm);
@@ -316,7 +312,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (HAS_OP_E(inst))
         {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             int32_t tagImm = tagOp(OP_E(inst)) == LUA_TVECTOR ? 0 : encodeTagImm(tagOp(OP_E(inst)));
 #else
             int32_t tagImm = encodeTagImm(tagOp(OP_E(inst)));
@@ -340,7 +336,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         int addrOffset = HAS_OP_D(inst) ? intOp(OP_D(inst)) : 0;
 
-#if LUA_NANTAG
         // Emit a single 16-byte store for heap destinations (where downstream GETTABLEKS/LOAD_TVALUE reads 16B)
         // so they forward without an 8B+4B->16B STLF stall. For VM registers, downstream consumers are typically
         // 4B CHECK_TAG and 8B LOAD_DOUBLE/LOAD_POINTER, so split 4B+8B avoids vpinsrd pressure and partial-offset STLF stalls.
@@ -389,7 +384,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.vmovups(xmmword[regOp(OP_A(inst)) + addrOffset], xtmp.reg);
             break;
         }
-#endif
         OperandX64 tagLhs =
             OP_A(inst).kind == IrOpKind::Inst ? dword[regOp(OP_A(inst)) + offsetof(TValue, tt) + addrOffset] : luauRegTag(vmRegOp(OP_A(inst)));
 
@@ -397,7 +391,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             OperandX64 valueLhs = OP_A(inst).kind == IrOpKind::Inst ? dword[regOp(OP_A(inst)) + offsetof(TValue, value) + addrOffset]
                                                                     : luauRegValueInt(vmRegOp(OP_A(inst)));
-#if LUA_NANTAG
             if (OP_C(inst).kind == IrOpKind::Constant)
             {
                 bool bval = intOp(OP_C(inst)) != 0;
@@ -413,10 +406,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 build.mov(tagLhs, tagTmp.reg);
                 build.mov(valueLhs, regOp(OP_C(inst)));
             }
-#else
-            build.mov(tagLhs, encodeTagImm(tagOp(OP_B(inst))));
-            build.mov(valueLhs, OP_C(inst).kind == IrOpKind::Constant ? OperandX64(intOp(OP_C(inst))) : regOp(OP_C(inst)));
-#endif
         }
         else if (tagOp(OP_B(inst)) == LUA_TNUMBER)
         {
@@ -1287,13 +1276,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_C(inst), OP_D(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-        RegisterX64 tmpc = vecOp(OP_C(inst), tmp1);
-        RegisterX64 tmpd = vecOp(OP_D(inst), tmp2);
+        RegisterX64 tmpc = regOp(OP_C(inst));
+        RegisterX64 tmpd = regOp(OP_D(inst));
 
         build.vcmpeqps(inst.regX64, tmpc, tmpd);
-        build.vblendvps(inst.regX64, vecOp(OP_A(inst), tmp1), vecOp(OP_B(inst), tmp2), inst.regX64);
+        build.vblendvps(inst.regX64, regOp(OP_A(inst)), regOp(OP_B(inst)), inst.regX64);
 
         break;
     }
@@ -1308,30 +1295,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterX64 c = regOp(OP_C(inst));
 
         ScopedRegX64 tmp{regs, SizeX64::dword};
-#if LUA_NANTAG
         Label exit;
 
         // Check falsiness directly from tag (NIL = 0xffffff80, FALSE = 0xffffff81)
         build.vpextrd(tmp.reg, regOp(OP_A(inst)), 3);
         emitTestFalsyTagX64(build, tmp.reg, tmp.reg);
         build.jcc(ConditionX64::Above, exit); // Keep lhs if 'A' is truthy
-#else
-        Label saveRhs, exit;
-
-        // Check tag first
-        build.vpextrd(tmp.reg, regOp(OP_A(inst)), 3);
-        build.cmp(tmp.reg, encodeTagImm(LUA_TNIL));
-        build.jcc(ConditionX64::Equal, saveRhs); // rhs if 'A' is nil
-        build.cmp(tmp.reg, encodeTagImm(LUA_TBOOLEAN));
-        build.jcc(ConditionX64::NotEqual, exit); // Keep lhs if 'A' is not a boolean
-
-        // Check the boolean value
-        build.vpextrd(tmp.reg, regOp(OP_A(inst)), 0);
-        build.test(tmp.reg, tmp.reg);
-        build.jcc(ConditionX64::NotZero, exit); // Keep lhs if 'A' is true
-
-        build.setLabel(saveRhs);
-#endif
         build.vmovaps(inst.regX64, c);
 
         build.setLabel(exit);
@@ -1341,11 +1310,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vaddps(inst.regX64, tmpa, tmpb);
         break;
@@ -1354,11 +1320,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vsubps(inst.regX64, tmpa, tmpb);
         break;
@@ -1367,11 +1330,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vmulps(inst.regX64, tmpa, tmpb);
         break;
@@ -1380,11 +1340,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vdivps(inst.regX64, tmpa, tmpb);
         break;
@@ -1393,11 +1350,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vdivps(inst.regX64, tmpa, tmpb);
         build.vroundps(inst.regX64, inst.regX64, RoundingModeX64::RoundToNegativeInfinity);
@@ -1406,13 +1360,10 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::MULADD_VEC:
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-        ScopedRegX64 tmp3{regs};
 
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = vecOp(OP_B(inst), tmp2);
-        RegisterX64 tmpc = vecOp(OP_C(inst), tmp3);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = regOp(OP_B(inst));
+        RegisterX64 tmpc = regOp(OP_C(inst));
 
         if ((build.features & Feature_FMA3) != 0)
         {
@@ -1440,11 +1391,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vminps(inst.regX64, tmpa, tmpb);
         break;
@@ -1453,11 +1401,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
-
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         build.vmaxps(inst.regX64, tmpa, tmpb);
         break;
@@ -1466,38 +1411,29 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-
-        build.vroundps(inst.regX64, tmpa, RoundingModeX64::RoundToNegativeInfinity);
+        build.vroundps(inst.regX64, regOp(OP_A(inst)), RoundingModeX64::RoundToNegativeInfinity);
         break;
     }
     case IrCmd::CEIL_VEC:
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-
-        build.vroundps(inst.regX64, tmpa, RoundingModeX64::RoundToPositiveInfinity);
+        build.vroundps(inst.regX64, regOp(OP_A(inst)), RoundingModeX64::RoundToPositiveInfinity);
         break;
     }
     case IrCmd::ABS_VEC:
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-
-        build.vandps(inst.regX64, tmpa, build.u32x4(0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff));
+        build.vandps(inst.regX64, regOp(OP_A(inst)), build.u32x4(0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff));
         break;
     }
     case IrCmd::DOT_VEC:
     {
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst), OP_B(inst)});
 
-        ScopedRegX64 tmp1{regs};
-        ScopedRegX64 tmp2{regs};
+        RegisterX64 tmpa = regOp(OP_A(inst));
+        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
 
         if (LUA_VECTOR_SIZE == 4 || FFlag::LuauCodegenMultiLaneDot)
         {
@@ -1506,9 +1442,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
             if (lanes == 4)
             {
-                RegisterX64 tmpa = regOp(OP_A(inst));
-                RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
-
 #if LUA_VECTOR_SIZE == 4
                 // Match the VM's left-to-right four-lane reduction.
                 ScopedRegX64 products{regs, SizeX64::xmmword};
@@ -1526,17 +1459,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             }
             else
             {
-                RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-                RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
-
                 build.vdpps(inst.regX64, tmpa, tmpb, 0x71); // 0x7 = 0b0111, sum first 3 products into first float
             }
         }
         else
         {
-            RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-            RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
-
             build.vdpps(inst.regX64, tmpa, tmpb, 0x71); // 7 = 0b0111, sum first 3 products into first float
         }
         break;
@@ -1550,7 +1477,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     }
     case IrCmd::NOT_ANY:
     {
-#if LUA_NANTAG
         if (OP_A(inst).kind == IrOpKind::Constant)
         {
             // Other cases should've been constant folded
@@ -1576,47 +1502,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitTestFalsyTagX64(build, tmp.reg, regOp(OP_A(inst)));
             build.setcc(ConditionX64::BelowEqual, byteReg(inst.regX64));
         }
-#else
-        // TODO: if we have a single user which is a STORE_INT, we are missing the opportunity to write directly to target
-        inst.regX64 = regs.allocRegOrReuse(SizeX64::dword, index, {OP_A(inst), OP_B(inst)});
-
-        Label saveOne, saveZero, exit;
-
-        if (OP_A(inst).kind == IrOpKind::Constant)
-        {
-            // Other cases should've been constant folded
-            CODEGEN_ASSERT(tagOp(OP_A(inst)) == LUA_TBOOLEAN);
-        }
-        else
-        {
-            build.cmp(regOp(OP_A(inst)), encodeTagImm(LUA_TNIL));
-            build.jcc(ConditionX64::Equal, saveOne);
-
-            build.cmp(regOp(OP_A(inst)), encodeTagImm(LUA_TBOOLEAN));
-            build.jcc(ConditionX64::NotEqual, saveZero);
-        }
-
-        if (OP_B(inst).kind == IrOpKind::Constant)
-        {
-            // If value is 1, we fallthrough to storing 0
-            if (intOp(OP_B(inst)) == 0)
-                build.jmp(saveOne);
-        }
-        else
-        {
-            build.cmp(regOp(OP_B(inst)), 0);
-            build.jcc(ConditionX64::Equal, saveOne);
-        }
-
-        build.setLabel(saveZero);
-        build.mov(inst.regX64, 0);
-        build.jmp(exit);
-
-        build.setLabel(saveOne);
-        build.mov(inst.regX64, 1);
-
-        build.setLabel(exit);
-#endif
         break;
     }
     case IrCmd::CMP_INT:
@@ -1662,7 +1547,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.mov(tmp.reg, memRegTagOp(OP_A(inst)));
             build.cmp(memRegTagOp(OP_B(inst)), tmp.reg);
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             Label doCall;
             build.jcc(ConditionX64::Equal, doCall);
 
@@ -1726,7 +1611,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ConditionX64 condX64 = getConditionInt(cond);
 
         uint8_t ctag = tagOp(OP_B(inst));
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
         if (ctag == LUA_TVECTOR)
         {
             emitTestVectorTagX64(build, memRegTagOp(OP_A(inst)));
@@ -1734,7 +1619,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
 #endif
-#if LUA_NANTAG
             if (ctag == LUA_TBOOLEAN)
         {
             ScopedRegX64 tmp{regs, SizeX64::dword};
@@ -1752,14 +1636,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.cmp(memRegTagOp(OP_A(inst)), encodeTagImm(ctag));
             build.setcc(condX64, byteReg(inst.regX64));
         }
-#else
-        if (ctag == LUA_TNIL && OP_A(inst).kind == IrOpKind::Inst)
-            build.test(regOp(OP_A(inst)), regOp(OP_A(inst)));
-        else
-            build.cmp(memRegTagOp(OP_A(inst)), ctag);
-
-        build.setcc(condX64, byteReg(inst.regX64));
-#endif
 
         break;
     }
@@ -1783,7 +1659,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (OP_A(inst).kind != IrOpKind::Constant)
         {
-#if LUA_NANTAG
             if (tagOp(OP_B(inst)) == LUA_TBOOLEAN)
             {
                 ScopedRegX64 tagTmp{regs, SizeX64::dword};
@@ -1793,9 +1668,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             {
                 build.cmp(regOp(OP_A(inst)), encodeTagImm(tagOp(OP_B(inst))));
             }
-#else
-            build.cmp(regOp(OP_A(inst)), encodeTagImm(tagOp(OP_B(inst))));
-#endif
             build.setcc(getConditionInt(cond), byteReg(tmp1.reg));
         }
         else
@@ -1873,7 +1745,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpOrAbortOnUndef(OP_A(inst), index, next);
         break;
     case IrCmd::JUMP_IF_TRUTHY:
-#if LUA_NANTAG
     {
         ScopedRegX64 tmp{regs, SizeX64::dword};
         emitTestFalsyTagX64(build, tmp.reg, luauRegTag(vmRegOp(OP_A(inst))));
@@ -1889,13 +1760,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
-#else
-        jumpIfTruthy(build, vmRegOp(OP_A(inst)), labelOp(OP_B(inst)), labelOp(OP_C(inst)));
-        jumpOrFallthrough(blockOp(OP_C(inst)), next);
-        break;
-#endif
     case IrCmd::JUMP_IF_FALSY:
-#if LUA_NANTAG
     {
         ScopedRegX64 tmp{regs, SizeX64::dword};
         emitTestFalsyTagX64(build, tmp.reg, luauRegTag(vmRegOp(OP_A(inst))));
@@ -1911,14 +1776,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     }
-#else
-        jumpIfFalsy(build, vmRegOp(OP_A(inst)), labelOp(OP_B(inst)), labelOp(OP_C(inst)));
-        jumpOrFallthrough(blockOp(OP_C(inst)), next);
-        break;
-#endif
     case IrCmd::JUMP_EQ_LCLOSURE:
     {
-#if LUA_NANTAG
         build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_LCLOSURE));
         if (isFallthroughBlock(blockOp(OP_C(inst)), next))
         {
@@ -1930,9 +1789,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.jcc(ConditionX64::NotEqual, labelOp(OP_C(inst)));
             jumpOrFallthrough(blockOp(OP_B(inst)), next);
         }
-#else
-        CODEGEN_ASSERT(!"JUMP_EQ_LCLOSURE requires LUA_NANTAG");
-#endif
         break;
     }
     case IrCmd::JUMP_EQ_TAG:
@@ -1952,13 +1808,12 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             }
         };
 
-#if LUA_NANTAG
         if (OP_A(inst).kind == IrOpKind::Constant || OP_B(inst).kind == IrOpKind::Constant)
         {
             uint8_t ctag = OP_A(inst).kind == IrOpKind::Constant ? tagOp(OP_A(inst)) : tagOp(OP_B(inst));
             IrOp other = OP_A(inst).kind == IrOpKind::Constant ? OP_B(inst) : OP_A(inst);
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             if (ctag == LUA_TVECTOR)
             {
                 emitTestVectorTagX64(build, memRegTagOp(other));
@@ -1999,16 +1854,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.cmp(decA.reg, decB.reg);
             emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
         }
-#else
-        OperandX64 opb = OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : OperandX64(encodeTagImm(tagOp(OP_B(inst))));
-
-        if (OP_A(inst).kind == IrOpKind::Constant)
-            build.cmp(opb, encodeTagImm(tagOp(OP_A(inst))));
-        else
-            build.cmp(memRegTagOp(OP_A(inst)), opb);
-
-        emitBranch(ConditionX64::Equal, ConditionX64::NotEqual);
-#endif
         break;
     }
     case IrCmd::JUMP_CMP_INT:
@@ -2336,11 +2181,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             static_assert(sizeof(asU32) == sizeof(value), "Expecting float to be 32-bit");
             memcpy(&asU32, &value, sizeof(value));
 
-#if LUA_NANTAG_INLINE_VEC
             build.vmovaps(inst.regX64, build.u32x4(asU32, asU32, asU32, asU32));
-#else
-            build.vmovaps(inst.regX64, build.u32x4(asU32, asU32, asU32, LUA_VECTOR_SIZE == 4 ? asU32 : 0));
-#endif
         }
         else
         {
@@ -2348,29 +2189,20 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         break;
     case IrCmd::BUILD_VEC:
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
         // Keep every scalar input intact, including repeated inputs and inputs restored below.
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
         packFloat4(inst.regX64, OP_A(inst), OP_B(inst), OP_C(inst), OP_D(inst));
 #else
-        CODEGEN_ASSERT(!"BUILD_VEC is only used under LUA_NANTAG_INLINE_VEC");
+        CODEGEN_ASSERT(!"BUILD_VEC is only used for inline float vectors");
 #endif
         break;
     case IrCmd::TAG_VECTOR:
+#if LUA_VECTOR_DOUBLE == 0
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
-#if LUA_NANTAG_INLINE_VEC
-        build.vpminud(inst.regX64, regOp(OP_A(inst)), vectorAndMaskOp());
+        build.vpminud(inst.regX64, regOp(OP_A(inst)), vectorClampMaskOp());
 #else
-        build.vpinsrd(inst.regX64, regOp(OP_A(inst)), build.i32(LUA_TVECTOR), 3);
-#endif
-        break;
-    case IrCmd::UNTAG_VECTOR:
-#if LUA_NANTAG_INLINE_VEC
-        CODEGEN_ASSERT(!"UNTAG_VECTOR is not used under LUA_NANTAG_INLINE_VEC");
-#else
-        inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
-
-        build.vandps(inst.regX64, regOp(OP_A(inst)), vectorAndMaskOp());
+        CODEGEN_ASSERT(!"TAG_VECTOR is only used for inline float vectors");
 #endif
         break;
     case IrCmd::TRUNCATE_UINT:
@@ -2689,7 +2521,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::CHECK_TAG:
     {
         uint8_t ctag = tagOp(OP_B(inst));
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
         if (ctag == LUA_TVECTOR)
         {
             emitTestVectorTagX64(build, memRegTagOp(OP_A(inst)));
@@ -2697,7 +2529,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
 #endif
-#if LUA_NANTAG
             if (ctag == LUA_TBOOLEAN)
         {
             ScopedRegX64 tmp{regs, SizeX64::dword};
@@ -2711,7 +2542,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         }
         else
-#endif
         {
             build.cmp(memRegTagOp(OP_A(inst)), encodeTagImm(ctag));
             jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
@@ -2723,7 +2553,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Constant tags which don't require boolean value check should've been removed in constant folding
         CODEGEN_ASSERT(OP_A(inst).kind != IrOpKind::Constant || tagOp(OP_A(inst)) == LUA_TBOOLEAN);
 
-#if LUA_NANTAG
         if (OP_A(inst).kind != IrOpKind::Constant)
         {
             ScopedRegX64 tmp{regs, SizeX64::dword};
@@ -2739,35 +2568,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             jumpOrAbortOnUndef(OP_C(inst), index, next);
         }
-#else
-        Label skip;
-
-        if (OP_A(inst).kind != IrOpKind::Constant)
-        {
-            // Fail to fallback on 'nil' (falsy)
-            build.cmp(memRegTagOp(OP_A(inst)), encodeTagImm(LUA_TNIL));
-            jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
-
-            // Skip value test if it's not a boolean (truthy)
-            build.cmp(memRegTagOp(OP_A(inst)), encodeTagImm(LUA_TBOOLEAN));
-            build.jcc(ConditionX64::NotEqual, skip);
-        }
-
-        // fail to fallback on 'false' boolean value (falsy)
-        if (OP_B(inst).kind != IrOpKind::Constant)
-        {
-            build.cmp(memRegUintOp(OP_B(inst)), 0);
-            jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
-        }
-        else
-        {
-            if (intOp(OP_B(inst)) == 0)
-                jumpOrAbortOnUndef(OP_C(inst), index, next);
-        }
-
-        if (OP_A(inst).kind != IrOpKind::Constant)
-            build.setLabel(skip);
-#endif
         break;
     }
     case IrCmd::CHECK_READONLY:
@@ -3616,19 +3416,17 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (OP_A(inst).kind == IrOpKind::Inst)
         {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             ScopedRegX64 tmp1{regs, SizeX64::dword};
             ScopedRegX64 tmp2{regs, SizeX64::dword};
             build.mov(tmp1.reg, regOp(OP_A(inst)));
             emitDecodeTagX64(build, tmp1.reg, tmp2.reg);
             build.mov(inst.regX64, qword[inst.regX64 + qwordReg(tmp1.reg) * sizeof(TString*) + offsetof(global_State, ttname)]);
-#elif LUA_NANTAG
+#else
             ScopedRegX64 tmp{regs, SizeX64::dword};
             build.mov(tmp.reg, regOp(OP_A(inst)));
             build.and_(tmp.reg, int32_t(LUA_NANTAG_DECODE_MASK));
             build.mov(inst.regX64, qword[inst.regX64 + qwordReg(tmp.reg) * sizeof(TString*) + offsetof(global_State, ttname)]);
-#else
-            build.mov(inst.regX64, qword[inst.regX64 + qwordReg(regOp(OP_A(inst))) * sizeof(TString*) + offsetof(global_State, ttname)]);
 #endif
         }
         else if (OP_A(inst).kind == IrOpKind::Constant)
@@ -4260,12 +4058,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::JUMP_CMP_PROTOID:
     {
         LUAU_ASSERT(OP_A(inst).kind == IrOpKind::Inst);
-#if LUA_NANTAG
         // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
-#else
-        build.cmp(byte[regOp(OP_A(inst)) + offsetof(Closure, isC)], 1);
-        build.jcc(ConditionX64::Equal, labelOp(OP_D(inst)));
-#endif
         {
             ScopedRegX64 tmp{regs, SizeX64::qword};
             build.mov(tmp.reg, qword[regOp(OP_A(inst)) + offsetof(Closure, l.p)]);
@@ -4546,7 +4339,7 @@ void IrLoweringX64::storeFloat(OperandX64 dst, IrOp src)
     }
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 void IrLoweringX64::packFloat4(RegisterX64 dst, IrOp x, IrOp y, IrOp z, IrOp w)
 {
     auto getConstBits = [&](IrOp op, uint32_t& bits) -> bool
@@ -4810,27 +4603,6 @@ OperandX64 IrLoweringX64::bufferAddrOp(IrOp bufferOp, IrOp indexOp, uint8_t tag)
     return noreg;
 }
 
-RegisterX64 IrLoweringX64::vecOp(IrOp op, ScopedRegX64& tmp)
-{
-#if LUA_NANTAG_INLINE_VEC
-    (void)tmp;
-    return regOp(op);
-#else
-    IrInst source = function.instOp(op);
-    CODEGEN_ASSERT(source.cmd != IrCmd::SUBSTITUTE); // we don't process substitutions
-
-    // source that comes from memory or from tag instruction has .w = TVECTOR, which is denormal
-    // to avoid performance degradation on some CPUs we mask this component to produce zero
-    // otherwise we conservatively assume the vector is a result of a well formed math op so .w is a normal number or zero
-    if (source.cmd != IrCmd::LOAD_TVALUE && source.cmd != IrCmd::GET_UPVALUE && source.cmd != IrCmd::TAG_VECTOR)
-        return regOp(op);
-
-    tmp.alloc(SizeX64::xmmword);
-    build.vandps(tmp.reg, regOp(op), vectorAndMaskOp());
-    return tmp.reg;
-#endif
-}
-
 IrConst IrLoweringX64::constOp(IrOp op) const
 {
     return function.constOp(op);
@@ -4876,17 +4648,15 @@ Label& IrLoweringX64::labelOp(IrOp op) const
     return blockOp(op).label;
 }
 
-OperandX64 IrLoweringX64::vectorAndMaskOp()
+#if LUA_VECTOR_DOUBLE == 0
+OperandX64 IrLoweringX64::vectorClampMaskOp()
 {
-    if (vectorAndMask.base == noreg)
-#if LUA_NANTAG_INLINE_VEC
-        vectorAndMask = build.u32x4(0xffffffffu, 0xffffffffu, 0xffffffffu, LUA_NANTAG_MAX_INLINE_W);
-#else
-        vectorAndMask = build.u32x4(~0u, ~0u, ~0u, 0);
-#endif
+    if (vectorClampMask.base == noreg)
+        vectorClampMask = build.u32x4(0xffffffffu, 0xffffffffu, 0xffffffffu, LUA_NANTAG_MAX_INLINE_W);
 
-    return vectorAndMask;
+    return vectorClampMask;
 }
+#endif
 
 } // namespace X64
 } // namespace CodeGen

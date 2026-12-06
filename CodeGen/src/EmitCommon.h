@@ -16,10 +16,9 @@ constexpr unsigned kTValueSizeLog2 = 4;
 constexpr unsigned kLuaNodeSizeLog2 = 5;
 static_assert(sizeof(TValue) == (1u << kTValueSizeLog2) && sizeof(LuaNode) == (1u << kLuaNodeSizeLog2), "Unexpected TValue or LuaNode size");
 
-#if LUA_NANTAG
 inline constexpr int32_t encodeTagImm(uint8_t tag)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     CODEGEN_ASSERT(tag != LUA_TVECTOR);
 #endif
     return int32_t(luai_encodenantag(tag));
@@ -29,14 +28,8 @@ inline constexpr int32_t encodeBoolTagImm(bool value)
 {
     return int32_t(value ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE);
 }
-#else
-inline constexpr int32_t encodeTagImm(uint8_t tag)
-{
-    return int32_t(tag);
-}
-#endif
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 // Shared constant-w inline float vector predicate used by OptimizeConstProp and IrAnalysis.
 inline bool isSafeInlineVectorW(float w)
 {

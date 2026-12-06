@@ -315,7 +315,6 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::FLOAT_TO_VEC:
     case IrCmd::BUILD_VEC:
     case IrCmd::TAG_VECTOR:
-    case IrCmd::UNTAG_VECTOR:
         return IrValueKind::Tvalue;
     case IrCmd::TRUNCATE_UINT:
         return IrValueKind::Int;
@@ -1962,7 +1961,7 @@ std::optional<uint8_t> tryGetOperandTag(IrFunction& function, IrOp op)
         if (arg->cmd == IrCmd::TAG_VECTOR)
             return LUA_TVECTOR;
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
         if (arg->cmd == IrCmd::ABS_VEC || arg->cmd == IrCmd::BUILD_VEC || arg->cmd == IrCmd::BUFFER_READVECTOR)
             return LUA_TVECTOR;
 #endif
