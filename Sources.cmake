@@ -180,6 +180,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/src/NativeState.cpp
     CodeGen/src/OptimizeConstProp.cpp
     CodeGen/src/OptimizeDeadStore.cpp
+    CodeGen/src/OptimizeOwnerLocalDoubles.cpp
     CodeGen/src/OptimizeFinalX64.cpp
     CodeGen/src/UnwindBuilderDwarf2.cpp
     CodeGen/src/UnwindBuilderWin.cpp

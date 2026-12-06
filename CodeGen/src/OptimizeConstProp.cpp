@@ -47,6 +47,8 @@ struct RegisterInfo
     uint8_t tag = 0xff;
 #if LUA_VECTOR_DOUBLE == 0
     bool zeroWVector = false;
+#else
+    IrOp doubleVecComp[4];
 #endif
     IrOp value;
 
@@ -271,6 +273,34 @@ struct ConstPropState
         if (invalidateValue)
         {
             reg.value = {};
+#if LUA_VECTOR_DOUBLE == 1
+            for (int c = 0; c < 4; ++c)
+                reg.doubleVecComp[c] = {};
+            int regIdx = int(&reg - regs.data());
+            for (size_t i = 0; i < bufferLoadStoreInfo.size();)
+            {
+                const BufferLoadStoreInfo& info = bufferLoadStoreInfo[i];
+                if (info.tag == LUA_TVECTOR)
+                {
+                    bool keep = false;
+                    if (info.address.kind == IrOpKind::Inst)
+                    {
+                        IrInst& addrInst = function.instructions[info.address.index];
+                        if (addrInst.cmd == IrCmd::LOAD_POINTER && OP_A(addrInst).kind == IrOpKind::VmConst)
+                            keep = true;
+                        else if (addrInst.cmd == IrCmd::LOAD_POINTER && OP_A(addrInst).kind == IrOpKind::VmReg && vmRegOp(OP_A(addrInst)) != regIdx)
+                            keep = true;
+                    }
+                    if (!keep)
+                    {
+                        bufferLoadStoreInfo[i] = bufferLoadStoreInfo.back();
+                        bufferLoadStoreInfo.pop_back();
+                        continue;
+                    }
+                }
+                i++;
+            }
+#endif
         }
 
         reg.version++;
@@ -358,6 +388,7 @@ struct ConstPropState
         checkSlotMatchCache.clear();
 
         getArrAddrCache.clear();
+        getTableArrLanesCache.clear();
         checkArraySizeCache.clear();
 
         hashValueCache.clear();
@@ -529,7 +560,7 @@ struct ConstPropState
                 if (uint32_t* prevIdx = getPreviousVersionedLoadIndex(IrCmd::LOAD_FLOAT, vmReg))
                     return std::make_pair(IrCmd::LOAD_FLOAT, *prevIdx);
             }
-            else if (isGCO(tag))
+            else if (isGCO(tag) || (LUA_VECTOR_DOUBLE == 1 && tag == LUA_TVECTOR))
             {
                 if (uint32_t* prevIdx = getPreviousVersionedLoadIndex(IrCmd::LOAD_POINTER, vmReg))
                     return std::make_pair(IrCmd::LOAD_POINTER, *prevIdx);
@@ -570,6 +601,30 @@ struct ConstPropState
         // Check if there is a value that already has this version of the register
         if (uint32_t* prevIdx = getPreviousInstIndex(versionedLoad))
         {
+#if LUA_VECTOR_DOUBLE == 1
+            if (loadInst.cmd == IrCmd::LOAD_TVALUE)
+            {
+                IrInst& prev = function.instructions[*prevIdx];
+                uint8_t prevTag = tryGetTag(IrOp{IrOpKind::Inst, *prevIdx});
+                if (prevTag == 0xff)
+                    prevTag = tryGetOperandTag(function, IrOp{IrOpKind::Inst, *prevIdx}).value_or(kUnknownTag);
+                bool safeToForward = (prevTag != 0xff && prevTag != LUA_TVECTOR);
+                if (!safeToForward && prev.cmd == IrCmd::LOAD_TVALUE)
+                {
+                    if (OP_A(prev).kind == IrOpKind::VmConst)
+                        safeToForward = true;
+                    else if (OP_A(prev).kind == IrOpKind::VmReg && tryGetRegLink(IrOp{IrOpKind::Inst, *prevIdx}) != nullptr)
+                        safeToForward = true;
+                }
+                if (!safeToForward)
+                {
+                    uint32_t instIdx = function.getInstIndex(loadInst);
+                    valueMap[versionedLoad] = instIdx;
+                    createRegLink(instIdx, OP_A(loadInst));
+                    return false;
+                }
+            }
+#endif
             // Previous value might not be linked to a register yet
             // For example, it could be a NEW_TABLE stored into a register and we might need to track guards made with this value
             if (!instLink.contains(*prevIdx))
@@ -624,7 +679,7 @@ struct ConstPropState
             loadCmd = IrCmd::LOAD_INT;
         else if (tag == LUA_TNUMBER)
             loadCmd = IrCmd::LOAD_DOUBLE;
-        else if (isGCO(tag))
+        else if (isGCO(tag) || (LUA_VECTOR_DOUBLE == 1 && tag == LUA_TVECTOR))
             loadCmd = IrCmd::LOAD_POINTER;
 
         if (loadCmd != IrCmd::NOP)
@@ -657,6 +712,16 @@ struct ConstPropState
 
         if (uint32_t* prevIdx = getPreviousVersionedLoadIndex(IrCmd::LOAD_TVALUE, OP_A(loadInst)))
         {
+#if LUA_VECTOR_DOUBLE == 1
+            if (loadInst.cmd == IrCmd::LOAD_POINTER)
+            {
+                uint8_t prevTag = tryGetTag(IrOp{IrOpKind::Inst, *prevIdx});
+                if (prevTag == 0xff)
+                    prevTag = tryGetOperandTag(function, IrOp{IrOpKind::Inst, *prevIdx}).value_or(kUnknownTag);
+                if (prevTag == 0xff || prevTag == LUA_TVECTOR)
+                    return false;
+            }
+#endif
             if (IrOp* valueOp = instValue.find(*prevIdx))
             {
                 if (IrInst* value = function.asInstOp(*valueOp))
@@ -1001,28 +1066,18 @@ struct ConstPropState
         {
             IrInst& addrInst = function.instructions[OP_A(loadInst).index];
 
-            // Forward component reads from NEW_VECTOR directly
-            if (addrInst.cmd == IrCmd::NEW_VECTOR)
+#if LUA_VECTOR_DOUBLE == 1
+            // Forward component reads directly from an unmutated STORE_DOUBLE_VEC into the same VmReg
+            if (addrInst.cmd == IrCmd::LOAD_POINTER && OP_A(addrInst).kind == IrOpKind::VmReg && tryGetRegLink(OP_A(loadInst)) != nullptr)
             {
-                IrOp component;
-
-                if (offset == 0)
-                    component = OP_A(addrInst);
-                else if (offset == 8)
-                    component = OP_B(addrInst);
-                else if (offset == 16)
-                    component = OP_C(addrInst);
-#if LUA_VECTOR_SIZE == 4
-                else if (offset == 24)
-                    component = HAS_OP_D(addrInst) ? OP_D(addrInst) : build.constDouble(0.0);
-#endif
-
-                if (component.kind != IrOpKind::None)
+                int r = vmRegOp(OP_A(addrInst));
+                if (offset % 8 == 0 && unsigned(offset) / 8 < 4 && regs[r].doubleVecComp[offset / 8].kind != IrOpKind::None)
                 {
-                    substitute(function, loadInst, component);
+                    substitute(function, loadInst, regs[r].doubleVecComp[offset / 8]);
                     return;
                 }
             }
+#endif
 
             // Forward component reads from a constant vector pointer (either directly from VmConst or via a VmReg loaded from VmConst)
             if (addrInst.cmd == IrCmd::LOAD_POINTER && function.proto)
@@ -1230,8 +1285,7 @@ struct ConstPropState
                 const IrInst& infoPtr = function.instOp(info.address);
 
                 // Pointers from separate allocations cannot be the same
-                if ((currPtr.cmd == IrCmd::NEW_USERDATA || currPtr.cmd == IrCmd::NEW_VECTOR) &&
-                    (infoPtr.cmd == IrCmd::NEW_USERDATA || infoPtr.cmd == IrCmd::NEW_VECTOR) && OP_A(storeInst) != info.address)
+                if (currPtr.cmd == IrCmd::NEW_USERDATA && infoPtr.cmd == IrCmd::NEW_USERDATA && OP_A(storeInst) != info.address)
                 {
                     i++;
                     continue;
@@ -1537,6 +1591,7 @@ struct ConstPropState
     std::vector<NodeSlotState> checkSlotMatchCache;    // Additionally, fallback block argument might be different
 
     std::vector<uint32_t> getArrAddrCache;
+    std::vector<uint32_t> getTableArrLanesCache;
     std::vector<uint32_t> checkArraySizeCache; // Additionally, fallback block argument might be different
 
     std::vector<uint32_t> checkBufferLenCache; // Additionally, fallback block argument might be different
@@ -1863,7 +1918,13 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                     {
                         // For safety, check that the operand of the previous store is still alive (store was not removed or replaced)
                         if (auto arg = function.asInstOp(OP_B(prev)); arg && arg->useCount != 0)
-                            substitute(function, inst, OP_B(prev));
+                        {
+#if LUA_VECTOR_DOUBLE == 1
+                            if (prev.doubleVecHint == DoubleVecHint::NonVector ||
+                                (arg->cmd == IrCmd::LOAD_TVALUE && OP_A(*arg).kind == IrOpKind::VmConst))
+#endif
+                                substitute(function, inst, OP_B(prev));
+                        }
                     }
 
                     break;
@@ -1903,7 +1964,13 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                     {
                         // For safety, check that the operand of the previous store is still alive (store was not removed or replaced)
                         if (auto arg = function.asInstOp(OP_B(prev)); arg && arg->useCount != 0)
-                            substitute(function, inst, OP_B(prev));
+                        {
+#if LUA_VECTOR_DOUBLE == 1
+                            if (prev.doubleVecHint == DoubleVecHint::NonVector ||
+                                (arg->cmd == IrCmd::LOAD_TVALUE && OP_A(*arg).kind == IrOpKind::VmConst))
+#endif
+                                substitute(function, inst, OP_B(prev));
+                        }
                     }
 
                     break;
@@ -2095,6 +2162,24 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             state.valueMap[state.versionedVmRegLoad(IrCmd::LOAD_FLOAT, OP_A(inst))] = index;
         }
         break;
+    case IrCmd::STORE_DOUBLE_VEC:
+#if LUA_VECTOR_DOUBLE == 1
+        if (OP_A(inst).kind == IrOpKind::VmReg)
+        {
+            int r = vmRegOp(OP_A(inst));
+            state.invalidate(OP_A(inst));
+            state.saveTag(OP_A(inst), LUA_TVECTOR);
+
+            if (!function.cfg.captured.regs.test(r))
+            {
+                state.regs[r].doubleVecComp[0] = OP_B(inst);
+                state.regs[r].doubleVecComp[1] = OP_C(inst);
+                state.regs[r].doubleVecComp[2] = OP_D(inst);
+                state.regs[r].doubleVecComp[3] = OP_E(inst);
+            }
+        }
+#endif
+        break;
     case IrCmd::STORE_TVALUE:
         if (OP_A(inst).kind == IrOpKind::VmReg || OP_A(inst).kind == IrOpKind::Inst)
         {
@@ -2182,13 +2267,28 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 if (IrInst* target = function.asInstOp(OP_A(inst)))
                     state.forwardTableStoreToLoad(*target, OPT_OP_D(inst), index);
             }
-            else if (OP_A(inst).kind == IrOpKind::VmReg)
+            else
             {
-                state.forwardVmRegStoreToLoad(inst, IrCmd::LOAD_TVALUE);
-            }
-            else if (IrInst* target = function.asInstOp(OP_A(inst)))
-            {
-                state.forwardTableStoreToLoad(*target, OPT_OP_C(inst), index);
+#if LUA_VECTOR_DOUBLE == 1
+                if (tag != 0xff)
+                {
+                    inst.doubleVecHint = tag == LUA_TVECTOR ? DoubleVecHint::Vector : DoubleVecHint::NonVector;
+                    if (inst.doubleVecHint == DoubleVecHint::NonVector && OP_A(inst).kind == IrOpKind::Inst && inst.ops.size() > 3)
+                    {
+                        for (size_t i = 3; i < inst.ops.size(); ++i)
+                            removeUse(function, inst.ops[i]);
+                        inst.ops.resize(3);
+                    }
+                }
+#endif
+                if (OP_A(inst).kind == IrOpKind::VmReg)
+                {
+                    state.forwardVmRegStoreToLoad(inst, IrCmd::LOAD_TVALUE);
+                }
+                else if (IrInst* target = function.asInstOp(OP_A(inst)))
+                {
+                    state.forwardTableStoreToLoad(*target, OPT_OP_C(inst), index);
+                }
             }
         }
         break;
@@ -2365,13 +2465,32 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         state.substituteOrRecordVmUpvalueLoad(inst);
         break;
     case IrCmd::SET_UPVALUE:
-        state.forwardVmUpvalueStoreToLoad(inst);
-
-        if (uint8_t tag = state.tryGetTag(OP_B(inst)); tag != 0xff)
-        {
+    {
+        uint8_t tag = state.tryGetTag(OP_B(inst));
+        if (tag != 0xff)
             replace(function, OP_C(inst), build.constTag(tag));
+#if LUA_VECTOR_DOUBLE == 1
+        if (tag != 0xff)
+            inst.doubleVecHint = tag == LUA_TVECTOR ? DoubleVecHint::Vector : DoubleVecHint::NonVector;
+        bool canForwardUpval = inst.doubleVecHint == DoubleVecHint::NonVector;
+        if (!canForwardUpval)
+        {
+            if (IrInst* src = function.asInstOp(OP_B(inst)); src && src->cmd == IrCmd::LOAD_TVALUE && OP_A(*src).kind == IrOpKind::VmConst)
+                canForwardUpval = true;
         }
+        if (canForwardUpval)
+        {
+            state.forwardVmUpvalueStoreToLoad(inst);
+        }
+        else
+        {
+            state.upvalueMap[vmUpvalueOp(OP_A(inst))] = kInvalidInstIdx;
+        }
+#else
+        state.forwardVmUpvalueStoreToLoad(inst);
+#endif
         break;
+    }
     case IrCmd::CHECK_TAG:
     {
         uint8_t b = function.tagOp(OP_B(inst));
@@ -2732,6 +2851,20 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         if (int(state.getArrAddrCache.size()) < FInt::LuauCodeGenReuseSlotLimit)
             state.getArrAddrCache.push_back(index);
         break;
+    case IrCmd::GET_TABLE_ARR_LANES:
+        for (uint32_t prevIdx : state.getTableArrLanesCache)
+        {
+            IrInst& prev = function.instructions[prevIdx];
+            if (OP_A(prev) == OP_A(inst))
+            {
+                substitute(function, inst, IrOp{IrOpKind::Inst, prevIdx});
+                return;
+            }
+        }
+
+        if (int(state.getTableArrLanesCache.size()) < FInt::LuauCodeGenReuseSlotLimit)
+            state.getTableArrLanesCache.push_back(index);
+        break;
     case IrCmd::GET_SLOT_NODE_ADDR:
         for (size_t i = 0; i < state.getSlotNodeCache.size(); i++)
         {
@@ -3054,8 +3187,6 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::NEW_USERDATA:
         if (int(state.useradataTagCache.size()) < FInt::LuauCodeGenReuseUdataTagLimit)
             state.useradataTagCache.push_back(index);
-        break;
-    case IrCmd::NEW_VECTOR:
         break;
     case IrCmd::INT64_TO_NUM:
     case IrCmd::INT_TO_NUM:
@@ -4001,9 +4132,61 @@ static void tryCreateLinearBlock(IrBuilder& build, std::vector<uint8_t>& visited
     // Check if this path is worth it (and it will also mark path blocks as visited)
     std::vector<uint32_t> path = collectDirectBlockJumpPath(function, visited, &startingBlock);
 
-    // If path is too small, we are not going to linearize it
+    // If path is too small, we are not going to linearize it unless it eliminates a dead polymorphic STORE_TVALUE hop
     if (int(path.size()) < FInt::LuauCodeGenMinLinearBlockPath)
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        bool allowDeadStoreLinearization = false;
+        if (!path.empty() && path.back() < function.cfg.out.size())
+        {
+            uint32_t totalInsts = 0;
+            for (uint32_t pathBlockIdx : path)
+            {
+                const IrBlock& pb = function.blocks[pathBlockIdx];
+                for (uint32_t k = pb.start; k <= pb.finish; ++k)
+                {
+                    if (!isPseudo(function.instructions[k].cmd))
+                        totalInsts++;
+                }
+            }
+
+            if (totalInsts <= 32)
+            {
+                const RegisterSet& outRegs = function.cfg.out[path.back()];
+                IrBlock& firstPathBlock = function.blocks[path[0]];
+
+                for (uint32_t k = startingBlock.start; k <= startingBlock.finish; ++k)
+                {
+                    IrInst& st = function.instructions[k];
+                    if (st.cmd != IrCmd::STORE_TVALUE || st.doubleVecHint == DoubleVecHint::NonVector || OP_A(st).kind != IrOpKind::VmReg)
+                        continue;
+
+                    uint8_t r = uint8_t(vmRegOp(OP_A(st)));
+                    if (outRegs.regs.test(r) || (outRegs.varargSeq && r >= outRegs.varargStart))
+                        continue;
+
+                    for (uint32_t pk = firstPathBlock.start; pk <= firstPathBlock.finish; ++pk)
+                    {
+                        IrInst& pInst = function.instructions[pk];
+                        if (pInst.cmd == IrCmd::LOAD_TVALUE && OP_A(pInst).kind == IrOpKind::VmReg && vmRegOp(OP_A(pInst)) == r)
+                        {
+                            allowDeadStoreLinearization = true;
+                            break;
+                        }
+                    }
+
+                    if (allowDeadStoreLinearization)
+                        break;
+                }
+            }
+        }
+
+        if (!allowDeadStoreLinearization)
+            return;
+#else
         return;
+#endif
+    }
 
     // Initialize state with the knowledge of our current block
     state.clear();

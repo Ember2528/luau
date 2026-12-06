@@ -83,8 +83,24 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
     ));
 }
 
+inline bool getConstTag(IrFunction& function, IrOp op, uint8_t& tag)
+{
+    if (op.kind != IrOpKind::Constant)
+        return false;
+    const IrConst& c = function.constOp(op);
+    if (c.kind != IrConstKind::Tag)
+        return false;
+    tag = c.valueTag;
+    return true;
+}
+
 #if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function);
+#else
+bool isCallOrRegClobber(IrCmd cmd);
+bool isHeapMutatingCmd(IrCmd cmd, const IrInst& inst);
+void optimizeOwnerLocalDoubles(IrFunction& function);
+void annotateKnownVectorStores(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 #endif
 void optimizeTagTruthiness(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
@@ -445,6 +461,8 @@ inline bool lowerFunction(
 
 #if LUA_VECTOR_DOUBLE == 0
     optimizeInlineVectorTags(ir.function);
+#else
+    optimizeOwnerLocalDoubles(ir.function);
 #endif
     optimizeTagTruthiness(ir.function);
 
@@ -454,6 +472,10 @@ inline bool lowerFunction(
     computeCfgBlockEdges(ir.function);
 
     std::vector<uint32_t> sortedBlocks = getSortedBlockOrder(ir.function);
+
+#if LUA_VECTOR_DOUBLE == 1
+    annotateKnownVectorStores(ir.function, sortedBlocks);
+#endif
 
     // In order to allocate registers during lowering, we need to know where instruction results are last used
     updateLastUseLocations(ir.function, sortedBlocks);

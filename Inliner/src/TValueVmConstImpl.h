@@ -23,6 +23,10 @@ struct TempTValueBacking
 {
     lua_State* L;
     std::vector<TValue*> chunks;
+#if LUA_VECTOR_DOUBLE == 1
+    std::vector<DoubleVectorLanes*> laneChunks;
+    size_t laneCountInChunk = 0;
+#endif
     size_t chunkSize = kDefaultBackingSize;
     size_t countInChunk = 0;
     uint8_t memcat;
@@ -42,6 +46,10 @@ struct TempTValueBacking
 
     ~TempTValueBacking() noexcept
     {
+#if LUA_VECTOR_DOUBLE == 1
+        for (DoubleVectorLanes* lchunk : laneChunks)
+            luaM_freearray(L, lchunk, chunkSize, DoubleVectorLanes, memcat);
+#endif
         for (TValue* chunk : chunks)
             luaM_freearray(L, chunk, chunkSize, TValue, memcat);
     }
@@ -52,6 +60,27 @@ struct TempTValueBacking
             allocateChunk();
 
         return &chunks.back()[countInChunk++];
+    }
+
+    void setVector(TValue* tv, LUA_VECTOR_TYPE x, LUA_VECTOR_TYPE y, LUA_VECTOR_TYPE z, LUA_VECTOR_TYPE w)
+    {
+#if LUA_VECTOR_DOUBLE == 1
+        if (laneChunks.empty() || laneCountInChunk >= chunkSize)
+        {
+            DoubleVectorLanes* lchunk = luaM_newarray(L, chunkSize, DoubleVectorLanes, memcat);
+            laneChunks.push_back(lchunk);
+            laneCountInChunk = 0;
+        }
+        double* dst = laneChunks.back()[laneCountInChunk++].v;
+        dst[0] = x;
+        dst[1] = y;
+        dst[2] = z;
+        dst[3] = condvector4(w, 0.0);
+        tv->value.vptr = dst;
+        tv->tt.bits = LUA_NANTAG_DOUBLE_VEC;
+#else
+        setvvalue(L, tv, x, y, z, w);
+#endif
     }
 
 private:

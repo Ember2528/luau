@@ -94,10 +94,15 @@ void initFunctions(NativeContext& context)
     context.callProlog = callProlog;
     context.callEpilogC = callEpilogC;
     context.newUserdata = newUserdata;
-#if LUA_VECTOR_SIZE == 4
-    context.newVector = luaM_newvector;
-#else
-    context.newVector = newVector;
+#if LUA_VECTOR_DOUBLE == 1
+    context.ensureStackLanes = ensureStackLanes;
+    context.getTableArrLanes = getTableArrLanes;
+    context.copyVecPtr2Stack = copyVecPtr2Stack;
+    context.copyVecPtr2Table = copyVecPtr2Table;
+    context.copyVecPtr2Upval = copyVecPtr2Upval;
+    context.copyVecPtr2Closure = copyVecPtr2Closure;
+    context.copyVecPtr2Object = copyVecPtr2Object;
+    context.copyRange2TableArr = copyRange2TableArr;
 #endif
     context.getImport = getImport;
 

@@ -224,7 +224,7 @@ Proto* createInlinedProto(lua_State* L, Proto* caller, Proto* target, RuntimeBcF
     p->k = luaM_newarray(L, graph.constants.size(), TValue, L->activememcat);
     p->sizek = int(graph.constants.size());
     for (int i = 0; i < p->sizek; i++)
-        p->k[i] = *graph.constants[i];
+        setobj2proto(L, p, i, graph.constants[i]);
 
     p->p = luaM_newarray(L, graph.protos.size(), Proto*, L->activememcat);
     p->sizep = int(graph.protos.size());

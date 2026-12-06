@@ -18,6 +18,7 @@ enum class IrCondition : uint8_t;
 struct IrOp;
 struct IrBuilder;
 enum class IrCmd : uint8_t;
+enum class StoreOwnerKind : uint8_t;
 
 void translateInstLoadNil(IrBuilder& build, const Instruction* pc);
 void translateInstLoadB(IrBuilder& build, const Instruction* pc, int pcpos);
@@ -90,6 +91,7 @@ void afterInstForNLoop(IrBuilder& build, const Instruction* pc);
 
 void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz);
 void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz, IrOp rw);
+void emitHeapStoreTValue(IrBuilder& build, IrOp dst, IrOp val, int offset, IrOp owner, StoreOwnerKind ownerKind, bool hasExplicitOffset = false);
 
 } // namespace CodeGen
 } // namespace Luau

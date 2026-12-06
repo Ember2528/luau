@@ -70,6 +70,48 @@ namespace Luau
 namespace CodeGen
 {
 
+#if LUA_VECTOR_DOUBLE == 1
+static LUAU_NOINLINE bool forgLoopNodeIterSlow(lua_State* L, TValue* ra, const LuaNode* n)
+{
+    getnodekey(L, ra + 3, n);
+    setobj2s(L, ra + 4, gval(n));
+    return true;
+}
+
+static LUAU_NOINLINE bool forgLoopTableArrIterSlow(lua_State* L, TValue* ra, const TValue* e)
+{
+    setobj2s(L, ra + 4, e);
+    return true;
+}
+
+static LUAU_NOINLINE bool forgLoopNodeIterVec(lua_State* L, LuaTable* h, int index, TValue* ra)
+{
+    int sizearray = h->sizearray;
+    int sizenode = 1 << h->lsizenode;
+
+    while (unsigned(index - sizearray) < unsigned(sizenode))
+    {
+        LuaNode* n = &h->node[index - sizearray];
+
+        if (!ttisnil(gval(n)))
+        {
+            setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            uint32_t fastTag = luaO_keytt_fast_nantag[n->key.tt];
+            if (LUAU_UNLIKELY(fastTag == 0 || ttisvector(gval(n))))
+                return forgLoopNodeIterSlow(L, ra, n);
+            ra[3].value = n->key.value;
+            ra[3].tt.bits = fastTag;
+            setobj2s_novec(L, ra + 4, gval(n));
+            return true;
+        }
+
+        index++;
+    }
+
+    return false;
+}
+#endif
+
 bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 {
     int sizearray = h->sizearray;
@@ -83,7 +125,13 @@ bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
         {
             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
             setnvalue(ra + 3, double(index + 1));
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY((h->marked & MARK_VEC_TABLE_LANES) != 0 && ttisvector(e)))
+                return forgLoopTableArrIterSlow(L, ra, e);
+            setobj2s_novec(L, ra + 4, e);
+#else
             setobj2s(L, ra + 4, e);
+#endif
 
             return true;
         }
@@ -101,8 +149,17 @@ bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
         if (!ttisnil(gval(n)))
         {
             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+#if LUA_VECTOR_DOUBLE == 1
+            uint32_t fastTag = luaO_keytt_fast_nantag[n->key.tt];
+            if (LUAU_UNLIKELY(fastTag == 0 || ((h->marked & MARK_VEC_TABLE_LANES) != 0 && ttisvector(gval(n)))))
+                return forgLoopNodeIterSlow(L, ra, n);
+            ra[3].value = n->key.value;
+            ra[3].tt.bits = fastTag;
+            setobj2s_novec(L, ra + 4, gval(n));
+#else
             getnodekey(L, ra + 3, n);
-            setobj(L, ra + 4, gval(n));
+            setobj2s(L, ra + 4, gval(n));
+#endif
 
             return true;
         }
@@ -115,6 +172,10 @@ bool forgLoopTableIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 
 bool forgLoopNodeIter(lua_State* L, LuaTable* h, int index, TValue* ra)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((h->marked & MARK_VEC_TABLE_LANES) != 0))
+        return forgLoopNodeIterVec(L, h, index, ra);
+#endif
     int sizearray = h->sizearray;
     int sizenode = 1 << h->lsizenode;
 
@@ -126,8 +187,17 @@ bool forgLoopNodeIter(lua_State* L, LuaTable* h, int index, TValue* ra)
         if (!ttisnil(gval(n)))
         {
             setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+#if LUA_VECTOR_DOUBLE == 1
+            uint32_t fastTag = luaO_keytt_fast_nantag[n->key.tt];
+            if (LUAU_UNLIKELY(fastTag == 0))
+                return forgLoopNodeIterSlow(L, ra, n);
+            ra[3].value = n->key.value;
+            ra[3].tt.bits = fastTag;
+            setobj2s_novec(L, ra + 4, gval(n));
+#else
             getnodekey(L, ra + 3, n);
-            setobj(L, ra + 4, gval(n));
+            setobj2s(L, ra + 4, gval(n));
+#endif
 
             return true;
         }
@@ -276,10 +346,60 @@ Udata* newUserdata(lua_State* L, size_t s, int tag)
     return u;
 }
 
-#if LUA_VECTOR_SIZE == 3
-LuauVector* newVector(lua_State* L, double x, double y, double z)
+#if LUA_VECTOR_DOUBLE == 1
+DoubleVectorLanes* ensureStackLanes(lua_State* L)
 {
-    return luaM_newvector(L, x, y, z, 0.0);
+    return luaV_ensurestacklanes(L, L);
+}
+
+TableLanes* getTableArrLanes(lua_State* L, LuaTable* t)
+{
+    return luaV_gettablelanes(L, t);
+}
+
+void copyVecPtr2Stack(lua_State* L, TValue* dst, const double* src)
+{
+    luaV_copyvecptr2stack(L, dst, src);
+}
+
+static TValue makeVecTValue(const double* src)
+{
+    TValue tv;
+    tv.value.p = const_cast<double*>(src);
+    tv.extra = 0;
+    tv.tt = LUA_NANTAG_DOUBLE_VEC;
+    return tv;
+}
+
+void copyVecPtr2Table(lua_State* L, LuaTable* t, TValue* dst, const double* src)
+{
+    TValue tmp = makeVecTValue(src);
+    luaV_copyvec2table(L, t, dst, &tmp);
+}
+
+void copyVecPtr2Upval(lua_State* L, UpVal* uv, const double* src)
+{
+    TValue tmp = makeVecTValue(src);
+    luaV_copyvec2upval(L, uv, &tmp);
+}
+
+void copyVecPtr2Closure(lua_State* L, Closure* cl, TValue* dst, const double* src)
+{
+    TValue tmp = makeVecTValue(src);
+    luaV_copyvec2closure(L, cl, dst, &tmp);
+}
+
+void copyVecPtr2Object(lua_State* L, LuauObject* obj, TValue* dst, const double* src)
+{
+    TValue tmp = makeVecTValue(src);
+    luaV_copyvec2object(L, obj, dst, &tmp);
+}
+
+void copyRange2TableArr(lua_State* L, LuaTable* t, TValue* dst, const TValue* src, int count)
+{
+    int baseIdx = int(dst - t->array);
+    for (int i = 0; i < count; ++i)
+        setobj2tablearr(L, t, baseIdx + i, src + i);
 }
 #endif
 
@@ -864,7 +984,7 @@ const Instruction* executeSETTABLEKS(lua_State* L, const Instruction* pc, StkId 
             int cachedslot = gval2slot(h, res);
             // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
             VM_PATCH_C(pc - 2, cachedslot);
-            setobj2t(L, res, ra);
+            setobj2tablenode(L, h, res, ra);
             luaC_barriert(L, h, ra);
             return pc;
         }
@@ -1025,8 +1145,21 @@ const Instruction* executeSETLIST(lua_State* L, const Instruction* pc, StkId bas
 
     TValue* array = h->array;
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
+    {
+        for (int i = 0; i < c; ++i)
+            setobj(L, &array[index + i - 1], rb + i);
+    }
+    else
+    {
+        for (int i = 0; i < c; ++i)
+            setobj2tablearr(L, h, index + i - 1, rb + i);
+    }
+#else
     for (int i = 0; i < c; ++i)
-        setobj2t(L, &array[index + i - 1], rb + i);
+        setobj2table(L, h, &array[index + i - 1], rb + i);
+#endif
 
     luaC_barrierfast(L, h);
     return pc;
@@ -1099,8 +1232,18 @@ void executeGETVARARGSMultRet(lua_State* L, const Instruction* pc, StkId base, i
     VM_PROTECT(luaD_checkstack(L, n));
     StkId ra = VM_REG(rai); // previous call may change the stack
 
-    for (int j = 0; j < n; j++)
-        setobj2s(L, ra + j, base - n + j);
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
+    {
+        for (int j = 0; j < n; j++)
+            setobj2s_novec(L, ra + j, base - n + j);
+    }
+    else
+#endif
+    {
+        for (int j = 0; j < n; j++)
+            setobj2s(L, ra + j, base - n + j);
+    }
 
     L->top = ra + n;
 }
@@ -1112,8 +1255,18 @@ void executeGETVARARGSConst(lua_State* L, StkId base, int rai, int b)
 
     StkId ra = VM_REG(rai);
 
-    for (int j = 0; j < b && j < n; j++)
-        setobj2s(L, ra + j, base - n + j);
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
+    {
+        for (int j = 0; j < b && j < n; j++)
+            setobj2s_novec(L, ra + j, base - n + j);
+    }
+    else
+#endif
+    {
+        for (int j = 0; j < b && j < n; j++)
+            setobj2s(L, ra + j, base - n + j);
+    }
     for (int j = n; j < b; j++)
         setnilvalue(ra + j);
 }
@@ -1162,7 +1315,7 @@ const Instruction* executeDUPCLOSURE(lua_State* L, const Instruction* pc, StkId 
         }
 
         // this updates a newly created closure, or an existing closure created during preload, in which case we need a barrier
-        setobj(L, &ncl->l.uprefs[ui], uv);
+        setobj2closure(L, ncl, &ncl->l.uprefs[ui], uv);
         luaC_barrier(L, ncl, uv);
     }
 
@@ -1192,10 +1345,23 @@ const Instruction* executePREPVARARGS(lua_State* L, const Instruction* pc, StkId
     StkId fixed = base; // first fixed argument
     base = L->top;      // final position of first argument
 
-    for (int i = 0; i < numparams; ++i)
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_LIKELY(L->stacklanes == nullptr))
     {
-        setobj2s(L, base + i, fixed + i);
-        setnilvalue(fixed + i);
+        for (int i = 0; i < numparams; ++i)
+        {
+            setobj2s_novec(L, base + i, fixed + i);
+            setnilvalue(fixed + i);
+        }
+    }
+    else
+#endif
+    {
+        for (int i = 0; i < numparams; ++i)
+        {
+            setobj2s(L, base + i, fixed + i);
+            setnilvalue(fixed + i);
+        }
     }
 
     // rewire our stack frame to point to the new base
@@ -1358,7 +1524,7 @@ const Instruction* executeSETPRIVATEFIELD(lua_State* L, const Instruction* pc, S
     uint32_t pindex = (aux & 0xffu) + cls->ownprivatefieldsstart;
     LUAU_ASSERT(pindex < inst->numberofmembers);
 
-    setobj2class(L, &inst->members[pindex], ra);
+    setobj2object(L, inst, &inst->members[pindex], ra);
     luaC_barrier(L, inst, ra);
 
     return pc;

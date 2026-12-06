@@ -37,6 +37,9 @@ static bool isUnsafeToSink(IrInst& inst)
 
         return true;
 
+    case IrCmd::GET_TABLE_ARR_LANES:
+        return true;
+
     // Buffer reads: BUFFER_WRITE* to the same buffer at the same offset
     case IrCmd::BUFFER_READI8:
     case IrCmd::BUFFER_READU8:
@@ -95,6 +98,13 @@ struct StoreRegInfo
     // Knowing the last stored tag can help safely remove additional unused partial stores
     uint8_t knownTag = kUnknownTag;
     uint32_t tagSourceInstIdx = ~0u; // Load location of the known tag
+
+#if LUA_VECTOR_DOUBLE == 1
+    // If a pending polymorphic STORE_TVALUE borrows a double vector from a mutable source,
+    // track the source so any intervening write flushes this store before mutation.
+    int pendingVecSrcReg = -1;
+    bool pendingVecSrcHeap = false;
+#endif
 };
 
 struct RemoveDeadStoreState
@@ -133,6 +143,10 @@ struct RemoveDeadStoreState
             kind = IrValueKind::Pointer;
             break;
         case IrCmd::STORE_TVALUE:
+#if LUA_VECTOR_DOUBLE == 1
+            if (storeInst.doubleVecHint != DoubleVecHint::NonVector)
+                return;
+#endif
             value = OP_B(storeInst);
             kind = IrValueKind::Tvalue;
             break;
@@ -221,12 +235,65 @@ struct RemoveDeadStoreState
 
             regInfo.tvalueInstIdx = kInvalidInstIdx;
             regInfo.maybeGco = false;
+#if LUA_VECTOR_DOUBLE == 1
+            regInfo.pendingVecSrcReg = -1;
+            regInfo.pendingVecSrcHeap = false;
+#endif
         }
     }
+
+#if LUA_VECTOR_DOUBLE == 1
+    void flushPendingVecConsumersOfReg(int srcReg)
+    {
+        if (!hasPendingVecSrc)
+            return;
+        for (int i = 0; i <= maxReg; i++)
+        {
+            if (info[i].tvalueInstIdx != kInvalidInstIdx && info[i].pendingVecSrcReg == srcReg)
+            {
+                nonPropagatingStore.insert(info[i].tvalueInstIdx);
+                info[i].pendingVecSrcReg = -1;
+            }
+        }
+    }
+
+    void flushPendingVecHeapConsumers()
+    {
+        if (!hasPendingVecSrc)
+            return;
+        for (int i = 0; i <= maxReg; i++)
+        {
+            if (info[i].tvalueInstIdx != kInvalidInstIdx && info[i].pendingVecSrcHeap)
+            {
+                nonPropagatingStore.insert(info[i].tvalueInstIdx);
+                info[i].pendingVecSrcHeap = false;
+            }
+        }
+    }
+
+    void flushPendingVecAllConsumers()
+    {
+        if (!hasPendingVecSrc)
+            return;
+        for (int i = 0; i <= maxReg; i++)
+        {
+            if (info[i].tvalueInstIdx != kInvalidInstIdx && (info[i].pendingVecSrcReg != -1 || info[i].pendingVecSrcHeap))
+            {
+                nonPropagatingStore.insert(info[i].tvalueInstIdx);
+                info[i].pendingVecSrcReg = -1;
+                info[i].pendingVecSrcHeap = false;
+            }
+        }
+        hasPendingVecSrc = false;
+    }
+#endif
 
     // When a register value is being defined, it kills previous stores
     void defReg(uint8_t reg)
     {
+#if LUA_VECTOR_DOUBLE == 1
+        flushPendingVecConsumersOfReg(reg);
+#endif
         StoreRegInfo& regInfo = info[reg];
 
         // Stores to captured registers are not removed since we don't track their uses outside of function
@@ -239,6 +306,10 @@ struct RemoveDeadStoreState
         regInfo.tagInstIdx = kInvalidInstIdx;
         regInfo.valueInstIdx = kInvalidInstIdx;
         regInfo.tvalueInstIdx = kInvalidInstIdx;
+#if LUA_VECTOR_DOUBLE == 1
+        regInfo.pendingVecSrcReg = -1;
+        regInfo.pendingVecSrcHeap = false;
+#endif
 
         // Opaque register definition removes the knowledge of the actual tag value
         regInfo.knownTag = kUnknownTag;
@@ -258,6 +329,10 @@ struct RemoveDeadStoreState
         regInfo.valueInstIdx = ~0u;
         regInfo.tvalueInstIdx = ~0u;
         regInfo.maybeGco = false;
+#if LUA_VECTOR_DOUBLE == 1
+        regInfo.pendingVecSrcReg = -1;
+        regInfo.pendingVecSrcHeap = false;
+#endif
     }
 
     // Marks pending stores as non-propagating to prevent moving their uses into VM exit blocks
@@ -342,7 +417,7 @@ struct RemoveDeadStoreState
     // When checking control flow, such as exit to fallback blocks:
     // For VM exits, we keep all stores except marked dead because we don't have information on what registers are live at the start of the VM assist
     // For regular blocks, we check which registers are expected to be live at entry (if we have CFG information available)
-    void checkLiveIns(IrOp op, uint32_t instIdx, bool recordVmExitSync)
+    void checkLiveIns(IrOp op, uint32_t instIdx, bool recordVmExitSync, bool allowFallbackExitSync = false)
     {
         if (op.kind == IrOpKind::VmExit)
         {
@@ -426,7 +501,7 @@ struct RemoveDeadStoreState
                         CODEGEN_ASSERT(regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx);
                         CODEGEN_ASSERT(
                             store.cmd == IrCmd::STORE_SPLIT_TVALUE || store.cmd == IrCmd::STORE_TVALUE || store.cmd == IrCmd::STORE_VECTOR ||
-                            (store.cmd == IrCmd::STORE_TAG && function.tagOp(OP_B(store)) == LUA_TNIL)
+                            store.cmd == IrCmd::STORE_DOUBLE_VEC || (store.cmd == IrCmd::STORE_TAG && function.tagOp(OP_B(store)) == LUA_TNIL)
                         );
 
                         recordStore(regInfo.tvalueInstIdx);
@@ -456,6 +531,74 @@ struct RemoveDeadStoreState
             if (op.index < function.cfg.in.size())
             {
                 const RegisterSet& in = function.cfg.in[op.index];
+#if LUA_VECTOR_DOUBLE == 1
+                if (recordVmExitSync && allowFallbackExitSync && function.blockOp(op).kind == IrBlockKind::Fallback)
+                {
+                    bool hasSinkablePolyStore = false;
+                    for (int i = 0; i <= maxReg; i++)
+                    {
+                        if (!(in.regs.test(i) || (in.varargSeq && i >= in.varargStart)))
+                            continue;
+                        const StoreRegInfo& regInfo = info[i];
+                        if (regInfo.tvalueInstIdx != kInvalidInstIdx && regInfo.tagInstIdx == kInvalidInstIdx &&
+                            regInfo.valueInstIdx == kInvalidInstIdx && !nonPropagatingStore.contains(regInfo.tvalueInstIdx))
+                        {
+                            const IrInst& st = function.instructions[regInfo.tvalueInstIdx];
+                            if (st.cmd == IrCmd::STORE_TVALUE && st.doubleVecHint != DoubleVecHint::NonVector)
+                            {
+                                hasSinkablePolyStore = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasSinkablePolyStore)
+                    {
+                        VmExitSyncInfo& syncInfo = function.vmExitInfo[instIdx];
+                        CODEGEN_ASSERT(syncInfo.regStores.empty());
+
+                        syncInfo.vmExit = op;
+                        recordedVmExitSyncs.push_back(instIdx);
+
+                        for (int i = maxReg; i >= 0; i--)
+                        {
+                            if (!(in.regs.test(i) || (in.varargSeq && i >= in.varargStart)))
+                                continue;
+
+                            StoreRegInfo& regInfo = info[i];
+                            bool isSinkablePolyStore = regInfo.tvalueInstIdx != kInvalidInstIdx && regInfo.tagInstIdx == kInvalidInstIdx &&
+                                                       regInfo.valueInstIdx == kInvalidInstIdx &&
+                                                       !nonPropagatingStore.contains(regInfo.tvalueInstIdx) &&
+                                                       function.instructions[regInfo.tvalueInstIdx].cmd == IrCmd::STORE_TVALUE &&
+                                                       function.instructions[regInfo.tvalueInstIdx].doubleVecHint != DoubleVecHint::NonVector;
+
+                            if (!isSinkablePolyStore || syncInfo.regStores.size() >= 4)
+                            {
+                                useReg(i);
+                                continue;
+                            }
+
+                            VmExitStoreInfo storeInfo;
+                            storeInfo.reg = uint8_t(i);
+                            if (FFlag::LuauCodegenExitSyncExpectedTag)
+                                storeInfo.expectedTag = regInfo.knownTag;
+
+                            IrInst& store = function.instructions[regInfo.tvalueInstIdx];
+                            storeInfo.stores.push_back({regInfo.tvalueInstIdx, store});
+                            visitArguments(
+                                store,
+                                [&](IrOp arg)
+                                {
+                                    addUse(function, arg);
+                                }
+                            );
+
+                            syncInfo.regStores.push_back(storeInfo);
+                        }
+                        return;
+                    }
+                }
+#endif
 
                 for (int i = 0; i <= maxReg; i++)
                 {
@@ -667,6 +810,9 @@ struct RemoveDeadStoreState
 
     // Have there been any object allocations which might remain unused
     bool hasAllocations = false;
+#if LUA_VECTOR_DOUBLE == 1
+    bool hasPendingVecSrc = false;
+#endif
 
     DenseHashSet<uint32_t> nonPropagatingStore;
     std::vector<uint32_t> recordedVmExitSyncs;
@@ -958,6 +1104,68 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 {
     updateRemainingUses(state, inst, index);
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (state.hasPendingVecSrc)
+    {
+        switch (inst.cmd)
+        {
+        case IrCmd::STORE_TAG:
+        case IrCmd::STORE_EXTRA:
+        case IrCmd::STORE_POINTER:
+        case IrCmd::STORE_DOUBLE:
+        case IrCmd::STORE_INT:
+        case IrCmd::STORE_VECTOR:
+        case IrCmd::STORE_DOUBLE_VEC:
+        case IrCmd::STORE_TVALUE:
+        case IrCmd::STORE_SPLIT_TVALUE:
+            if (OP_A(inst).kind == IrOpKind::VmReg)
+                state.flushPendingVecConsumersOfReg(vmRegOp(OP_A(inst)));
+            else
+                state.flushPendingVecHeapConsumers();
+            break;
+        case IrCmd::SET_UPVALUE:
+        case IrCmd::TABLE_SETNUM:
+            state.flushPendingVecHeapConsumers();
+            break;
+        case IrCmd::SET_TABLE:
+        case IrCmd::SETLIST:
+        case IrCmd::CALL:
+        case IrCmd::FASTCALL:
+        case IrCmd::INVOKE_FASTCALL:
+        case IrCmd::INVOKE_FASTPCALL:
+        case IrCmd::INVOKE_NAMECALL:
+        case IrCmd::CMP_ANY:
+        case IrCmd::DO_ARITH:
+        case IrCmd::DO_LEN:
+        case IrCmd::CONSTRUCT:
+        case IrCmd::GET_TABLE:
+        case IrCmd::GET_CACHED_IMPORT:
+        case IrCmd::CONCAT:
+        case IrCmd::INTERRUPT:
+        case IrCmd::CHECK_GC:
+        case IrCmd::FORGLOOP:
+        case IrCmd::FORGLOOP_FALLBACK:
+        case IrCmd::FORGPREP_XNEXT_FALLBACK:
+        case IrCmd::FALLBACK_GETGLOBAL:
+        case IrCmd::FALLBACK_SETGLOBAL:
+        case IrCmd::FALLBACK_GETTABLEKS:
+        case IrCmd::FALLBACK_SETTABLEKS:
+        case IrCmd::FALLBACK_NAMECALL:
+        case IrCmd::FALLBACK_GETVARARGS:
+        case IrCmd::FALLBACK_DUPCLOSURE:
+        case IrCmd::FALLBACK_FORGPREP:
+        case IrCmd::FALLBACK_NEWCLASS:
+        case IrCmd::FALLBACK_NEWCLASSMEMBER:
+        case IrCmd::FALLBACK_GETPRIVATEFIELD:
+        case IrCmd::FALLBACK_SETPRIVATEFIELD:
+            state.flushPendingVecAllConsumers();
+            break;
+        default:
+            break;
+        }
+    }
+#endif
+
     switch (inst.cmd)
     {
     case IrCmd::LOAD_TAG:
@@ -1105,6 +1313,33 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
             regInfo.maybeGco = false;
         }
         break;
+    case IrCmd::STORE_DOUBLE_VEC:
+        if (OP_A(inst).kind == IrOpKind::VmReg)
+        {
+            int reg = vmRegOp(OP_A(inst));
+
+            if (function.cfg.captured.regs.test(reg))
+                return;
+
+            StoreRegInfo& regInfo = state.info[reg];
+
+            regInfo.ignoreAtExit = false;
+
+            state.killTagAndValueStorePair(regInfo);
+            state.killTValueStore(regInfo);
+
+            regInfo.tagInstIdx = kInvalidInstIdx;
+            regInfo.valueInstIdx = kInvalidInstIdx;
+            regInfo.tvalueInstIdx = index;
+#if LUA_VECTOR_DOUBLE == 1
+            regInfo.pendingVecSrcReg = -1;
+            regInfo.pendingVecSrcHeap = false;
+#endif
+            regInfo.knownTag = LUA_TVECTOR;
+            regInfo.tagSourceInstIdx = ~0u;
+            regInfo.maybeGco = false;
+        }
+        break;
     case IrCmd::STORE_TVALUE:
         if (OP_A(inst).kind == IrOpKind::VmReg)
         {
@@ -1124,6 +1359,31 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
             regInfo.valueInstIdx = kInvalidInstIdx;
 
             regInfo.tvalueInstIdx = index;
+
+#if LUA_VECTOR_DOUBLE == 1
+            regInfo.pendingVecSrcReg = -1;
+            regInfo.pendingVecSrcHeap = false;
+            if (inst.doubleVecHint != DoubleVecHint::NonVector)
+            {
+                if (IrInst* src = function.asInstOp(OP_B(inst)))
+                {
+                    if (src->cmd == IrCmd::LOAD_TVALUE && OP_A(*src).kind == IrOpKind::VmConst)
+                    {
+                        // Proto constants and Proto::klanes are immutable
+                    }
+                    else if (src->cmd == IrCmd::LOAD_TVALUE && OP_A(*src).kind == IrOpKind::VmReg)
+                    {
+                        regInfo.pendingVecSrcReg = vmRegOp(OP_A(*src));
+                        state.hasPendingVecSrc = true;
+                    }
+                    else
+                    {
+                        regInfo.pendingVecSrcHeap = true;
+                        state.hasPendingVecSrc = true;
+                    }
+                }
+            }
+#endif
 
             regInfo.knownTag = tryGetOperandTag(function, OP_B(inst)).value_or(kUnknownTag);
             regInfo.tagSourceInstIdx = ~0u;
@@ -1160,7 +1420,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
         // Guard checks can jump to a block which might be using some or all the values we stored
     case IrCmd::CHECK_TAG:
-        state.checkLiveIns(OP_C(inst), index, true);
+        state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
 
         // Tag guard establishes the tag value of the register in the current block
         if (IrInst* load = function.asInstOp(OP_A(inst)); load && load->cmd == IrCmd::LOAD_TAG && OP_A(load).kind == IrOpKind::VmReg)
@@ -1175,56 +1435,56 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         }
         break;
     case IrCmd::TRY_NUM_TO_INDEX:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::TRY_CALL_FASTGETTM:
         state.checkLiveIns(OP_C(inst), index, true);
         break;
     case IrCmd::CHECK_FASTCALL_RES:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_TRUTHY:
         // This instruction has two jumps to the exit in the lowering and that prevents exit sync record from being generated
         state.checkLiveIns(OP_C(inst), index, false);
         break;
     case IrCmd::CHECK_READONLY:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_NO_METATABLE:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_SAFE_ENV:
-        state.checkLiveIns(OP_A(inst), index, true);
+        state.checkLiveIns(OP_A(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_YIELDABLE:
-        state.checkLiveIns(OP_A(inst), index, true);
+        state.checkLiveIns(OP_A(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_ARRAY_SIZE:
-        state.checkLiveIns(OP_C(inst), index, true);
+        state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_DIV_INT64:
         // This instruction has two jumps to the exit in the lowering and that prevents exit sync record from being generated
         state.checkLiveIns(OP_C(inst), index, false);
         break;
     case IrCmd::CHECK_SLOT_MATCH:
-        state.checkLiveIns(OP_C(inst), index, true);
+        state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_NODE_NO_NEXT:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_NODE_VALUE:
-        state.checkLiveIns(OP_B(inst), index, true);
+        state.checkLiveIns(OP_B(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_BUFFER_LEN:
-        state.checkLiveIns(OP_F(inst), index, true);
+        state.checkLiveIns(OP_F(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_USERDATA_TAG:
-        state.checkLiveIns(OP_C(inst), index, true);
+        state.checkLiveIns(OP_C(inst), index, true, /* allowFallbackExitSync */ true);
         break;
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
-        state.checkLiveIns(OP_D(inst), index, true);
+        state.checkLiveIns(OP_D(inst), index, true, /* allowFallbackExitSync */ true);
         break;
 
     case IrCmd::JUMP_IF_TRUTHY:
@@ -1287,7 +1547,6 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         break;
 
     case IrCmd::NEW_USERDATA:
-    case IrCmd::NEW_VECTOR:
         state.hasAllocations = true;
         break;
 
@@ -1499,7 +1758,7 @@ static void markDeadStoresInBlockChain(
                         {
                             IrInst& pointer = function.instOp(OP_A(inst));
 
-                            if (pointer.cmd == IrCmd::NEW_USERDATA || pointer.cmd == IrCmd::NEW_VECTOR)
+                            if (pointer.cmd == IrCmd::NEW_USERDATA)
                                 kill(function, inst);
                         }
                         break;
@@ -1724,6 +1983,7 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
 
             // Reconstruct the fresh clone
             build.inst(clone.cmd, clone.ops);
+            function.instructions.back().doubleVecHint = clone.doubleVecHint;
 
             visitArguments(
                 storeInstruction,
@@ -1734,14 +1994,15 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
             );
         }
 
+        addUse(function, syncInfo.vmExit);
         build.inst(IrCmd::JUMP, syncInfo.vmExit);
 
-        // Replace guard VM exit with an exit sync block
+        // Replace guard VM exit (or fallback block) with an exit sync block
         IrInst& guardInst = function.instructions[vmExitSyncLocation];
 
         for (auto& op : guardInst.ops)
         {
-            if (op.kind == IrOpKind::VmExit && op == syncInfo.vmExit)
+            if ((op.kind == IrOpKind::VmExit || op.kind == IrOpKind::Block) && op == syncInfo.vmExit)
             {
                 replace(function, op, syncInfo.block);
                 break;

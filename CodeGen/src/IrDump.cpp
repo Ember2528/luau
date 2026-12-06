@@ -118,6 +118,8 @@ const char* getCmdName(IrCmd cmd)
         return "LOAD_ENV";
     case IrCmd::GET_ARR_ADDR:
         return "GET_ARR_ADDR";
+    case IrCmd::GET_TABLE_ARR_LANES:
+        return "GET_TABLE_ARR_LANES";
     case IrCmd::GET_SLOT_NODE_ADDR:
         return "GET_SLOT_NODE_ADDR";
     case IrCmd::GET_HASH_NODE_ADDR:
@@ -136,6 +138,8 @@ const char* getCmdName(IrCmd cmd)
         return "STORE_INT";
     case IrCmd::STORE_VECTOR:
         return "STORE_VECTOR";
+    case IrCmd::STORE_DOUBLE_VEC:
+        return "STORE_DOUBLE_VEC";
     case IrCmd::STORE_TVALUE:
         return "STORE_TVALUE";
     case IrCmd::STORE_SPLIT_TVALUE:
@@ -312,8 +316,6 @@ const char* getCmdName(IrCmd cmd)
         return "TRY_CALL_FASTGETTM";
     case IrCmd::NEW_USERDATA:
         return "NEW_USERDATA";
-    case IrCmd::NEW_VECTOR:
-        return "NEW_VECTOR";
     case IrCmd::INT64_TO_NUM:
         return "INT64_TO_NUM";
     case IrCmd::INT_TO_NUM:

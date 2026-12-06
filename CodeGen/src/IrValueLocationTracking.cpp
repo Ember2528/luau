@@ -117,6 +117,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_VECTOR:
+    case IrCmd::STORE_DOUBLE_VEC:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
         invalidateRestoreOp(OP_A(inst), /*skipValueInvalidation*/ false);
@@ -269,6 +270,11 @@ void IrValueLocationTracking::afterInstLowering(IrInst& inst, uint32_t instIdx)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_TVALUE:
+#if LUA_VECTOR_DOUBLE == 1
+        // Polymorphic owner-local STORE_TVALUE may copy vector lanes to a destination slot whose lifetime differs from the source
+        if (inst.cmd == IrCmd::STORE_TVALUE && inst.doubleVecHint != DoubleVecHint::NonVector)
+            break;
+#endif
         // If this is not the last use of the stored value, we can restore it from this new location
         // Additionally, even if it's a last use, it might allow its argument to be restored
         if (OP_B(inst).kind == IrOpKind::Inst)

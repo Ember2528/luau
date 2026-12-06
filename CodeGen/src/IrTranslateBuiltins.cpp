@@ -936,7 +936,7 @@ static BuiltinImplResult translateBuiltinTableInsert(IrBuilder& build, int npara
     else
     {
         IrOp va = build.inst(IrCmd::LOAD_TVALUE, args);
-        build.inst(IrCmd::STORE_TVALUE, setnum, va);
+        emitHeapStoreTValue(build, setnum, va, 0, table, StoreOwnerKind::TableGeneric);
 
         // Compiler only generates FASTCALL*K for source-level constants, so dynamic imports are not affected
         CODEGEN_ASSERT(build.function.proto);
