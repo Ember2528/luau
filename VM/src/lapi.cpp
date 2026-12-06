@@ -864,7 +864,12 @@ int lua_rawget(lua_State* L, int idx)
     luaC_threadbarrier(L);
     StkId t = index2addr(L, idx);
     api_check(L, ttistable(t));
+#if LUA_VECTOR_DOUBLE == 1
+    if (!luaH_get_into(L, hvalue(t), L->top - 1, L->top - 1))
+        setnilvalue(L->top - 1);
+#else
     setobj2s(L, L->top - 1, luaH_get(hvalue(t), L->top - 1));
+#endif
     return ttype(L->top - 1);
 }
 
@@ -874,7 +879,12 @@ int lua_rawgeti(lua_State* L, int idx, int n)
     ensure_stack(L, 1);
     StkId t = index2addr(L, idx);
     api_check(L, ttistable(t));
+#if LUA_VECTOR_DOUBLE == 1
+    if (!luaH_getnum_into(L, hvalue(t), n, L->top))
+        setnilvalue(L->top);
+#else
     setobj2s(L, L->top, luaH_getnum(hvalue(t), n));
+#endif
     api_incr_top(L);
     return ttype(L->top - 1);
 }
@@ -1022,7 +1032,11 @@ void lua_rawset(lua_State* L, int idx)
     LuaTable* h = hvalue(t);
     if (h->readonly)
         luaG_readonlyerror(L);
+#if LUA_VECTOR_DOUBLE == 1
+    luaH_set_val(L, h, L->top - 2, L->top - 1);
+#else
     setobj2table(L, h, luaH_set(L, h, L->top - 2), L->top - 1);
+#endif
     luaC_barriert(L, h, L->top - 1);
     L->top -= 2;
 }
@@ -1035,7 +1049,11 @@ void lua_rawseti(lua_State* L, int idx, int n)
     LuaTable* h = hvalue(o);
     if (h->readonly)
         luaG_readonlyerror(L);
+#if LUA_VECTOR_DOUBLE == 1
+    luaH_setnum_val(L, h, n, L->top - 1);
+#else
     setobj2table(L, h, luaH_setnum(L, h, n), L->top - 1);
+#endif
     luaC_barriert(L, h, L->top - 1);
     L->top--;
 }
@@ -1602,6 +1620,41 @@ int lua_rawiter(lua_State* L, int idx, int iter)
     api_check(L, iter >= 0);
 
     LuaTable* h = hvalue(t);
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(h)))
+    {
+        const DoubleVectorLanes* lanes = luai_denseveclanes(h);
+        int cap = luai_denseveccap(h);
+
+        for (; unsigned(iter) < unsigned(cap); ++iter)
+        {
+            if (!luai_isdensehole(&lanes[iter]))
+            {
+                StkId top = L->top;
+                setnvalue(top + 0, double(iter + 1));
+                luaV_copyvecptr2stack(L, top + 1, lanes[iter].v);
+                api_update_top(L, top + 2);
+                return iter + 1;
+            }
+        }
+
+        int sizenode = 1 << h->lsizenode;
+        for (; unsigned(iter - cap) < unsigned(sizenode); ++iter)
+        {
+            LuaNode* n = &h->node[iter - cap];
+            if (!ttisnil(gval(n)))
+            {
+                StkId top = L->top;
+                getnodekey(L, top + 0, n);
+                setobj2s(L, top + 1, gval(n));
+                api_update_top(L, top + 2);
+                return iter + 1;
+            }
+        }
+
+        return -1;
+    }
+#endif
     int sizearray = h->sizearray;
 
     // first we advance iter through the array portion

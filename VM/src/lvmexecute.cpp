@@ -154,6 +154,47 @@ static LUAU_FORCEINLINE void vm_setobj2upval(lua_State* L, UpVal* uv, const TVal
     }
 }
 
+static LUAU_NOINLINE bool forgloop_densevec(lua_State* L, LuaTable* h, int index, int aux, TValue* ra)
+{
+    const DenseVecArrayHeader* hdr = luai_densevechdr(h);
+    const DoubleVectorLanes* lanes = reinterpret_cast<const DoubleVectorLanes*>(hdr + 1);
+    int cap = hdr->capacity;
+
+    if (int(aux) < 0 && (unsigned(index) >= unsigned(cap) || luai_isdensehole(&lanes[index])))
+        return false;
+
+    while (unsigned(index) < unsigned(cap))
+    {
+        if (!luai_isdensehole(&lanes[index]))
+        {
+            setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            setnvalue(ra + 3, double(index + 1));
+            luaV_copyvecptr2stack(L, ra + 4, lanes[index].v);
+            return true;
+        }
+
+        index++;
+    }
+
+    int sizenode = 1 << h->lsizenode;
+    while (unsigned(index - cap) < unsigned(sizenode))
+    {
+        LuaNode* n = &h->node[index - cap];
+
+        if (!ttisnil(gval(n)))
+        {
+            setpvalue(ra + 2, reinterpret_cast<void*>(uintptr_t(index + 1)), LU_TAG_ITERATOR);
+            getnodekey(L, ra + 3, n);
+            setobj2s(L, ra + 4, gval(n));
+            return true;
+        }
+
+        index++;
+    }
+
+    return false;
+}
+
 template<bool HasDoubleVectors>
 static LUAU_FORCEINLINE void vm_setobj2closure(lua_State* L, Closure* cl, TValue* obj1, const TValue* obj2)
 {
@@ -1008,6 +1049,31 @@ reentry:
                             vm_setobj2s<HasDoubleVectors>(L, ra, &h->array[unsigned(index - 1)]);
                             VM_NEXT();
                         }
+#if LUA_VECTOR_DOUBLE == 1
+                        if (HasDoubleVectors && LUAU_UNLIKELY(luai_isdensevecarray(h)) && !h->metatable && double(index) == indexd)
+                        {
+                            const DenseVecArrayHeader* hdr = luai_densevechdr(h);
+                            if (unsigned(index) - 1 < unsigned(hdr->capacity))
+                            {
+                                const DoubleVectorLanes* lanes = reinterpret_cast<const DoubleVectorLanes*>(hdr + 1);
+                                const DoubleVectorLanes* slot = &lanes[unsigned(index - 1)];
+                                if (!luai_isdensehole(slot))
+                                {
+                                    if (ttisvector(ra))
+                                    {
+                                        double* dst = ra->value.vptr;
+                                        if (dst != slot->v)
+                                            memcpy(dst, slot->v, sizeof(DoubleVectorLanes));
+                                    }
+                                    else
+                                    {
+                                        luaV_copyvecptr2stack(L, ra, slot->v);
+                                    }
+                                    VM_NEXT();
+                                }
+                            }
+                        }
+#endif
                     }
                     else if (ttisvector(rc) && !h->metatable)
                     {
@@ -1047,6 +1113,22 @@ reentry:
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
+#if LUA_VECTOR_DOUBLE == 1
+                    if (HasDoubleVectors && LUAU_UNLIKELY(luai_isdensevecarray(h)) && !h->metatable && !h->readonly && double(index) == indexd &&
+                        ttisvector(ra) && !luai_isdenseholeval(ra->value.vptr))
+                    {
+                        DenseVecArrayHeader* hdr = luai_densevechdr(h);
+                        if (unsigned(index) - 1 < unsigned(hdr->capacity))
+                        {
+                            DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+                            double* dst = lanes[unsigned(index - 1)].v;
+                            const double* src = ra->value.vptr;
+                            if (dst != src)
+                                memcpy(dst, src, sizeof(DoubleVectorLanes));
+                            VM_NEXT();
+                        }
+                    }
+#endif
 
                     // fall through to slow path
                 }
@@ -1074,6 +1156,30 @@ reentry:
                         vm_setobj2s<HasDoubleVectors>(L, ra, &h->array[c]);
                         VM_NEXT();
                     }
+#if LUA_VECTOR_DOUBLE == 1
+                    if (HasDoubleVectors && LUAU_UNLIKELY(luai_isdensevecarray(h)) && !h->metatable)
+                    {
+                        const DenseVecArrayHeader* hdr = luai_densevechdr(h);
+                        if (unsigned(c) < unsigned(hdr->capacity))
+                        {
+                            const DoubleVectorLanes* lanes = reinterpret_cast<const DoubleVectorLanes*>(hdr + 1);
+                            if (!luai_isdensehole(&lanes[c]))
+                            {
+                                if (ttisvector(ra))
+                                {
+                                    double* dst = ra->value.vptr;
+                                    if (dst != lanes[c].v)
+                                        memcpy(dst, lanes[c].v, sizeof(DoubleVectorLanes));
+                                }
+                                else
+                                {
+                                    luaV_copyvecptr2stack(L, ra, lanes[c].v);
+                                }
+                                VM_NEXT();
+                            }
+                        }
+                    }
+#endif
 
                     // fall through to slow path
                 }
@@ -1104,6 +1210,22 @@ reentry:
                         luaC_barriert(L, h, ra);
                         VM_NEXT();
                     }
+#if LUA_VECTOR_DOUBLE == 1
+                    if (HasDoubleVectors && LUAU_UNLIKELY(luai_isdensevecarray(h)) && !h->metatable && !h->readonly && ttisvector(ra) &&
+                        !luai_isdenseholeval(ra->value.vptr))
+                    {
+                        DenseVecArrayHeader* hdr = luai_densevechdr(h);
+                        if (unsigned(c) < unsigned(hdr->capacity))
+                        {
+                            DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+                            double* dst = lanes[c].v;
+                            const double* src = ra->value.vptr;
+                            if (dst != src)
+                                memcpy(dst, src, sizeof(DoubleVectorLanes));
+                            VM_NEXT();
+                        }
+                    }
+#endif
 
                     // fall through to slow path
                 }
@@ -3075,6 +3197,22 @@ reentry:
                     if (LUAU_UNLIKELY(int(aux) > 2))
                         for (int i = 2; i < int(aux); ++i)
                             setnilvalue(ra + 3 + i);
+
+#if LUA_VECTOR_DOUBLE == 1
+                    if (HasDoubleVectors && LUAU_UNLIKELY(luai_isdensevecarray(h)))
+                    {
+                        if (forgloop_densevec(L, h, index, int(aux), ra))
+                        {
+                            pc += LUAU_INSN_D(insn);
+                            VM_ASSERT_PC(pc);
+                        }
+                        else
+                        {
+                            pc++;
+                        }
+                        VM_NEXT();
+                    }
+#endif
 
                     // terminate ipairs-style traversal early when encountering nil
                     if (int(aux) < 0 && (unsigned(index) >= unsigned(sizearray) || ttisnil(&h->array[index])))

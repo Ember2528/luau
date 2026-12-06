@@ -375,9 +375,14 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
     int i;
     if (ttisnil(key))
         return -1; // first iteration
+    int arrsize = t->sizearray;
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+        arrsize = luai_denseveccap(t);
+#endif
     i = ttisnumber(key) ? arrayindex(nvalue(key)) : -1;
-    if (0 < i && i <= t->sizearray) // is `key' inside array part?
-        return i - 1;               // yes; that's the index (corrected to C)
+    if (0 < i && i <= arrsize) // is `key' inside array part?
+        return i - 1;          // yes; that's the index (corrected to C)
     else
     {
         LuaNode* n = mainposition(t, key);
@@ -388,7 +393,7 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
             {
                 i = cast_int(n - gnode(t, 0)); // key index in hash table
                 // hash elements are numbered after array ones
-                return i + t->sizearray;
+                return i + arrsize;
             }
             if (gnext(n) == 0)
                 break;
@@ -401,6 +406,32 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
 int luaH_next(lua_State* L, LuaTable* t, StkId key)
 {
     int i = findindex(L, t, key); // find original element
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        const DoubleVectorLanes* lanes = luai_denseveclanes(t);
+        int cap = luai_denseveccap(t);
+        for (i++; i < cap; i++)
+        {
+            if (!luai_isdensehole(&lanes[i]))
+            {
+                setnvalue(key, cast_num(i + 1));
+                luaV_copyvecptr2stack(L, key + 1, lanes[i].v);
+                return 1;
+            }
+        }
+        for (i -= cap; i < sizenode(t); i++)
+        {
+            if (!ttisnil(gval(gnode(t, i))))
+            {
+                getnodekey(L, key, gnode(t, i));
+                setobj2s(L, key + 1, gval(gnode(t, i)));
+                return 1;
+            }
+        }
+        return 0;
+    }
+#endif
     for (i++; i < t->sizearray; i++)
     { // try first array part
         if (!ttisnil(&t->array[i]))
@@ -424,6 +455,33 @@ int luaH_next(lua_State* L, LuaTable* t, StkId key)
 
 int luaH_rawfind(LuaTable* t, int startpos, StkId value)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        int cap = luai_denseveccap(t);
+        if (LUAU_UNLIKELY(unsigned(startpos) - 1 >= unsigned(cap)))
+        {
+            if (t->node == dummynode || startpos < 1)
+                return 0;
+
+            return rawfindnode(t, startpos, value);
+        }
+
+        if (!ttisvector(value))
+            return 0;
+
+        const DoubleVectorLanes* lanes = luai_denseveclanes(t);
+        const double* target = vvalue(value);
+        for (int i = startpos - 1; i < cap; ++i)
+        {
+            if (luai_isdensehole(&lanes[i]))
+                break;
+            if (luai_veceq(lanes[i].v, target))
+                return i + 1;
+        }
+        return 0;
+    }
+#endif
     // If we start outside the array part, we only need to check the hash part
     if (LUAU_UNLIKELY(unsigned(startpos) - 1 >= unsigned(t->sizearray)))
     {
@@ -616,9 +674,46 @@ static TValue* reinsertoldkey(lua_State* L, LuaTable* t, const LuaNode* old);
 static LUAU_FORCEINLINE TValue* reinsertvectorkey(lua_State* L, LuaTable* t, const LuaNode* old, LuauVectorKeySlot* destsidecar);
 static LUAU_NOINLINE void reinsertsidecarhash(lua_State* L, LuaTable* t, const LuaNode* oldnode, int oldsizenode, LuauVectorKeySlot* destsidecar);
 
+#if LUA_VECTOR_DOUBLE == 1
+static LUAU_NOINLINE void preparespecialarrayforkey(lua_State* L, LuaTable* t, const TValue* key)
+{
+    if (luai_isuntypedarray(t))
+        luaH_materializeuntyped(L, t);
+    else if (luai_isdensevecarray(t) && ttisnumber(key))
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), n) && k >= 1)
+            luaH_demotedensevec(L, t);
+    }
+}
+
+static LUAU_NOINLINE void preparespecialarrayfornum(lua_State* L, LuaTable* t, int key)
+{
+    if (luai_isuntypedarray(t))
+        luaH_materializeuntyped(L, t);
+    else if (key >= 1 && luai_isdensevecarray(t))
+        luaH_demotedensevec(L, t);
+}
+
+static LUAU_NOINLINE void preparespecialarrayforresize(lua_State* L, LuaTable* t, bool demotedense)
+{
+    if (luai_isuntypedarray(t))
+        luaH_materializeuntyped(L, t);
+    else if (demotedense && luai_isdensevecarray(t))
+        luaH_demotedensevec(L, t);
+}
+#endif
+
 static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize, bool wantsidecar = false)
 {
     LUAU_ASSERT(!hasmetacache(t));
+
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+        preparespecialarrayforresize(L, t, nasize != 0);
+#endif
 
     if (nasize > MAXSIZE || nhsize > MAXSIZE)
         luaG_runerror(L, "table overflow");
@@ -775,6 +870,11 @@ void luaH_resizearray(lua_State* L, LuaTable* t, int nasize)
     if (nasize > MAXSIZE)
         luaG_runerror(L, "table overflow");
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+        preparespecialarrayforresize(L, t, true);
+#endif
+
     int nsize = (t->node == dummynode) ? 0 : sizenode(t);
     int asize = adjustasize(t, nasize, -1);
     resize(L, t, asize, nsize);
@@ -788,6 +888,10 @@ void luaH_resizehash(lua_State* L, LuaTable* t, int nhsize)
 template<bool IsIntKey>
 static void rehash(lua_State* L, LuaTable* t, int newintkey)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+        preparespecialarrayforresize(L, t, IsIntKey);
+#endif
     // insertions of keys that are not integer numbers do not have to rehash the array part
     // this can mean that such key insert will not cause the sparse array/node rebalance, but this is actually less surprising
     if (!IsIntKey)
@@ -886,7 +990,14 @@ void luaH_free(lua_State* L, LuaTable* t, lua_Page* page)
 
     if (t->array)
     {
-        if (hasmetacache(t))
+#if LUA_VECTOR_DOUBLE == 1
+        if (luai_isdensevecarray(t))
+            luaM_free_(L, t->array, luai_densevecarraybytes(luai_denseveccap(t)), t->memcat);
+        else if (luai_isuntypedarray(t))
+            luaM_freearray(L, t->array, t->aboundary, TValue, t->memcat);
+        else
+#endif
+            if (hasmetacache(t))
             luaM_freearray(L, t->array - TM_N, t->sizearray + TM_N, TValue, t->memcat);
         else
             luaM_freearray(L, t->array, t->sizearray, TValue, t->memcat);
@@ -1164,6 +1275,9 @@ static LUAU_NOINLINE void reinsertsidecarhash(lua_State* L, LuaTable* t, const L
 */
 const TValue* luaH_getnum(LuaTable* t, int key)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    LUAU_ASSERT(!luai_isdensevecarray(t) || unsigned(key) - 1 >= unsigned(luai_denseveccap(t)));
+#endif
     // (1 <= key && key <= t->sizearray)
     if (unsigned(key) - 1 < unsigned(t->sizearray))
         return &t->array[key - 1];
@@ -1271,6 +1385,10 @@ const TValue* luaH_get(LuaTable* t, const TValue* key)
 
 TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+        preparespecialarrayforkey(L, t, key);
+#endif
     const TValue* p = luaH_get(t, key);
     invalidateTMcache(t);
     if (p != luaO_nilobject)
@@ -1281,6 +1399,10 @@ TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key)
 
 TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+        preparespecialarrayforkey(L, t, key);
+#endif
     switch (ttype(key))
     {
     case LUA_TNIL:
@@ -1300,7 +1422,10 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
         int k;
         luai_num2int(k, n);
         if (luai_numeq(cast_num(k), n))
-            return newkeytagged<LUA_TNUMBER, true>(L, t, key, n, k);
+        {
+            if (k > 0)
+                return newkeytagged<LUA_TNUMBER, true>(L, t, key, n, k);
+        }
 
         return newkeytagged<LUA_TNUMBER, false>(L, t, key, n, -1);
     }
@@ -1321,6 +1446,14 @@ TValue* luaH_setnum(lua_State* L, LuaTable* t, int key)
     // (1 <= key && key <= t->sizearray)
     if (unsigned(key) - 1 < unsigned(t->sizearray))
         return &t->array[key - 1];
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_ARRAY_STATE) != 0))
+    {
+        preparespecialarrayfornum(L, t, key);
+        if (unsigned(key) - 1 < unsigned(t->sizearray))
+            return &t->array[key - 1];
+    }
+#endif
     // hash fallback
     const TValue* p = luaH_getnum(t, key);
     if (p != luaO_nilobject)
@@ -1331,7 +1464,9 @@ TValue* luaH_setnum(lua_State* L, LuaTable* t, int key)
 
         TValue k;
         setnvalue(&k, n);
-        return newkeytagged<LUA_TNUMBER, true>(L, t, &k, n, key);
+        if (key > 0)
+            return newkeytagged<LUA_TNUMBER, true>(L, t, &k, n, key);
+        return newkeytagged<LUA_TNUMBER, false>(L, t, &k, n, -1);
     }
 }
 
@@ -1387,6 +1522,55 @@ static int updateaboundary(LuaTable* t, int boundary)
 */
 int luaH_getn(LuaTable* t)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isuntypedarray(t)))
+        return 0;
+
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        DenseVecArrayHeader* hdr = luai_densevechdr(t);
+        DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+        int cap = hdr->capacity;
+        int boundary = hdr->boundary;
+
+        if (boundary > 0)
+        {
+            if (!luai_isdensehole(&lanes[cap - 1]))
+                return cap;
+            if (boundary < cap && !luai_isdensehole(&lanes[boundary - 1]) && luai_isdensehole(&lanes[boundary]))
+                return boundary;
+            if (boundary <= cap && luai_isdensehole(&lanes[boundary - 1]))
+            {
+                if (boundary >= 2 && !luai_isdensehole(&lanes[boundary - 2]))
+                {
+                    hdr->boundary = boundary - 1;
+                    return boundary - 1;
+                }
+            }
+            else if (boundary + 1 < cap && !luai_isdensehole(&lanes[boundary]) && luai_isdensehole(&lanes[boundary + 1]))
+            {
+                hdr->boundary = boundary + 1;
+                return boundary + 1;
+            }
+        }
+
+        if (cap > 0 && luai_isdensehole(&lanes[cap - 1]))
+        {
+            DoubleVectorLanes* base = lanes;
+            int rest = cap;
+            while (int half = rest >> 1)
+            {
+                base = luai_isdensehole(&base[half]) ? base : base + half;
+                rest -= half;
+            }
+            int found = !luai_isdensehole(base) + int(base - lanes);
+            hdr->boundary = found;
+            return found;
+        }
+
+        return cap;
+    }
+#endif
     int boundary = getaboundary(t);
 
     if (boundary > 0)
@@ -1441,7 +1625,29 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
     t->node = cast_to(LuaNode*, dummynode);
     t->lastfree = 0;
 
-    if (tt->sizearray)
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isuntypedarray(tt)))
+    {
+        int cap = tt->aboundary;
+        t->array = luaM_newarray(L, cap, TValue, t->memcat);
+        t->aboundary = cap;
+        t->marked |= MARK_VEC_UNTYPED_ARRAY;
+        return t;
+    }
+
+    if (LUAU_UNLIKELY(luai_isdensevecarray(tt)))
+    {
+        int cap = luai_denseveccap(tt);
+        size_t bytes = luai_densevecarraybytes(cap);
+        void* buf = luaM_new_(L, bytes, t->memcat);
+        memcpy(buf, tt->array, bytes);
+        t->array = static_cast<TValue*>(buf);
+        t->marked |= MARK_VEC_DENSE_ARRAY;
+        L->global->hasdoublevectors = 1;
+    }
+    else
+#endif
+        if (tt->sizearray)
     {
         t->array = luaM_newarray(L, tt->sizearray, TValue, t->memcat);
         maybesetaboundary(t, getaboundary(tt));
@@ -1483,6 +1689,39 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 
 void luaH_clear(LuaTable* tt)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isuntypedarray(tt)))
+    {
+        tt->tmcache = cast_byte(~0);
+        return;
+    }
+
+    if (LUAU_UNLIKELY(luai_isdensevecarray(tt)))
+    {
+        DenseVecArrayHeader* hdr = luai_densevechdr(tt);
+        DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+        int cap = hdr->capacity;
+        for (int i = 0; i < cap; ++i)
+            luai_setdensehole(&lanes[i]);
+        hdr->boundary = 0;
+
+        if (tt->node != dummynode)
+        {
+            int size = sizenode(tt);
+            tt->lastfree = size;
+            for (int i = 0; i < size; ++i)
+            {
+                LuaNode* n = gnode(tt, i);
+                setnilvalue(gkey(n));
+                setnilvalue(gval(n));
+                gnext(n) = 0;
+            }
+        }
+
+        tt->tmcache = cast_byte(~0);
+        return;
+    }
+#endif
     // clear array part
     for (int i = 0; i < tt->sizearray; ++i)
     {
@@ -1554,6 +1793,11 @@ void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly)
         // update the metamethod presence cache
         t->tmcache = tmcache;
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_UNLIKELY(luai_hasdensevecstate(t)))
+            found = false;
+#endif
+
         // if there are metamethods, place the metamethod cache before the array elements
         if (found)
         {
@@ -1599,3 +1843,349 @@ int luaH_getreadonly(LuaTable* t)
 {
     return t->readonly != 0 ? 1 : 0;
 }
+
+#if LUA_VECTOR_DOUBLE == 1
+LuaTable* luaH_newuntypedarray(lua_State* L, int narray)
+{
+    if (narray < DENSE_UNTYPED_MIN_SIZE)
+        return luaH_new(L, narray, 0);
+
+    if (narray > MAXSIZE)
+        luaG_runerror(L, "table overflow");
+
+    LuaTable* t = luaM_newgco(L, LuaTable, sizeof(LuaTable), L->activememcat, LUA_TTABLE);
+    luaC_init(L, t, LUA_TTABLE);
+    t->metatable = NULL;
+    t->tmcache = cast_byte(~0);
+    t->array = NULL;
+    t->sizearray = 0;
+    t->lastfree = 0;
+    t->lsizenode = 0;
+    t->readonly = 0;
+    t->safeenv = 0;
+    t->nodemask8 = 0;
+    t->node = cast_to(LuaNode*, dummynode);
+
+    t->array = luaM_newarray(L, narray, TValue, t->memcat);
+    t->aboundary = narray;
+    t->marked |= MARK_VEC_UNTYPED_ARRAY;
+    return t;
+}
+
+LuaTable* luaH_newdensevecarray(lua_State* L, int narray, const double* initvec)
+{
+    if (narray <= 0)
+        return luaH_new(L, 0, 0);
+
+    if (initvec && luai_isdenseholeval(initvec))
+    {
+        LuaTable* t = luaH_new(L, narray, 0);
+        TValue tmp;
+        tmp.value.vptr = const_cast<double*>(initvec);
+        tmp.tt.bits = LUA_NANTAG_DOUBLE_VEC;
+        luaV_filltablearrvec(L, t, narray, &tmp);
+        return t;
+    }
+
+    if (narray > MAXSIZE)
+        luaG_runerror(L, "table overflow");
+
+    DoubleVectorLanes initcopy;
+    if (initvec)
+        memcpy(initcopy.v, initvec, sizeof(DoubleVectorLanes));
+
+    LuaTable* t = luaM_newgco(L, LuaTable, sizeof(LuaTable), L->activememcat, LUA_TTABLE);
+    luaC_init(L, t, LUA_TTABLE);
+    t->metatable = NULL;
+    t->tmcache = cast_byte(~0);
+    t->array = NULL;
+    t->sizearray = 0;
+    t->lastfree = 0;
+    t->lsizenode = 0;
+    t->readonly = 0;
+    t->safeenv = 0;
+    t->nodemask8 = 0;
+    t->node = cast_to(LuaNode*, dummynode);
+
+    size_t lanebytes = luaM_arraysize_(L, size_t(narray), sizeof(DoubleVectorLanes));
+    if (lanebytes > SIZE_MAX - sizeof(DenseVecArrayHeader))
+        luaG_runerror(L, "table overflow");
+
+    DenseVecArrayHeader* hdr = static_cast<DenseVecArrayHeader*>(luaM_new_(L, sizeof(DenseVecArrayHeader) + lanebytes, t->memcat));
+    hdr->capacity = narray;
+    hdr->boundary = initvec ? narray : 0;
+    hdr->pad[0] = 0;
+    hdr->pad[1] = 0;
+    hdr->pad[2] = 0;
+
+    DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+    if (initvec)
+    {
+        for (int i = 0; i < narray; ++i)
+            memcpy(lanes[i].v, initcopy.v, sizeof(DoubleVectorLanes));
+    }
+    else
+    {
+        for (int i = 0; i < narray; ++i)
+            luai_setdensehole(&lanes[i]);
+    }
+
+    t->array = reinterpret_cast<TValue*>(hdr);
+    t->marked |= MARK_VEC_DENSE_ARRAY;
+    L->global->hasdoublevectors = 1;
+    return t;
+}
+
+void luaH_materializeuntyped(lua_State* L, LuaTable* t)
+{
+    (void)L;
+    LUAU_ASSERT(luai_isuntypedarray(t) && t->sizearray == 0 && t->node == dummynode);
+
+    int cap = t->aboundary;
+    TValue* arr = t->array;
+    for (int i = 0; i < cap; ++i)
+        setnilvalue(&arr[i]);
+
+    t->sizearray = cap;
+    t->aboundary = 0;
+    t->marked &= uint8_t(~MARK_VEC_UNTYPED_ARRAY);
+}
+
+static void materializeuntypedtodensevec(lua_State* L, LuaTable* t)
+{
+    LUAU_ASSERT(luai_isuntypedarray(t) && t->sizearray == 0 && t->node == dummynode);
+
+    int cap = t->aboundary;
+    TValue* oldarray = t->array;
+
+    size_t lanebytes = luaM_arraysize_(L, size_t(cap), sizeof(DoubleVectorLanes));
+    if (lanebytes > SIZE_MAX - sizeof(DenseVecArrayHeader))
+        luaG_runerror(L, "table overflow");
+
+    DenseVecArrayHeader* hdr = static_cast<DenseVecArrayHeader*>(luaM_new_(L, sizeof(DenseVecArrayHeader) + lanebytes, t->memcat));
+    hdr->capacity = cap;
+    hdr->boundary = 0;
+    hdr->pad[0] = 0;
+    hdr->pad[1] = 0;
+    hdr->pad[2] = 0;
+
+    DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+    for (int i = 0; i < cap; ++i)
+        luai_setdensehole(&lanes[i]);
+
+    t->array = reinterpret_cast<TValue*>(hdr);
+    t->aboundary = 0;
+    t->marked = uint8_t((t->marked & ~MARK_VEC_UNTYPED_ARRAY) | MARK_VEC_DENSE_ARRAY);
+    L->global->hasdoublevectors = 1;
+
+    luaM_freearray(L, oldarray, cap, TValue, t->memcat);
+}
+
+void luaH_growdensevec(lua_State* L, LuaTable* t, int mincap)
+{
+    LUAU_ASSERT(luai_isdensevecarray(t) && t->sizearray == 0);
+    if (mincap > MAXSIZE)
+        luaG_runerror(L, "table overflow");
+
+    DenseVecArrayHeader* oldhdr = luai_densevechdr(t);
+    int oldcap = oldhdr->capacity;
+    if (mincap <= oldcap)
+        return;
+
+    int newcap = oldcap > 0 ? oldcap : 4;
+    while (newcap < mincap)
+    {
+        if (newcap > MAXSIZE / 2)
+        {
+            newcap = mincap;
+            break;
+        }
+        newcap *= 2;
+    }
+
+    size_t lanebytes = luaM_arraysize_(L, size_t(newcap), sizeof(DoubleVectorLanes));
+    if (lanebytes > SIZE_MAX - sizeof(DenseVecArrayHeader))
+        luaG_runerror(L, "table overflow");
+
+    DenseVecArrayHeader* newhdr = static_cast<DenseVecArrayHeader*>(luaM_new_(L, sizeof(DenseVecArrayHeader) + lanebytes, t->memcat));
+    memcpy(newhdr, oldhdr, luai_densevecarraybytes(oldcap));
+    newhdr->capacity = newcap;
+
+    DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(newhdr + 1);
+    for (int i = oldcap; i < newcap; ++i)
+        luai_setdensehole(&lanes[i]);
+
+    t->array = reinterpret_cast<TValue*>(newhdr);
+    luaM_free_(L, oldhdr, luai_densevecarraybytes(oldcap), t->memcat);
+}
+
+void luaH_demotedensevec(lua_State* L, LuaTable* t)
+{
+    luaV_demotedensevectable(L, t);
+}
+
+bool luaH_getnum_into(lua_State* L, LuaTable* t, int key, TValue* dst)
+{
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        int cap = luai_denseveccap(t);
+        if (unsigned(key) - 1 < unsigned(cap))
+        {
+            const DoubleVectorLanes* lane = &luai_denseveclanes(t)[key - 1];
+            if (luai_isdensehole(lane))
+                return false;
+            luaV_copyvecptr2stack(L, dst, lane->v);
+            return true;
+        }
+    }
+
+    const TValue* res = luaH_getnum(t, key);
+    if (ttisnil(res))
+        return false;
+    setobj2s(L, dst, res);
+    return true;
+}
+
+bool luaH_get_into(lua_State* L, LuaTable* t, const TValue* key, TValue* dst)
+{
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)) && ttisnumber(key))
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), n))
+            return luaH_getnum_into(L, t, k, dst);
+    }
+
+    const TValue* res = luaH_get(t, key);
+    if (ttisnil(res))
+        return false;
+    setobj2s(L, dst, res);
+    return true;
+}
+
+void luaH_setnum_val(lua_State* L, LuaTable* t, int key, const TValue* val)
+{
+    if (LUAU_UNLIKELY(luai_isuntypedarray(t)))
+    {
+        if (ttisnil(val))
+            return;
+
+        if (ttisvector(val) && !luai_isdenseholeval(val->value.vptr) && unsigned(key) - 1 < unsigned(t->aboundary))
+        {
+            DoubleVectorLanes lanescopy;
+            memcpy(lanescopy.v, val->value.vptr, sizeof(DoubleVectorLanes));
+            materializeuntypedtodensevec(L, t);
+            DenseVecArrayHeader* hdr = luai_densevechdr(t);
+            DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+            memcpy(lanes[key - 1].v, lanescopy.v, sizeof(DoubleVectorLanes));
+            if (key == 1 && hdr->boundary == 0)
+                hdr->boundary = 1;
+            return;
+        }
+
+        luaH_materializeuntyped(L, t);
+        setobj2table(L, t, luaH_setnum(L, t, key), val);
+        return;
+    }
+
+    if (t->sizearray == 0 && !luai_hasdensevecstate(t) && t->node == dummynode && key >= 1 && key <= 4 && ttisvector(val) &&
+        !luai_isdenseholeval(val->value.vptr))
+    {
+        const int initcap = 4;
+        DoubleVectorLanes lanescopy;
+        memcpy(lanescopy.v, val->value.vptr, sizeof(DoubleVectorLanes));
+
+        size_t bytes = luai_densevecarraybytes(initcap);
+        DenseVecArrayHeader* hdr = static_cast<DenseVecArrayHeader*>(luaM_new_(L, bytes, t->memcat));
+        hdr->capacity = initcap;
+        hdr->boundary = (key == 1) ? 1 : 0;
+        hdr->pad[0] = 0;
+        hdr->pad[1] = 0;
+        hdr->pad[2] = 0;
+
+        DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+        for (int i = 0; i < initcap; ++i)
+            luai_setdensehole(&lanes[i]);
+        memcpy(lanes[key - 1].v, lanescopy.v, sizeof(DoubleVectorLanes));
+
+        t->array = reinterpret_cast<TValue*>(hdr);
+        t->marked |= MARK_VEC_DENSE_ARRAY;
+        L->global->hasdoublevectors = 1;
+        return;
+    }
+
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        if (key >= 1)
+        {
+            DenseVecArrayHeader* hdr = luai_densevechdr(t);
+            int cap = hdr->capacity;
+            if (key <= cap)
+            {
+                DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+                if (ttisnil(val))
+                {
+                    luai_setdensehole(&lanes[key - 1]);
+                    return;
+                }
+                if (ttisvector(val) && !luai_isdenseholeval(val->value.vptr))
+                {
+                    double* dst = lanes[key - 1].v;
+                    const double* src = val->value.vptr;
+                    if (dst != src)
+                        memcpy(dst, src, sizeof(DoubleVectorLanes));
+                    return;
+                }
+                luaH_demotedensevec(L, t);
+                setobj2table(L, t, &t->array[key - 1], val);
+                return;
+            }
+
+            if (ttisnil(val))
+                return;
+
+            int growlimit = cap < 8 ? 16 : (cap <= MAXSIZE / 2 ? cap * 2 : MAXSIZE);
+            if (t->node == dummynode && ttisvector(val) && !luai_isdenseholeval(val->value.vptr) && key <= growlimit)
+            {
+                DoubleVectorLanes lanescopy;
+                memcpy(lanescopy.v, val->value.vptr, sizeof(DoubleVectorLanes));
+                luaH_growdensevec(L, t, key);
+                hdr = luai_densevechdr(t);
+                DoubleVectorLanes* lanes = reinterpret_cast<DoubleVectorLanes*>(hdr + 1);
+                memcpy(lanes[key - 1].v, lanescopy.v, sizeof(DoubleVectorLanes));
+                if (hdr->boundary == cap && key == cap + 1)
+                    hdr->boundary = key;
+                return;
+            }
+
+            luaH_demotedensevec(L, t);
+            setobj2table(L, t, luaH_setnum(L, t, key), val);
+            return;
+        }
+
+        // Non-positive integer keys go straight to hash without demoting dense array
+        setobj2table(L, t, luaH_setnum(L, t, key), val);
+        return;
+    }
+
+    setobj2table(L, t, luaH_setnum(L, t, key), val);
+}
+
+void luaH_set_val(lua_State* L, LuaTable* t, const TValue* key, const TValue* val)
+{
+    if (ttisnumber(key))
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), n))
+        {
+            luaH_setnum_val(L, t, k, val);
+            return;
+        }
+    }
+
+    setobj2table(L, t, luaH_set(L, t, key), val);
+}
+#endif

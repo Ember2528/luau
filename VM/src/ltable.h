@@ -36,6 +36,18 @@ LUAI_FUNC void luaH_clear(LuaTable* tt);
 LUAI_FUNC void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly);
 LUAI_FUNC int luaH_getreadonly(LuaTable* t);
 
+#if LUA_VECTOR_DOUBLE == 1
+LUAI_FUNC LuaTable* luaH_newuntypedarray(lua_State* L, int narray);
+LUAI_FUNC LuaTable* luaH_newdensevecarray(lua_State* L, int narray, const double* initvec);
+LUAI_FUNC void luaH_materializeuntyped(lua_State* L, LuaTable* t);
+LUAI_FUNC void luaH_growdensevec(lua_State* L, LuaTable* t, int mincap);
+LUAI_FUNC void luaH_demotedensevec(lua_State* L, LuaTable* t);
+LUAI_FUNC bool luaH_getnum_into(lua_State* L, LuaTable* t, int key, TValue* dst);
+LUAI_FUNC bool luaH_get_into(lua_State* L, LuaTable* t, const TValue* key, TValue* dst);
+LUAI_FUNC void luaH_setnum_val(lua_State* L, LuaTable* t, int key, const TValue* val);
+LUAI_FUNC void luaH_set_val(lua_State* L, LuaTable* t, const TValue* key, const TValue* val);
+#endif
+
 #define luaH_setslot(L, t, slot, key) (invalidateTMcache(t), (slot == luaO_nilobject ? luaH_newkey(L, t, key) : cast_to(TValue*, slot)))
 
 extern const LuaNode luaH_dummynode;

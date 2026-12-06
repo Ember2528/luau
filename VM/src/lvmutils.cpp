@@ -170,6 +170,105 @@ static LUAU_NOINLINE void callTM(lua_State* L, const TValue* f, const TValue* p1
     }
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+static LUAU_NOINLINE bool luaV_gettable_dense(lua_State* L, LuaTable* h, TValue* key, StkId val, const TValue** outtm)
+{
+    if (luaH_get_into(L, h, key, val))
+        return true;
+
+    const TValue* tm = fasttm(L, h->metatable, TM_INDEX);
+    if (tm == NULL)
+    {
+        setnilvalue(val);
+        return true;
+    }
+
+    *outtm = tm;
+    return false;
+}
+
+static LUAU_NOINLINE bool luaV_settable_special(lua_State* L, LuaTable* h, TValue* key, StkId val, const TValue** outtm)
+{
+    if (luai_isdensevecarray(h))
+    {
+        if (ttisnumber(key))
+        {
+            int k;
+            double n = nvalue(key);
+            luai_num2int(k, n);
+            if (luai_numeq(cast_num(k), n) && unsigned(k) - 1 < unsigned(luai_denseveccap(h)))
+            {
+                DoubleVectorLanes* lane = &luai_denseveclanes(h)[k - 1];
+                if (!luai_isdensehole(lane) || (*outtm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+                {
+                    if (h->readonly)
+                        luaG_readonlyerror(L);
+
+                    luaH_setnum_val(L, h, k, val);
+                    luaC_barriert(L, h, val);
+                    return true;
+                }
+                return false;
+            }
+
+            const TValue* oldval = luaH_get(h, key);
+            if (!ttisnil(oldval) || (*outtm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+            {
+                if (h->readonly)
+                    luaG_readonlyerror(L);
+
+                if (oldval != luaO_nilobject)
+                {
+                    TValue* slot = cast_to(TValue*, oldval);
+                    L->cachedslot = gval2slot(h, slot);
+                    setobj2table(L, h, slot, val);
+                }
+                else if (luai_numeq(cast_num(k), n) && k >= 1)
+                {
+                    luaH_setnum_val(L, h, k, val);
+                }
+                else
+                {
+                    TValue* newval = luaH_newkey(L, h, key);
+                    invalidateTMcache(h);
+                    L->cachedslot = gval2slot(h, newval);
+                    setobj2table(L, h, newval, val);
+                }
+                luaC_barriert(L, h, val);
+                return true;
+            }
+            return false;
+        }
+
+        const TValue* oldval = luaH_get(h, key);
+        if (!ttisnil(oldval) || (*outtm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+        {
+            if (h->readonly)
+                luaG_readonlyerror(L);
+
+            TValue* newval = luaH_setslot(L, h, oldval, key);
+            L->cachedslot = gval2slot(h, newval);
+            setobj2table(L, h, newval, val);
+            luaC_barriert(L, h, val);
+            return true;
+        }
+        return false;
+    }
+
+    LUAU_ASSERT(luai_isuntypedarray(h));
+    if ((*outtm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+    {
+        if (h->readonly)
+            luaG_readonlyerror(L);
+
+        luaH_set_val(L, h, key, val);
+        luaC_barriert(L, h, val);
+        return true;
+    }
+    return false;
+}
+#endif
+
 void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
 {
     int loop;
@@ -180,21 +279,31 @@ void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
         { // `t' is a table?
             LuaTable* h = hvalue(t);
 
-            const TValue* res = luaH_get(h, key); // do a primitive get
-
-            if (res != luaO_nilobject)
-                L->cachedslot = gval2slot(h, res); // remember slot to accelerate future lookups
-
-            if (LUAU_LIKELY(!ttisnil(res)))
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY(luai_isdensevecarray(h)) && ttisnumber(key))
             {
-                setobj2s(L, val, res);
-                return;
+                if (luaV_gettable_dense(L, h, key, val, &tm))
+                    return;
             }
-
-            if ((tm = fasttm(L, h->metatable, TM_INDEX)) == NULL)
+            else
+#endif
             {
-                setnilvalue(val);
-                return;
+                const TValue* res = luaH_get(h, key); // do a primitive get
+
+                if (res != luaO_nilobject)
+                    L->cachedslot = gval2slot(h, res); // remember slot to accelerate future lookups
+
+                if (LUAU_LIKELY(!ttisnil(res)))
+                {
+                    setobj2s(L, val, res);
+                    return;
+                }
+
+                if ((tm = fasttm(L, h->metatable, TM_INDEX)) == NULL)
+                {
+                    setnilvalue(val);
+                    return;
+                }
             }
 
             // t isn't a table, so see if it has an INDEX meta-method to look up the key with
@@ -265,22 +374,41 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
         { // `t' is a table?
             LuaTable* h = hvalue(t);
 
-            const TValue* oldval = luaH_get(h, key);
-
-            // should we assign the key? (if key is valid or __newindex is not set)
-            if (!ttisnil(oldval) || (tm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY((h->marked & MARK_VEC_ARRAY_STATE) != 0))
             {
-                if (h->readonly)
-                    luaG_readonlyerror(L);
+                if (luaV_settable_special(L, h, key, val, &tm))
+                    return;
+            }
+            else
+#endif
+            {
+                const TValue* oldval = luaH_get(h, key);
 
-                // luaH_set would work but would repeat the lookup so we use luaH_setslot that can reuse oldval if it's safe
-                TValue* newval = luaH_setslot(L, h, oldval, key);
+                // should we assign the key? (if key is valid or __newindex is not set)
+                if (!ttisnil(oldval) || (tm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL)
+                {
+                    if (h->readonly)
+                        luaG_readonlyerror(L);
 
-                L->cachedslot = gval2slot(h, newval); // remember slot to accelerate future lookups
+#if LUA_VECTOR_DOUBLE == 1
+                    if (LUAU_UNLIKELY(oldval == luaO_nilobject && ttisvector(val) && h->sizearray == 0 && h->node == &luaH_dummynode))
+                    {
+                        luaH_set_val(L, h, key, val);
+                        luaC_barriert(L, h, val);
+                        return;
+                    }
+#endif
 
-                setobj2table(L, h, newval, val);
-                luaC_barriert(L, h, val);
-                return;
+                    // luaH_set would work but would repeat the lookup so we use luaH_setslot that can reuse oldval if it's safe
+                    TValue* newval = luaH_setslot(L, h, oldval, key);
+
+                    L->cachedslot = gval2slot(h, newval); // remember slot to accelerate future lookups
+
+                    setobj2table(L, h, newval, val);
+                    luaC_barriert(L, h, val);
+                    return;
+                }
             }
 
             // fallthrough to metamethod

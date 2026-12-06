@@ -981,7 +981,12 @@ static int luauF_rawget(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
 {
     if (nparams >= 2 && nresults <= 1 && ttistable(arg0))
     {
+#if LUA_VECTOR_DOUBLE == 1
+        if (!luaH_get_into(L, hvalue(arg0), args, res))
+            setnilvalue(res);
+#else
         setobj2s(L, res, luaH_get(hvalue(arg0), args));
+#endif
         return 1;
     }
 
@@ -1004,9 +1009,15 @@ static int luauF_rawset(lua_State* L, StkId res, TValue* arg0, int nresults, Stk
         if (t->readonly)
             return -1;
 
+#if LUA_VECTOR_DOUBLE == 1
+        luaH_set_val(L, t, args, args + 1);
+        luaC_barriert(L, t, args + 1);
+        sethvalue(L, res, t);
+#else
         setobj2s(L, res, arg0);
         setobj2table(L, t, luaH_set(L, t, args), args + 1);
         luaC_barriert(L, t, args + 1);
+#endif
         return 1;
     }
 
@@ -1022,7 +1033,11 @@ static int luauF_tinsert(lua_State* L, StkId res, TValue* arg0, int nresults, St
             return -1;
 
         int pos = luaH_getn(t) + 1;
+#if LUA_VECTOR_DOUBLE == 1
+        luaH_setnum_val(L, t, pos, args);
+#else
         setobj2table(L, t, luaH_setnum(L, t, pos), args);
+#endif
         luaC_barriert(L, t, args);
         return 0;
     }
@@ -1042,6 +1057,26 @@ static int luauF_tunpack(lua_State* L, StkId res, TValue* arg0, int nresults, St
         else if (nparams == 3 && ttisnumber(args) && ttisnumber(args + 1) && nvalue(args) == 1.0)
             n = int(nvalue(args + 1));
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+        {
+            int cap = luai_denseveccap(t);
+            if (n >= 0 && n <= cap && cast_int(L->stack_last - res) >= n && n + nparams <= LUAI_MAXCSTACK)
+            {
+                const DoubleVectorLanes* lanes = luai_denseveclanes(t);
+                for (int i = 0; i < n; ++i)
+                {
+                    if (luai_isdensehole(&lanes[i]))
+                        setnilvalue(res + i);
+                    else
+                        luaV_copyvecptr2stack(L, res + i, lanes[i].v);
+                }
+                expandstacklimit(L, res + n);
+                return n;
+            }
+            return -1;
+        }
+#endif
         if (n >= 0 && n <= t->sizearray && cast_int(L->stack_last - res) >= n && n + nparams <= LUAI_MAXCSTACK)
         {
             TValue* array = t->array;
@@ -1983,26 +2018,36 @@ static int luauF_tablecreate(lua_State* L, StkId res, TValue* arg0, int nresults
         if (size < 0 || luaC_needsGC(L))
             return -1;
 
+#if LUA_VECTOR_DOUBLE == 1
+        LuaTable* t;
+        if (nparams >= 2 && !ttisnil(args))
+        {
+            TValue* v = args;
+            if (LUAU_UNLIKELY(ttisvector(v)))
+            {
+                t = luaH_newdensevecarray(L, size, v->value.vptr);
+            }
+            else
+            {
+                t = luaH_new(L, size, 0);
+                for (int i = 0; i < size; ++i)
+                    setobj(L, &t->array[i], v);
+            }
+        }
+        else
+        {
+            t = luaH_newuntypedarray(L, size);
+        }
+#else
         LuaTable* t = luaH_new(L, size, 0);
 
         if (nparams >= 2)
         {
             TValue* v = args;
-#if LUA_VECTOR_DOUBLE == 1
-            if (LUAU_UNLIKELY(ttisvector(v)))
-            {
-                luaV_filltablearrvec(L, t, size, v);
-            }
-            else
-            {
-                for (int i = 0; i < size; ++i)
-                    setobj(L, &t->array[i], v);
-            }
-#else
             for (int i = 0; i < size; ++i)
                 setobj2table(L, t, &t->array[i], v);
-#endif
         }
+#endif
 
         sethvalue(L, res, t);
         return 1;

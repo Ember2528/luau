@@ -1176,6 +1176,66 @@ inline void luai_setveckeysidecar(LuaTable* t, bool owned)
     t->marked = uint8_t((t->marked & ~VECKEYSIDECARMASK) | (owned ? VECKEYSIDECARMASK : 0));
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+static_assert(
+    sizeof(DenseVecArrayHeader) == 32 && sizeof(DenseVecArrayHeader) == sizeof(DoubleVectorLanes),
+    "DenseVecArrayHeader must be 32 bytes to align trailing DoubleVectorLanes slots"
+);
+
+inline size_t luai_densevecarraybytes(int capacity)
+{
+    return sizeof(DenseVecArrayHeader) + size_t(capacity) * sizeof(DoubleVectorLanes);
+}
+
+LUAU_FORCEINLINE bool luai_isuntypedarray(const LuaTable* t)
+{
+    return (t->marked & MARK_VEC_UNTYPED_ARRAY) != 0;
+}
+
+LUAU_FORCEINLINE bool luai_isdensevecarray(const LuaTable* t)
+{
+    return (t->marked & MARK_VEC_DENSE_ARRAY) != 0;
+}
+
+LUAU_FORCEINLINE bool luai_hasdensevecstate(const LuaTable* t)
+{
+    return (t->marked & MARK_VEC_ARRAY_STATE) != 0;
+}
+
+LUAU_FORCEINLINE DenseVecArrayHeader* luai_densevechdr(const LuaTable* t)
+{
+    return reinterpret_cast<DenseVecArrayHeader*>(t->array);
+}
+
+LUAU_FORCEINLINE DoubleVectorLanes* luai_denseveclanes(const LuaTable* t)
+{
+    return reinterpret_cast<DoubleVectorLanes*>(luai_densevechdr(t) + 1);
+}
+
+LUAU_FORCEINLINE int luai_denseveccap(const LuaTable* t)
+{
+    return luai_densevechdr(t)->capacity;
+}
+
+LUAU_FORCEINLINE bool luai_isdenseholeval(const double* v)
+{
+    uint64_t bits;
+    memcpy(&bits, v, sizeof(bits));
+    return bits == DENSE_DOUBLE_HOLE_BITS;
+}
+
+LUAU_FORCEINLINE bool luai_isdensehole(const DoubleVectorLanes* slot)
+{
+    return luai_isdenseholeval(slot->v);
+}
+
+LUAU_FORCEINLINE void luai_setdensehole(DoubleVectorLanes* slot)
+{
+    uint64_t bits = DENSE_DOUBLE_HOLE_BITS;
+    memcpy(slot->v, &bits, sizeof(bits));
+}
+#endif
+
 typedef struct LuauClass
 {
     CommonHeader;

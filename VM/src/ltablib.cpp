@@ -55,11 +55,24 @@ static int maxn(lua_State* L)
 
     LuaTable* t = hvalue(L->base);
 
-    for (int i = 0; i < t->sizearray; i++)
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
     {
-        if (!ttisnil(&t->array[i]))
-            max = i + 1;
+        const DoubleVectorLanes* lanes = luai_denseveclanes(t);
+        int cap = luai_denseveccap(t);
+        for (int i = 0; i < cap; i++)
+        {
+            if (!luai_isdensehole(&lanes[i]))
+                max = i + 1;
+        }
     }
+    else
+#endif
+        for (int i = 0; i < t->sizearray; i++)
+        {
+            if (!ttisnil(&t->array[i]))
+                max = i + 1;
+        }
 
     for (int i = 0; i < sizenode(t); i++)
     {
@@ -87,12 +100,28 @@ static int getn(lua_State* L)
 
 static bool shouldsparsemove(LuaTable* src, LuaTable* dst, int n)
 {
+    const int minsparsemoveelems = 32;
+    if (n <= minsparsemoveelems)
+        return false;
+
     int srcelems = src->sizearray + sizenode(src);
     int dstelems = dst->sizearray + sizenode(dst);
     int maxelems = srcelems > dstelems ? srcelems : dstelems;
-    const int minsparsemoveelems = 32;
+    if (LUAU_LIKELY(n / 2 <= maxelems))
+        return false;
 
-    return n > minsparsemoveelems && n / 2 > maxelems;
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(((src->marked | dst->marked) & MARK_VEC_DENSE_ARRAY) != 0))
+    {
+        int srcarr = luai_isdensevecarray(src) ? luai_denseveccap(src) : src->sizearray;
+        int dstarr = luai_isdensevecarray(dst) ? luai_denseveccap(dst) : dst->sizearray;
+        srcelems = srcarr + sizenode(src);
+        dstelems = dstarr + sizenode(dst);
+        maxelems = srcelems > dstelems ? srcelems : dstelems;
+        return n / 2 > maxelems;
+    }
+#endif
+    return true;
 }
 
 static bool tovalidintkey(lua_State* L, int idx, int f, int e, int* result)
@@ -111,6 +140,21 @@ static bool tovalidintkey(lua_State* L, int idx, int f, int e, int* result)
     return false;
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+static LUAU_NOINLINE bool moveelements_dense(LuaTable* src, LuaTable* dst, int f, int t, int n)
+{
+    int srccap = luai_denseveccap(src);
+    int dstcap = luai_denseveccap(dst);
+    if (unsigned(f) - 1 < unsigned(srccap) && unsigned(t) - 1 < unsigned(dstcap) && unsigned(f) - 1 + unsigned(n) <= unsigned(srccap) &&
+        unsigned(t) - 1 + unsigned(n) <= unsigned(dstcap))
+    {
+        memmove(&luai_denseveclanes(dst)[t - 1], &luai_denseveclanes(src)[f - 1], size_t(n) * sizeof(DoubleVectorLanes));
+        return true;
+    }
+    return false;
+}
+#endif
+
 static void moveelements(lua_State* L, int srct, int dstt, int f, int e, int t, bool sparsemove)
 {
     LuaTable* src = hvalue(L->base + (srct - 1));
@@ -121,8 +165,10 @@ static void moveelements(lua_State* L, int srct, int dstt, int f, int e, int t, 
 
     int n = e - f + 1; // number of elements to move
 
-    if (unsigned(f) - 1 < unsigned(src->sizearray) && unsigned(t) - 1 < unsigned(dst->sizearray) &&
-        unsigned(f) - 1 + unsigned(n) <= unsigned(src->sizearray) && unsigned(t) - 1 + unsigned(n) <= unsigned(dst->sizearray))
+    if (LUAU_LIKELY(
+            unsigned(f) - 1 < unsigned(src->sizearray) && unsigned(t) - 1 < unsigned(dst->sizearray) &&
+            unsigned(f) - 1 + unsigned(n) <= unsigned(src->sizearray) && unsigned(t) - 1 + unsigned(n) <= unsigned(dst->sizearray)
+        ))
     {
         TValue* srcarray = src->array;
         TValue* dstarray = dst->array;
@@ -174,6 +220,12 @@ static void moveelements(lua_State* L, int srct, int dstt, int f, int e, int t, 
 
         luaC_barrierfast(L, dst);
     }
+#if LUA_VECTOR_DOUBLE == 1
+    else if (LUAU_UNLIKELY(luai_isdensevecarray(src) && luai_isdensevecarray(dst)) && moveelements_dense(src, dst, f, t, n))
+    {
+        return;
+    }
+#endif
     else if (sparsemove)
     {
         int srcta = lua_absindex(L, srct);
@@ -293,6 +345,28 @@ static int tremove(lua_State* L)
 ** "possible" means destination after original range, or smaller
 ** than origin, or copying to another table.
 */
+#if LUA_VECTOR_DOUBLE == 1
+static LUAU_NOINLINE void growspecialdstformove(lua_State* L, LuaTable* src, LuaTable* dst, int t, int n)
+{
+    if (luai_isdensevecarray(dst))
+    {
+        int dstcap = luai_denseveccap(dst);
+        if (t > 0 && (t - 1) <= dstcap && (t - 1 + n) > dstcap)
+        {
+            if (luai_isdensevecarray(src) && dst->node == &luaH_dummynode)
+                luaH_growdensevec(L, dst, t - 1 + n);
+            else
+                luaH_resizearray(L, dst, t - 1 + n);
+        }
+    }
+    else if (luai_isuntypedarray(dst))
+    {
+        if (t > 0 && (t - 1) <= dst->aboundary && (t - 1 + n) > dst->aboundary)
+            luaH_resizearray(L, dst, t - 1 + n);
+    }
+}
+#endif
+
 static int tmove(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -315,9 +389,23 @@ static int tmove(lua_State* L)
 
         bool sparsemove = shouldsparsemove(hvalue(L->base), dst, n);
 
-        if (t > 0 && (t - 1) <= dst->sizearray && (t - 1 + n) > dst->sizearray)
-        { // grow the destination table array
-            luaH_resizearray(L, dst, t - 1 + n);
+        if (t > 0 && (t - 1) + n > dst->sizearray)
+        {
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY((dst->marked & MARK_VEC_ARRAY_STATE) != 0))
+            {
+                growspecialdstformove(L, hvalue(L->base), dst, t, n);
+            }
+            else if ((t - 1) <= dst->sizearray)
+            { // grow the destination table array
+                luaH_resizearray(L, dst, t - 1 + n);
+            }
+#else
+            if ((t - 1) <= dst->sizearray)
+            { // grow the destination table array
+                luaH_resizearray(L, dst, t - 1 + n);
+            }
+#endif
         }
 
         moveelements(L, 1, tt, f, e, t, sparsemove);
@@ -432,6 +520,21 @@ static int tunpack(lua_State* L)
 #endif
         L->top += n;
     }
+#if LUA_VECTOR_DOUBLE == 1
+    else if (i == 1 && LUAU_UNLIKELY(luai_isdensevecarray(t)) && int(n) <= luai_denseveccap(t))
+    {
+        const DoubleVectorLanes* lanes = luai_denseveclanes(t);
+        for (i = 0; i < int(n); i++)
+        {
+            if (luai_isdensehole(&lanes[i]))
+                setnilvalue(L->top + i);
+            else
+                luaV_copyvecptr2stack(L, L->top + i, lanes[i].v);
+        }
+        L->top += n;
+        return (int)n;
+    }
+#endif
     else
     {
         // push arg[i..e - 1] (to avoid overflows)
@@ -613,6 +716,11 @@ static int tsort(lua_State* L)
     if (t->readonly)
         luaG_readonlyerror(L);
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+        luaH_demotedensevec(L, t);
+#endif
+
     SortPredicate pred = luaV_lessthan;
     if (!lua_isnoneornil(L, 2)) // is there a 2nd argument?
     {
@@ -632,6 +740,36 @@ static int tcreate(lua_State* L)
     if (size < 0)
         luaL_argerror(L, 1, "size out of range");
 
+#if LUA_VECTOR_DOUBLE == 1
+    if (!lua_isnoneornil(L, 2))
+    {
+        if (ttisvector(L->base + 1))
+        {
+            luaC_checkGC(L);
+            luaC_threadbarrier(L);
+            lua_checkstack(L, 1);
+            LuaTable* t = luaH_newdensevecarray(L, size, (L->base + 1)->value.vptr);
+            sethvalue(L, L->top, t);
+            L->top++;
+            return 1;
+        }
+
+        lua_createtable(L, size, 0);
+        LuaTable* t = hvalue(L->top - 1);
+        StkId v = L->base + 1;
+        for (int i = 0; i < size; ++i)
+            setobj(L, &t->array[i], v);
+    }
+    else
+    {
+        luaC_checkGC(L);
+        luaC_threadbarrier(L);
+        lua_checkstack(L, 1);
+        LuaTable* t = luaH_newuntypedarray(L, size);
+        sethvalue(L, L->top, t);
+        L->top++;
+    }
+#else
     if (!lua_isnoneornil(L, 2))
     {
         lua_createtable(L, size, 0);
@@ -639,28 +777,17 @@ static int tcreate(lua_State* L)
 
         StkId v = L->base + 1;
 
-#if LUA_VECTOR_DOUBLE == 1
-        if (LUAU_UNLIKELY(ttisvector(v)))
-        {
-            luaV_filltablearrvec(L, t, size, v);
-        }
-        else
-        {
-            for (int i = 0; i < size; ++i)
-                setobj(L, &t->array[i], v);
-        }
-#else
         for (int i = 0; i < size; ++i)
         {
             TValue* e = &t->array[i];
             setobj2table(L, t, e, v);
         }
-#endif
     }
     else
     {
         lua_createtable(L, size, 0);
     }
+#endif
 
     return 1;
 }
@@ -682,7 +809,12 @@ static int tfind(lua_State* L)
 
     LuaTable* t = hvalue(L->base);
 
+#if LUA_VECTOR_DOUBLE == 1
+    int arrsize = luai_isdensevecarray(t) ? luai_denseveccap(t) : t->sizearray;
+    if (init > arrsize && t->node == &luaH_dummynode)
+#else
     if (init > t->sizearray && t->node == &luaH_dummynode)
+#endif
     {
         lua_pushnil(L);
         return 1;
@@ -698,6 +830,14 @@ static int tfind(lua_State* L)
 
         return 1;
     }
+
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(luai_isdensevecarray(t)))
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+#endif
 
     for (int i = init;; ++i)
     {
