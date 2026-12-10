@@ -121,6 +121,23 @@ static bool isGenericArithFeedback(LuauBytecodeType recorded)
     return recorded != LBC_TYPE_ANY && recorded != LBC_TYPE_NUMBER && recorded != LBC_TYPE_VECTOR;
 }
 
+void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz)
+{
+    emitStoreNewDoubleVector(build, ra, rx, ry, rz, IrOp());
+}
+
+void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz, IrOp rw)
+{
+#if LUA_VECTOR_SIZE == 4
+    IrOp vec = rw.kind != IrOpKind::None ? build.inst(IrCmd::NEW_VECTOR, rx, ry, rz, rw) : build.inst(IrCmd::NEW_VECTOR, rx, ry, rz);
+#else
+    (void)rw;
+    IrOp vec = build.inst(IrCmd::NEW_VECTOR, rx, ry, rz);
+#endif
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), vec);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+}
+
 static void checkArithOperandTag(IrBuilder& build, IrOp& fallback, int reg, uint8_t tag, uint8_t type, int pcpos)
 {
     CODEGEN_ASSERT(tag == LUA_TNUMBER || tag == LUA_TVECTOR);
@@ -715,8 +732,15 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
                 rz = build.inst(IrCmd::FLOOR_NUM, rz);
             }
 
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+            IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+            IrOp bw = build.inst(IrCmd::BUFFER_READF64, ptrb, build.constInt(24), build.constTag(LUA_TVECTOR));
+            IrOp cw = build.inst(IrCmd::BUFFER_READF64, ptrc, build.constInt(24), build.constTag(LUA_TVECTOR));
+            rw = build.inst(cmd, bw, cw);
+            if (tm == TM_IDIV)
+                rw = build.inst(IrCmd::FLOOR_NUM, rw);
+#endif
+            emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
         }
         else
         {
@@ -803,8 +827,14 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
                 rz = build.inst(IrCmd::FLOOR_NUM, rz);
             }
 
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+            IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+            IrOp cw = build.inst(IrCmd::BUFFER_READF64, vc, build.constInt(24), build.constTag(LUA_TVECTOR));
+            rw = build.inst(cmd, vb, cw);
+            if (tm == TM_IDIV)
+                rw = build.inst(IrCmd::FLOOR_NUM, rw);
+#endif
+            emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
         }
         else
         {
@@ -883,8 +913,14 @@ static void translateInstBinaryNumeric(IrBuilder& build, int ra, int rb, int rc,
                 rz = build.inst(IrCmd::FLOOR_NUM, rz);
             }
 
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+            IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+            IrOp bw = build.inst(IrCmd::BUFFER_READF64, vb, build.constInt(24), build.constTag(LUA_TVECTOR));
+            rw = build.inst(cmd, bw, vc);
+            if (tm == TM_IDIV)
+                rw = build.inst(IrCmd::FLOOR_NUM, rw);
+#endif
+            emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
         }
         else
         {
@@ -1150,8 +1186,12 @@ void translateInstMinus(IrBuilder& build, const Instruction* pc, int pcpos)
             IrOp ry = build.inst(IrCmd::UNM_NUM, by);
             IrOp rz = build.inst(IrCmd::UNM_NUM, bz);
 
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+            IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+            IrOp bw = build.inst(IrCmd::BUFFER_READF64, vb, build.constInt(24), build.constTag(LUA_TVECTOR));
+            rw = build.inst(IrCmd::UNM_NUM, bw);
+#endif
+            emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
         }
         else
         {
@@ -2031,50 +2071,32 @@ void translateInstGetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
         TString* str = tsvalue(&build.function.proto->k[aux]);
         const char* field = getstr(str);
 
-        IrOp value;
-
-        if (str->len == 1 && (*field == 'X' || *field == 'x'))
+        int componentIdx = -1;
+        if (str->len == 1)
         {
-            if constexpr (LUA_VECTOR_DOUBLE == 1)
-            {
-                IrOp ptr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
-                value = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(0), build.constTag(LUA_TVECTOR));
-            }
-            else
-            {
-                value = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(rb), build.constInt(0));
-                value = build.inst(IrCmd::FLOAT_TO_NUM, value);
-            }
-
-            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), value);
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+            if (*field == 'X' || *field == 'x')
+                componentIdx = 0;
+            else if (*field == 'Y' || *field == 'y')
+                componentIdx = 1;
+            else if (*field == 'Z' || *field == 'z')
+                componentIdx = 2;
+#if LUA_VECTOR_SIZE == 4
+            else if (*field == 'W' || *field == 'w')
+                componentIdx = 3;
+#endif
         }
-        else if (str->len == 1 && (*field == 'Y' || *field == 'y'))
-        {
-            if constexpr (LUA_VECTOR_DOUBLE == 1)
-            {
-                IrOp ptr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
-                value = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(8), build.constTag(LUA_TVECTOR));
-            }
-            else
-            {
-                value = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(rb), build.constInt(4));
-                value = build.inst(IrCmd::FLOAT_TO_NUM, value);
-            }
 
-            build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), value);
-            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
-        }
-        else if (str->len == 1 && (*field == 'Z' || *field == 'z'))
+        if (componentIdx >= 0)
         {
+            IrOp value;
             if constexpr (LUA_VECTOR_DOUBLE == 1)
             {
                 IrOp ptr = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
-                value = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+                value = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(componentIdx * 8), build.constTag(LUA_TVECTOR));
             }
             else
             {
-                value = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(rb), build.constInt(8));
+                value = build.inst(IrCmd::LOAD_FLOAT, build.vmReg(rb), build.constInt(componentIdx * 4));
                 value = build.inst(IrCmd::FLOAT_TO_NUM, value);
             }
 
