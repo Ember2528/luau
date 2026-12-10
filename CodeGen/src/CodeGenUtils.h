@@ -19,7 +19,9 @@ Closure* callProlog(lua_State* L, TValue* ra, StkId argtop, int nresults);
 void callEpilogC(lua_State* L, int nresults, int n);
 
 Udata* newUserdata(lua_State* L, size_t s, int tag);
+#if LUA_VECTOR_SIZE == 3
 LuauVector* newVector(lua_State* L, double x, double y, double z);
+#endif
 
 void getImport(lua_State* L, StkId res, unsigned id, unsigned pc);
 

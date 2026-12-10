@@ -494,6 +494,7 @@ enum class IrCmd : uint8_t
     // A: double (x)
     // B: double (y)
     // C: double (z)
+    // D: double (w, optional; used when LUA_VECTOR_SIZE == 4, defaults to 0.0 when omitted)
     NEW_VECTOR,
 
     // Convert integer into a double number
