@@ -147,4 +147,8 @@
 #define LUA_VECTOR_TYPE float
 #endif
 
+#if LUA_VECTOR_DOUBLE == 1
+#define LUA_EXTRA_SIZE 1
+#else
 #define LUA_EXTRA_SIZE (LUA_VECTOR_SIZE - 2)
+#endif
