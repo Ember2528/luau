@@ -8,6 +8,7 @@
 #include "Luau/IrUtils.h"
 #include "Luau/LoweringStats.h"
 
+#include "BitUtils.h"
 #include "EmitBuiltinsX64.h"
 #include "EmitCommonX64.h"
 #include "EmitInstructionX64.h"
@@ -1922,9 +1923,19 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         IrCallWrapperX64 callWrap(regs, build, index);
         callWrap.addArgument(SizeX64::qword, rState);
-        callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(OP_A(inst)), OP_A(inst));
-        callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(OP_B(inst)), OP_B(inst));
-        callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(OP_C(inst)), OP_C(inst));
+
+        auto addDoubleArg = [&](IrOp op)
+        {
+            // +0.0 lowers to vxorpd in XMM registers and immediate 0 on Windows stack slots, preserving -0.0.
+            if (op.kind == IrOpKind::Constant && getDoubleBits(doubleOp(op)) == 0)
+                callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
+            else
+                callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(op), op);
+        };
+
+        addDoubleArg(OP_A(inst));
+        addDoubleArg(OP_B(inst));
+        addDoubleArg(OP_C(inst));
         callWrap.call(qword[rNativeContext + offsetof(NativeContext, newVector)]);
         inst.regX64 = regs.takeReg(rax, index);
         break;

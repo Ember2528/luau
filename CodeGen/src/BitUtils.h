@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -101,6 +102,14 @@ inline uint64_t byteswap(uint64_t a)
            ((a & 0x00000000FF000000ull) << 8) | ((a & 0x0000000000FF0000ull) << 24) | ((a & 0x000000000000FF00ull) << 40) |
            ((a & 0x00000000000000FFull) << 56);
 #endif
+}
+
+inline uint64_t getDoubleBits(double value)
+{
+    uint64_t result;
+    static_assert(sizeof(result) == sizeof(value), "Expecting double to be 64-bit");
+    memcpy(&result, &value, sizeof(value));
+    return result;
 }
 
 } // namespace CodeGen
