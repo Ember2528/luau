@@ -561,4 +561,49 @@ TEST_CASE_FIXTURE(IrCallWrapperX64FixtureSystemV, "SuggestedConflictWithReserved
 )");
 }
 
+TEST_CASE_FIXTURE(IrCallWrapperX64Fixture, "WindowsXmmStackRegAndZero")
+{
+    ScopedRegX64 tmp1{regs, regs.takeReg(xmm2, kInvalidInstIdx)};
+    ScopedRegX64 tmp2{regs, regs.takeReg(xmm1, kInvalidInstIdx)};
+    ScopedRegX64 tmp3{regs, regs.takeReg(xmm4, kInvalidInstIdx)};
+
+    callWrap.addArgument(SizeX64::qword, r12);
+    callWrap.addArgument(SizeX64::xmmword, tmp1);
+    callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
+    callWrap.addArgument(SizeX64::xmmword, tmp2);
+    callWrap.addArgument(SizeX64::xmmword, tmp3);
+    callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
+    callWrap.call(qword[r14]);
+
+    checkMatch(R"(
+ vmovsd      qword ptr [rsp+020h],xmm4
+ mov         rcx,r12
+ vmovsd      xmm3,xmm1,xmm1
+ vmovsd      xmm1,xmm2,xmm2
+ vxorpd      xmm2,xmm2,xmm2
+ mov         qword ptr [rsp+028h],0
+ call        qword ptr [r14]
+)");
+}
+
+TEST_CASE_FIXTURE(IrCallWrapperX64Fixture, "WindowsXmmStackMem")
+{
+    callWrap.addArgument(SizeX64::qword, r12);
+    callWrap.addArgument(SizeX64::xmmword, qword[r13]);
+    callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
+    callWrap.addArgument(SizeX64::xmmword, qword[r13 + 8]);
+    callWrap.addArgument(SizeX64::xmmword, qword[r13 + 16]);
+    callWrap.call(qword[r14]);
+
+    checkMatch(R"(
+ vmovsd      xmm0,qword ptr [r13+010h]
+ vmovsd      qword ptr [rsp+020h],xmm0
+ mov         rcx,r12
+ vmovsd      xmm1,qword ptr [r13]
+ vmovsd      xmm3,qword ptr [r13+8]
+ vxorpd      xmm2,xmm2,xmm2
+ call        qword ptr [r14]
+)");
+}
+
 TEST_SUITE_END();
