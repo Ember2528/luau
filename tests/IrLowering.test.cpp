@@ -28,6 +28,9 @@ LUAU_FASTINT(LuauCodeGenMinLinearBlockPath)
 LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 LUAU_FASTFLAG(LuauCodegenFastcallArgumentLiveness)
 
+#define ensureTValue16() \
+    if constexpr (LUA_EXTRA_SIZE != 1) \
+    return
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
     return
@@ -2459,7 +2462,7 @@ bb_linear_25:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads3")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // TODO: opportunity - only one array size check should be enough here
     CHECK_EQ(
@@ -2601,7 +2604,7 @@ bb_linear_23:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads5")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2649,7 +2652,7 @@ bb_linear_15:
 // This test checks that writing to constant index after an unknown one invalidates it
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads6")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3231,7 +3234,7 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableEliminationOnSsaValues")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3286,7 +3289,7 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableSsaElim")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3387,7 +3390,7 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableArrayStoreForwardUnknownTag")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3988,7 +3991,7 @@ bb_2:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UnaryTypeResolve")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     CHECK_EQ(
         "\n" + getCodegenHeader(R"(
@@ -7016,7 +7019,7 @@ l0 -= _(0,_(# _,_(_),_(_(_),_(_),_,_()),`{nil}`))
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest5")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
@@ -7056,7 +7059,7 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest7")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
@@ -7274,7 +7277,7 @@ _ = 28672,false,_ ~= _ - _ - _ / _ >= _ - _ - _ / _ - _ - _ - "" - _ - _ - _,not
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest19")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     assemblyOptions.compilationOptions.flags = Luau::CodeGen::CodeGen_ColdFunctions;
     compilationOptions.typeInfoLevel = 0;
@@ -7308,7 +7311,7 @@ do end
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest20")
 {
-    ensureVectorSize3();
+    ensureTValue16();
 
     // Check that this compiles with no assertions
     CHECK(
