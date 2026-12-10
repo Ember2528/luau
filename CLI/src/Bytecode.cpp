@@ -28,6 +28,7 @@ static Luau::CompileOptions copts()
     result.optimizationLevel = globalOptions.optimizationLevel;
     result.debugLevel = globalOptions.debugLevel;
     result.typeInfoLevel = 1;
+    result.vectorPrecision = LUA_VECTOR_DOUBLE;
 
     return result;
 }
