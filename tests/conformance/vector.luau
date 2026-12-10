@@ -53,6 +53,11 @@ t[vector.create(0, 0, 0)] = "hello"
 assert(t[vector.create(0, 0, 0)] == "hello")
 assert(t[vector.create(0, -0, 0)] == "hello")
 
+if vector_size == 4 then
+	assert(t[vector.create(0, 0, 0, -0)] == "hello")
+	assert(t[vector.create(0, 0, 0, 1)] == nil)
+end
+
 -- test arithmetic instructions
 assert(vector.create(1, 2, 4) + vector.create(8, 16, 24) == vector.create(9, 18, 28));
 assert(vector.create(1, 2, 4) - vector.create(8, 16, 24) == vector.create(-7, -14, -20));
@@ -109,6 +114,13 @@ assert(vector.create(1, 2, 2).Magnitude == 3)
 assert(vector.create(0, 0, 0)['Dot'](vector.create(1, 2, 4), vector.create(5, 6, 7)) == 45)
 assert(vector.create(2, 0, 0).Unit == vector.create(1, 0, 0))
 
+if vector_size == 4 then
+	assert(vector.create(1, 2, 2, 4).Magnitude == 5)
+	assert(vector.create(0, 0, 0, 2).Unit == vector.create(0, 0, 0, 1))
+	-- The custom Dot callback uses XYZ, independently of the vector library.
+	assert(vector.create(1, 2, 4, 8):Dot(vector.create(5, 6, 7, 9)) == 45)
+end
+
 -- __namecall
 assert(vector.create(1, 2, 4):Dot(vector.create(5, 6, 7)) == 45)
 assert(ecall(function() vector.create(1, 2, 4):Dot() end) == "missing argument #2 (vector expected)")
@@ -136,6 +148,10 @@ assert(pcall(function() local t = {} t[vector.create(0/0, 2, 3)] = 1 end) == fal
 assert(pcall(function() local t = {} t[vector.create(1, 0/0, 3)] = 1 end) == false)
 assert(pcall(function() local t = {} t[vector.create(1, 2, 0/0)] = 1 end) == false)
 assert(pcall(function() local t = {} rawset(t, vector.create(0/0, 2, 3), 1) end) == false)
+
+if vector_size == 4 then
+	assert(pcall(function() local t = {} t[vector.create(1, 2, 3, 0/0)] = 1 end) == false)
+end
 
 assert(vector.create(1, 0, 0):Cross(vector.create(0, 1, 0)) == vector.create(0, 0, 1))
 assert(vector.create(0, 1, 0):Cross(vector.create(1, 0, 0)) == vector.create(0, 0, -1))
@@ -188,6 +204,48 @@ local function numvectemporary()
 end
 
 numvectemporary()
+
+if vector_size == 4 then
+	local big = if vector.create(16777217, 0, 0).x == 16777217 then 2 ^ 40 else 0
+
+	local function check4(a: vector, b: vector, s: number)
+		assert(is_native_if_supported())
+		assert(a.w + 1 == big + 13)
+		assert(a.W - 1 == big + 11)
+		assert((a + b).w == big + 16)
+		assert((a - b).w == big + 8)
+		assert((a * b).w == (big + 12) * 4)
+		assert((a / b).w == (big + 12) / 4)
+		assert((a // b).w == math.floor((big + 12) / 4))
+		assert((-a).w == -(big + 12))
+		assert((s * a).w == 2 * (big + 12))
+		assert((a * s).w == (big + 12) * 2)
+		assert((s / b).w == 0.5)
+		assert((a // s).w == math.floor((big + 12) / 2))
+		assert((a + vector.create(1, 2, 3, 4)).w == big + 16)
+		if big ~= 0 then
+			assert((a + vector.create(1, 2, 3, 1099511627781)).w == big + 1099511627793)
+		end
+		return vector.create(a.y, a.z, a.w, a.x)
+	end
+
+	local v1 = vector.create(10, 20, 30, big + 12)
+	local v2 = vector.create(1, 2, 3, 4)
+	assert(check4(v1, v2, 2) == vector.create(20, 30, big + 12, 10))
+
+	local function replace(x: number, w: number)
+		local v = vector.create(x, 2, 3, w)
+		local oldX, oldW = v.x, v.w
+		v = vector.create(w, 5, 6, x)
+		return oldX, oldW, v
+	end
+	local oldX, oldW, v = replace(unpack({16777217, -0.0}))
+	local expectedX = vector.create(16777217, 0, 0).x
+	assert(oldX == expectedX)
+	assert(v.w == expectedX)
+	assert(1 / oldW == -math.huge)
+	assert(1 / v.x == -math.huge)
+end
 
 assert(is_native_if_supported())
 

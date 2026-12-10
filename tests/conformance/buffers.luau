@@ -176,10 +176,21 @@ local function vector4()
     return
   end
 
+  local native_check = is_native_if_supported()
+
   local b = buffer.create(32)
   buffer.writevectorf32x4(b, 0, vector.create(1, 2, 3, 4))
   local v4 = buffer.readvectorf32x4(b, 0)
   assert(v4.x == 1 and v4.y == 2 and v4.z == 3 and v4.w == 4)
+
+  buffer.writevectorf32x4(b, 4, vector.create(1.5, -2.25, 3.75, -0.0))
+  local v4b = buffer.readvectorf32x4(b, 4)
+  assert(v4b == vector.create(1.5, -2.25, 3.75, 0) and 1 / v4b.w == -math.huge)
+
+  assert(ecall(function() buffer.readvectorf32x4(b, 17) end) == "buffer access out of bounds")
+  assert(ecall(function() buffer.writevectorf32x4(b, 17, v4) end) == "buffer access out of bounds")
+
+  assert(not native_check or is_native_if_supported())
 end
 
 vector_roundtrip()
