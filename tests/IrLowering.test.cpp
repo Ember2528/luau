@@ -6101,6 +6101,26 @@ end
     CHECK_EQ(countVectorOperations(assembly, "BUFFER_WRITEVECTOR", "tbuffer, 3i"), 1);
 }
 
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(LoweringFixture, "BufferVector4DoubleFastcalls")
+{
+    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+
+    const std::string assembly = getCodegenAssembly(R"(
+local function rw4(dst: buffer, src: buffer, offset: number, v: vector): vector
+    buffer.writevectorf32x4(dst, offset, v)
+    return buffer.readvectorf32x4(src, offset)
+end
+)");
+
+    CHECK_EQ(countVectorOperations(assembly, "CHECK_BUFFER_LEN", "0i, 16i"), 2);
+    CHECK_EQ(countVectorOperations(assembly, "BUFFER_READF64", "24i, tvector"), 1);
+    CHECK_EQ(countVectorOperations(assembly, "BUFFER_WRITEF32", "tbuffer"), 4);
+    CHECK_EQ(countVectorOperations(assembly, "BUFFER_READF32", "tbuffer"), 4);
+    CHECK_EQ(countVectorOperations(assembly, "NEW_VECTOR", "%"), 1);
+}
+#endif
+
 TEST_CASE_FIXTURE(LoweringFixture, "BufferEffects")
 {
     ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
@@ -8763,4 +8783,38 @@ bb_fallback_5:
 )"
     );
 }
+
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(LoweringFixture, "Vector4DoubleComponentForward")
+{
+    compilationOptions.vectorPrecision = 1;
+
+    CHECK_EQ(
+        "\n" + getCodegenAssembly(R"(
+local function forward4(v: vector): number
+    local u = vector.create(v.w, v.z, v.y, v.x)
+    return u.x + u.w
+end
+)"),
+        R"(
+; function forward4($arg0) line 2
+bb_0:
+  CHECK_TAG R0, tvector, exit(entry)
+  JUMP bb_2
+bb_2:
+  JUMP bb_bytecode_1
+bb_bytecode_1:
+  implicit CHECK_SAFE_ENV exit(0)
+  %6 = LOAD_POINTER R0
+  %7 = BUFFER_READF64 %6, 24i, tvector
+  %25 = BUFFER_READF64 %6, 0i, tvector
+  %63 = ADD_NUM %7, %25
+  STORE_SPLIT_TVALUE R2, tnumber, %63
+  INTERRUPT 17u
+  RETURN R2, 1i
+)"
+    );
+}
+#endif
+
 TEST_SUITE_END();

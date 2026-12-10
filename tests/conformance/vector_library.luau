@@ -27,6 +27,13 @@ local v123 = vector.create(1, 2, 3)
 assert(v12.x == 1 and v12.y == 2 and v12.z == 0)
 assert(v123.x == 1 and v123.y == 2 and v123.z == 3)
 
+if vector_size == 4 then
+    local v1234 = vector.create(1, 2, 3, 4)
+    assert(v12.w == 0 and v123.w == 0 and v1234.x == 1 and v1234.y == 2 and v1234.z == 3 and v1234.w == 4)
+    assert(noinline(vector.create)(1, 2, 3, 4) == v1234)
+    assert(ecall(function() return vector.create(1, 2, 3, "bad" :: any) end) == "invalid argument #4 to 'create' (number expected, got string)")
+end
+
 -- testing 'dot' with error handling and different call kinds to mostly check details in the codegen
 assert(vector.dot(vector.create(1, 2, 4), vector.create(5, 6, 7)) == 45)
 assert(ecall(function() vector.dot(vector.create(1, 2, 4)) end) == "missing argument #2 to 'dot' (vector expected)")
@@ -244,6 +251,31 @@ else
     assert(vector.lerp(noinline(vector.zero), vector.one, 0.5) == vector.create(0.5, 0.5, 0.5))
     assert(vector.lerp(noinline(vector.one), vector.zero, 0.5) == vector.create(0.5, 0.5, 0.5))
     assert(vector.lerp(noinline(vector.one), vector.zero, 0.5) == vector.create(0.5, 0.5, 0.5))
+end
+
+if vector_size == 4 then
+    local big = if vector.create(16777217, 0, 0).x == 16777217 then 2 ^ 40 else 0
+    local a = vector.create(1, 2, 3, big + 10)
+    local b = vector.create(2, 3, 4, 5)
+    assert(vector.lerp(noinline(a), b, 0.25) == vector.create(1.25, 2.25, 3.25, (big + 10) + (5 - (big + 10)) * 0.25))
+    assert(vector.lerp(noinline(a), b, 1) == b)
+    assert(vector.lerp(noinline(vector.create(0, 0, 0, 1e20)), vector.create(1, 2, 3, 1), 1) == vector.create(1, 2, 3, 1))
+    -- Preserve left-to-right reduction when large components cancel.
+    assert(vector.dot(noinline(vector.create(1e20, 0, -1e20, 1)), vector.one) == 1)
+    assert(vector.dot(noinline(a), b) == 20 + (big + 10) * 5)
+    assert(vector.magnitude(noinline(vector.create(0, 0, 0, big + 3))) == big + 3)
+    assert(vector.normalize(noinline(vector.create(0, 0, 0, big + 3))) == vector.create(0, 0, 0, 1))
+    assert(vector.cross(noinline(vector.create(1, 0, 0, 99)), vector.create(0, 1, 0, 88)) == vector.create(0, 0, 1, 0))
+    assert(vector.abs(noinline(vector.create(-1, -2, -3, -(big + 9)))).w == big + 9)
+    assert(vector.floor(noinline(vector.create(1.25, -1.25, 2.5, big + 0.75))).w == big)
+    assert(vector.ceil(noinline(vector.create(1.25, -1.25, 2.5, big + 0.25))).w == big + 1)
+    assert(vector.sign(noinline(vector.create(0, -5, 5, -(big + 1)))).w == -1)
+    assert(vector.min(noinline(a), b).w == 5 and vector.max(noinline(a), b).w == big + 10)
+    assert(vector.min(noinline(a), b, vector.create(0, 0, 0, 2)).w == 2)
+    assert(vector.max(noinline(a), b, vector.create(0, 0, 0, big + 20)).w == big + 20)
+    assert(vector.clamp(noinline(vector.create(5, 5, 5, 5)), vector.create(0, 0, 0, 10), vector.create(10, 10, 10, 0)) == vector.create(5, 5, 5, 0))
+    local cl = vector.clamp(noinline(vector.create(5, 5, 5, 0 / 0)), vector.create(0, 0, 0, 1), vector.create(10, 10, 10, 10))
+    assert(cl.x == 5 and cl.w ~= cl.w)
 end
 
 -- validate component access

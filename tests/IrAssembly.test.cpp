@@ -988,6 +988,112 @@ bb_0:
 }
 #endif
 
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NewVector4DoubleX64Windows")
+{
+    options.target = AssemblyOptions::X64_Windows;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+    IrOp x = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp y = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
+    IrOp z = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
+    IrOp w = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(3));
+    IrOp v = build.inst(IrCmd::NEW_VECTOR, y, z, w, x);
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(4), v);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(4), build.constTag(tvector));
+    build.inst(IrCmd::RETURN, build.vmReg(4), build.constInt(1));
+    updateUseCounts(build.function);
+
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+; align 32 using ud2
+bb_0:
+.L11:
+  %0 = LOAD_DOUBLE R0
+ vmovsd      xmm0,qword ptr [r14]
+  %1 = LOAD_DOUBLE R1
+ vmovsd      xmm1,qword ptr [r14+010h]
+  %2 = LOAD_DOUBLE R2
+ vmovsd      xmm2,qword ptr [r14+020h]
+  %3 = LOAD_DOUBLE R3
+ vmovsd      xmm3,qword ptr [r14+030h]
+  %4 = NEW_VECTOR %1, %2, %3, %0
+ vmovsd      qword ptr [rsp+020h],xmm0
+ mov         rcx,r15
+ call        qword ptr [r13+<offset>]
+  STORE_POINTER R4, %4
+ mov         qword ptr [r14+040h],rax
+  STORE_TAG R4, tvector
+ mov         dword ptr [r14+04Ch],Ch
+  RETURN R4, 1i
+ vmovups     xmm0,xmmword ptr [r14+040h]
+ vmovups     xmmword ptr [r14-010h],xmm0
+ mov         rdi,r14
+ mov         ecx,1
+ jmp         .L7
+
+)"
+    );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NewVector4DoubleA64")
+{
+    ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+    options.target = AssemblyOptions::A64;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+    IrOp a = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp b = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
+    IrOp c = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
+    IrOp d = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(3));
+    IrOp v = build.inst(IrCmd::NEW_VECTOR, a, b, c, d);
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(4), v);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(4), build.constTag(tvector));
+    build.inst(IrCmd::RETURN, build.vmReg(4), build.constInt(1));
+    updateUseCounts(build.function);
+
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+bb_0:
+.L12:
+  %0 = LOAD_DOUBLE R0
+ ldr         d5,[x25]
+  %1 = LOAD_DOUBLE R1
+ ldr         d4,[x25,#16]
+  %2 = LOAD_DOUBLE R2
+ ldr         d3,[x25,#32]
+  %3 = LOAD_DOUBLE R3
+ ldr         d2,[x25,#48]
+  %4 = NEW_VECTOR %0, %1, %2, %3
+ mov         x0,x19
+ fmov        d0,d5
+ fmov        d1,d4
+ fmov        d6,d3
+ fmov        d3,d2
+ fmov        d2,d6
+ ldr         x1,[x20,<offset>]
+ blr         x1
+  STORE_POINTER R4, %4
+ str         x0,[x25,#64]
+  STORE_TAG R4, tvector
+ movz        w6,#12
+ str         w6,[x25,#76]
+  RETURN R4, 1i
+ ldr         q0,[x25,#64]
+ str         q0,[x25,#-16]
+ mov         x1,x25
+ movz        w2,#1
+ b           .L7
+
+)"
+    );
+}
+#endif
+
 #endif
 
 TEST_SUITE_END();
