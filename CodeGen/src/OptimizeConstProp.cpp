@@ -971,6 +971,10 @@ struct ConstPropState
                     component = OP_B(addrInst);
                 else if (offset == 16)
                     component = OP_C(addrInst);
+#if LUA_VECTOR_SIZE == 4
+                else if (offset == 24)
+                    component = HAS_OP_D(addrInst) ? OP_D(addrInst) : build.constDouble(0.0);
+#endif
 
                 if (component.kind != IrOpKind::None)
                 {

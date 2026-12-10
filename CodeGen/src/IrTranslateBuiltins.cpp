@@ -1,5 +1,6 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "IrTranslateBuiltins.h"
+#include "IrTranslation.h"
 
 #include "Luau/Bytecode.h"
 #include "Luau/IrBuilder.h"
@@ -284,12 +285,20 @@ static BuiltinImplResult translateBuiltinMathClamp(
     return {BuiltinImplType::UsesFallback, 1};
 }
 
-[[maybe_unused]] static IrOp emitDoubleVectorDot(IrBuilder& build, IrOp ax, IrOp ay, IrOp az, IrOp bx, IrOp by, IrOp bz)
+[[maybe_unused]] static IrOp emitDoubleVectorDot(IrBuilder& build, IrOp ax, IrOp ay, IrOp az, IrOp aw, IrOp bx, IrOp by, IrOp bz, IrOp bw)
 {
     IrOp xx = build.inst(IrCmd::MUL_NUM, ax, bx);
     IrOp yy = build.inst(IrCmd::MUL_NUM, ay, by);
     IrOp zz = build.inst(IrCmd::MUL_NUM, az, bz);
-    return build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, xx, yy), zz);
+    IrOp sum = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, xx, yy), zz);
+#if LUA_VECTOR_SIZE == 4
+    IrOp ww = build.inst(IrCmd::MUL_NUM, aw, bw);
+    sum = build.inst(IrCmd::ADD_NUM, sum, ww);
+#else
+    (void)aw;
+    (void)bw;
+#endif
+    return sum;
 }
 
 static BuiltinImplResult translateBuiltinVectorLerp(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
@@ -328,9 +337,16 @@ static BuiltinImplResult translateBuiltinVectorLerp(IrBuilder& build, int nparam
         IrOp rx = build.inst(IrCmd::SELECT_NUM, lx, bx, t, one);
         IrOp ry = build.inst(IrCmd::SELECT_NUM, ly, by, t, one);
         IrOp rz = build.inst(IrCmd::SELECT_NUM, lz, bz, t, one);
+        IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+        IrOp aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp bw = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp dw = build.inst(IrCmd::SUB_NUM, bw, aw);
+        IrOp lw = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::MUL_NUM, dw, t), aw);
+        rw = build.inst(IrCmd::SELECT_NUM, lw, bw, t, one);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
     }
     else
     {
@@ -805,7 +821,7 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
     if (nparams < 2 || nresults > 1)
         return {BuiltinImplType::None, -1};
 
-    CODEGEN_ASSERT(LUA_VECTOR_SIZE == 3);
+    CODEGEN_ASSERT(LUA_VECTOR_SIZE == 3 || LUA_VECTOR_DOUBLE == 1);
 
     if (nparams == 2)
     {
@@ -817,7 +833,7 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
 
         if constexpr (LUA_VECTOR_DOUBLE == 1)
         {
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, x, y, build.constDouble(0.0)));
+            emitStoreNewDoubleVector(build, ra, x, y, build.constDouble(0.0));
         }
         else
         {
@@ -825,8 +841,28 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
             IrOp yf = build.inst(IrCmd::NUM_TO_FLOAT, y);
 
             build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xf, yf, build.constDouble(0.0));
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
         }
     }
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+    else if (nparams >= 4)
+    {
+        // FASTCALL only customizes the first three operands; the fourth uses a contiguous argument register.
+        CODEGEN_ASSERT(args == build.vmReg(arg + 1) && arg3 == build.vmReg(arg + 2));
+        IrOp arg4 = build.vmReg(arg + 3);
+        builtinCheckDouble(build, build.vmReg(arg), pcpos);
+        builtinCheckDouble(build, args, pcpos);
+        builtinCheckDouble(build, arg3, pcpos);
+        builtinCheckDouble(build, arg4, pcpos);
+
+        IrOp x = builtinLoadDouble(build, build.vmReg(arg));
+        IrOp y = builtinLoadDouble(build, args);
+        IrOp z = builtinLoadDouble(build, arg3);
+        IrOp w = builtinLoadDouble(build, arg4);
+
+        emitStoreNewDoubleVector(build, ra, x, y, z, w);
+    }
+#endif
     else
     {
         builtinCheckDouble(build, build.vmReg(arg), pcpos);
@@ -839,20 +875,18 @@ static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, i
 
         if constexpr (LUA_VECTOR_DOUBLE == 1)
         {
-            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, x, y, z));
+            emitStoreNewDoubleVector(build, ra, x, y, z);
         }
         else
         {
-
             IrOp xf = build.inst(IrCmd::NUM_TO_FLOAT, x);
             IrOp yf = build.inst(IrCmd::NUM_TO_FLOAT, y);
             IrOp zf = build.inst(IrCmd::NUM_TO_FLOAT, z);
 
             build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xf, yf, zf);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
         }
     }
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
 }
@@ -992,7 +1026,7 @@ static BuiltinImplResult translateBuiltinBufferWrite(
     return {BuiltinImplType::Full, 0};
 }
 
-// buffer.readvectorf32x{2,3}: read 'count' contiguous f32 components and construct a vector (missing components are zeroed).
+// buffer.readvectorf32x{2,3,4}: read 'count' contiguous f32 components and construct a vector (missing components are zeroed).
 static BuiltinImplResult translateBuiltinBufferReadVector(
     IrBuilder& build,
     int nparams,
@@ -1011,20 +1045,22 @@ static BuiltinImplResult translateBuiltinBufferReadVector(
     IrOp buf, intIndex;
     translateBufferArgsAndCheckBounds(build, nparams, arg, args, arg3, count * 4, pcpos, buf, intIndex);
 
+    CODEGEN_ASSERT(count <= LUA_VECTOR_SIZE);
+
     if constexpr (LUA_VECTOR_DOUBLE == 1)
     {
         // vector components are stored as doubles; there is no single wide move, so read each f32 lane and widen
-        IrOp xd = build.inst(IrCmd::FLOAT_TO_NUM, build.inst(IrCmd::BUFFER_READF32, buf, intIndex, build.constTag(LUA_TBUFFER)));
-        IrOp yd = build.inst(
-            IrCmd::FLOAT_TO_NUM, build.inst(IrCmd::BUFFER_READF32, buf, build.inst(IrCmd::ADD_INT, intIndex, build.constInt(4)), build.constTag(LUA_TBUFFER))
-        );
-        IrOp zd = count >= 3 ? build.inst(
-                                   IrCmd::FLOAT_TO_NUM,
-                                   build.inst(IrCmd::BUFFER_READF32, buf, build.inst(IrCmd::ADD_INT, intIndex, build.constInt(8)), build.constTag(LUA_TBUFFER))
-                               )
-                             : build.constDouble(0.0);
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xd, yd, zd));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        auto readLane = [&](int lane)
+        {
+            IrOp offset = lane == 0 ? intIndex : build.inst(IrCmd::ADD_INT, intIndex, build.constInt(lane * 4));
+            return build.inst(IrCmd::FLOAT_TO_NUM, build.inst(IrCmd::BUFFER_READF32, buf, offset, build.constTag(LUA_TBUFFER)));
+        };
+
+        IrOp xd = readLane(0);
+        IrOp yd = readLane(1);
+        IrOp zd = count >= 3 ? readLane(2) : build.constDouble(0.0);
+        IrOp wd = count >= 4 ? readLane(3) : IrOp();
+        emitStoreNewDoubleVector(build, ra, xd, yd, zd, wd);
     }
     else
     {
@@ -1035,7 +1071,7 @@ static BuiltinImplResult translateBuiltinBufferReadVector(
     return {BuiltinImplType::Full, 1};
 }
 
-// buffer.writevectorf32x{2,3}: write 'count' contiguous f32 components from a vector argument.
+// buffer.writevectorf32x{2,3,4}: write 'count' contiguous f32 components from a vector argument.
 static BuiltinImplResult translateBuiltinBufferWriteVector(
     IrBuilder& build,
     int nparams,
@@ -1061,6 +1097,8 @@ static BuiltinImplResult translateBuiltinBufferWriteVector(
     IrOp intIndex = build.inst(IrCmd::NUM_TO_INT, numIndex);
 
     build.inst(IrCmd::CHECK_BUFFER_LEN, buf, intIndex, build.constInt(0), build.constInt(count * 4), build.undef(), build.vmExit(pcpos));
+
+    CODEGEN_ASSERT(count <= LUA_VECTOR_SIZE);
 
     if constexpr (LUA_VECTOR_DOUBLE == 1)
     {
@@ -1107,8 +1145,12 @@ static BuiltinImplResult translateBuiltinVectorMagnitude(
         IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
         IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
         IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+        IrOp aw;
+#if LUA_VECTOR_SIZE == 4
+        aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+#endif
 
-        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, ax, ay, az);
+        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, aw, ax, ay, az, aw);
         IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
 
         build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), mag);
@@ -1154,17 +1196,24 @@ static BuiltinImplResult translateBuiltinVectorNormalize(
         IrOp ax = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(0), build.constTag(LUA_TVECTOR));
         IrOp ay = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(8), build.constTag(LUA_TVECTOR));
         IrOp az = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(16), build.constTag(LUA_TVECTOR));
+        IrOp aw;
+#if LUA_VECTOR_SIZE == 4
+        aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+#endif
 
-        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, ax, ay, az);
+        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, aw, ax, ay, az, aw);
         IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
         IrOp inv = build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), mag);
 
         IrOp rx = build.inst(IrCmd::MUL_NUM, ax, inv);
         IrOp ry = build.inst(IrCmd::MUL_NUM, ay, inv);
         IrOp rz = build.inst(IrCmd::MUL_NUM, az, inv);
+        IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+        rw = build.inst(IrCmd::MUL_NUM, aw, inv);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
     }
     else
     {
@@ -1221,7 +1270,7 @@ static BuiltinImplResult translateBuiltinVectorCross(IrBuilder& build, int npara
         IrOp y1x2 = build.inst(IrCmd::MUL_NUM, y1, x2);
         IrOp zr = build.inst(IrCmd::SUB_NUM, x1y2, y1x2);
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr));
+        emitStoreNewDoubleVector(build, ra, xr, yr, zr);
     }
     else
     {
@@ -1247,9 +1296,8 @@ static BuiltinImplResult translateBuiltinVectorCross(IrBuilder& build, int npara
         IrOp zr = build.inst(IrCmd::SUB_FLOAT, x1y2, y1x2);
 
         build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
     }
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
 }
@@ -1276,7 +1324,14 @@ static BuiltinImplResult translateBuiltinVectorDot(IrBuilder& build, int nparams
         IrOp by = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(8), build.constTag(LUA_TVECTOR));
         IrOp bz = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(16), build.constTag(LUA_TVECTOR));
 
-        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, bx, by, bz);
+        IrOp aw;
+        IrOp bw;
+#if LUA_VECTOR_SIZE == 4
+        aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        bw = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+#endif
+
+        IrOp sum = emitDoubleVectorDot(build, ax, ay, az, aw, bx, by, bz, bw);
 
         build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), sum);
         build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
@@ -1326,9 +1381,13 @@ static BuiltinImplResult translateBuiltinVectorMap1x4(
         IrOp rx = build.inst(cmd, ax);
         IrOp ry = build.inst(cmd, ay);
         IrOp rz = build.inst(cmd, az);
+        IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+        IrOp aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        rw = build.inst(cmd, aw);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
     }
     else
     {
@@ -1370,8 +1429,13 @@ static BuiltinImplResult translateBuiltinVectorMap1(
         IrOp xr = build.inst(cmd, x1);
         IrOp yr = build.inst(cmd, y1);
         IrOp zr = build.inst(cmd, z1);
+        IrOp wr;
+#if LUA_VECTOR_SIZE == 4
+        IrOp w1 = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        wr = build.inst(cmd, w1);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xr, yr, zr));
+        emitStoreNewDoubleVector(build, ra, xr, yr, zr, wr);
     }
     else
     {
@@ -1384,9 +1448,8 @@ static BuiltinImplResult translateBuiltinVectorMap1(
         IrOp zr = build.inst(cmd, z1);
 
         build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xr, yr, zr);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
     }
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::Full, 1};
 }
@@ -1454,8 +1517,17 @@ static BuiltinImplResult translateBuiltinVectorClamp(
 
         IrOp ztemp = build.inst(IrCmd::MAX_NUM, zmin, z);
         IrOp zclamped = build.inst(IrCmd::MIN_NUM, zmax, ztemp);
+        IrOp wclamped;
+#if LUA_VECTOR_SIZE == 4
+        // VM vector_clamp / luauF_vectorclamp only validate min <= max on x/y/z and clamp w via luai_clampd.
+        IrOp w = build.inst(IrCmd::BUFFER_READF64, valptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp wmin = build.inst(IrCmd::BUFFER_READF64, vminptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp wmax = build.inst(IrCmd::BUFFER_READF64, vmaxptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp wtemp = build.inst(IrCmd::MAX_NUM, wmin, w);
+        wclamped = build.inst(IrCmd::MIN_NUM, wmax, wtemp);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, xclamped, yclamped, zclamped));
+        emitStoreNewDoubleVector(build, ra, xclamped, yclamped, zclamped, wclamped);
     }
     else
     {
@@ -1493,9 +1565,8 @@ static BuiltinImplResult translateBuiltinVectorClamp(
         IrOp zclamped = build.inst(IrCmd::MIN_FLOAT, zmax, ztemp);
 
         build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), xclamped, yclamped, zclamped);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
     }
-
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
 
     return {BuiltinImplType::UsesFallback, 1};
 }
@@ -1536,9 +1607,14 @@ static BuiltinImplResult translateBuiltinVectorMinMax(
         IrOp rx = build.inst(cmd, bx, ax);
         IrOp ry = build.inst(cmd, by, ay);
         IrOp rz = build.inst(cmd, bz, az);
+        IrOp rw;
+#if LUA_VECTOR_SIZE == 4
+        IrOp aw = build.inst(IrCmd::BUFFER_READF64, aptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        IrOp bw = build.inst(IrCmd::BUFFER_READF64, bptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+        rw = build.inst(cmd, bw, aw);
+#endif
 
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), build.inst(IrCmd::NEW_VECTOR, rx, ry, rz));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+        emitStoreNewDoubleVector(build, ra, rx, ry, rz, rw);
     }
     else
     {
@@ -1695,6 +1771,12 @@ BuiltinImplResult translateBuiltin(
         return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 2);
     case LBF_BUFFER_WRITEVECTORF32X3:
         return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 3);
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+    case LBF_BUFFER_READVECTORF32X4:
+        return translateBuiltinBufferReadVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 4);
+    case LBF_BUFFER_WRITEVECTORF32X4:
+        return translateBuiltinBufferWriteVector(build, nparams, ra, arg, args, arg3, nresults, pcpos, 4);
+#endif
     case LBF_VECTOR_MAGNITUDE:
         return translateBuiltinVectorMagnitude(build, nparams, ra, arg, args, arg3, nresults, pcpos);
     case LBF_VECTOR_NORMALIZE:
