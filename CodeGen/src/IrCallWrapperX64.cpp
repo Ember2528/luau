@@ -112,22 +112,39 @@ void IrCallWrapperX64::call(const OperandX64& func)
         {
             if (arg.source.cat == CategoryX64::mem)
             {
-                ScopedRegX64 tmp{regs, arg.target.memSize};
+                if (arg.targetSize == SizeX64::xmmword)
+                {
+                    ScopedRegX64 tmp{regs, SizeX64::xmmword};
 
-                freeSourceRegisters(arg);
+                    freeSourceRegisters(arg);
 
-                if (arg.source.memSize == SizeX64::none)
-                    build.lea(tmp.reg, arg.source);
+                    build.vmovsd(tmp.reg, arg.source);
+                    build.vmovsd(arg.target, tmp.reg);
+                }
                 else
-                    build.mov(tmp.reg, arg.source);
+                {
+                    ScopedRegX64 tmp{regs, arg.target.memSize};
 
-                build.mov(arg.target, tmp.reg);
+                    freeSourceRegisters(arg);
+
+                    if (arg.source.memSize == SizeX64::none)
+                        build.lea(tmp.reg, arg.source);
+                    else
+                        build.mov(tmp.reg, arg.source);
+
+                    build.mov(arg.target, tmp.reg);
+                }
             }
             else
             {
+                CODEGEN_ASSERT(arg.source.cat == CategoryX64::reg);
+
                 freeSourceRegisters(arg);
 
-                build.mov(arg.target, arg.source);
+                if (arg.source.base.size == SizeX64::xmmword)
+                    build.vmovsd(arg.target, arg.source);
+                else
+                    build.mov(arg.target, arg.source);
             }
 
             arg.candidate = false;
@@ -272,6 +289,15 @@ OperandX64 IrCallWrapperX64::getNextArgumentTarget(SizeX64 size) const
 {
     if (size == SizeX64::xmmword)
     {
+        if (build.abi == ABIX64::Windows && size_t(xmmPos) >= kXmmOrder.size())
+        {
+            CODEGEN_ASSERT(size_t(xmmPos) < kWindowsGprOrder.size());
+            OperandX64 target = kWindowsGprOrder[xmmPos];
+            CODEGEN_ASSERT(target.cat == CategoryX64::mem);
+            target.memSize = SizeX64::qword;
+            return target;
+        }
+
         CODEGEN_ASSERT(size_t(xmmPos) < kXmmOrder.size());
         return kXmmOrder[xmmPos];
     }
@@ -339,7 +365,7 @@ bool IrCallWrapperX64::interferesWithActiveTarget(RegisterX64 sourceReg) const
     {
         const CallArgument& arg = args[i];
 
-        if (arg.candidate && sameUnderlyingRegister(arg.target.base, sourceReg))
+        if (arg.candidate && arg.target.cat == CategoryX64::reg && sameUnderlyingRegister(arg.target.base, sourceReg))
             return true;
     }
 
@@ -359,7 +385,16 @@ void IrCallWrapperX64::moveToTarget(CallArgument& arg)
     }
     else if (arg.source.cat == CategoryX64::imm)
     {
-        build.mov(arg.target, arg.source);
+        if (arg.target.cat == CategoryX64::reg && arg.target.base.size == SizeX64::xmmword)
+        {
+            CODEGEN_ASSERT(arg.source.imm == 0);
+            build.vxorpd(arg.target, arg.target, arg.target);
+        }
+        else
+        {
+            CODEGEN_ASSERT(arg.targetSize != SizeX64::xmmword || arg.source.imm == 0);
+            build.mov(arg.target, arg.source);
+        }
     }
     else
     {
