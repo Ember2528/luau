@@ -73,6 +73,23 @@ inline void storeVecResult3(Luau::CodeGen::IrBuilder& build, int reg, Luau::Code
     }
 }
 
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+inline void storeVecResult4(
+    Luau::CodeGen::IrBuilder& build,
+    int reg,
+    Luau::CodeGen::IrOp x,
+    Luau::CodeGen::IrOp y,
+    Luau::CodeGen::IrOp z,
+    Luau::CodeGen::IrOp w
+)
+{
+    using namespace Luau::CodeGen;
+
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(reg), build.inst(IrCmd::NEW_VECTOR, x, y, z, w));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(reg), build.constTag(LUA_TVECTOR));
+}
+#endif
+
 inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, size_t memberLength, int resultReg, int sourceReg, int pcpos)
 {
     using namespace Luau::CodeGen;
@@ -92,6 +109,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_NUM, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, x2, y2), z2);
+#if LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+            sum = build.inst(IrCmd::ADD_NUM, sum, build.inst(IrCmd::MUL_NUM, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
 
@@ -135,6 +156,10 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp z2 = build.inst(IrCmd::MUL_NUM, z, z);
 
             IrOp sum = build.inst(IrCmd::ADD_NUM, build.inst(IrCmd::ADD_NUM, x2, y2), z2);
+#if LUA_VECTOR_SIZE == 4
+            IrOp w = build.inst(IrCmd::BUFFER_READF64, ptr, build.constInt(24), build.constTag(LUA_TVECTOR));
+            sum = build.inst(IrCmd::ADD_NUM, sum, build.inst(IrCmd::MUL_NUM, w, w));
+#endif
 
             IrOp mag = build.inst(IrCmd::SQRT_NUM, sum);
             IrOp inv = build.inst(IrCmd::DIV_NUM, build.constDouble(1.0), mag);
@@ -143,7 +168,12 @@ inline bool vectorAccess(Luau::CodeGen::IrBuilder& build, const char* member, si
             IrOp yr = build.inst(IrCmd::MUL_NUM, y, inv);
             IrOp zr = build.inst(IrCmd::MUL_NUM, z, inv);
 
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 1
+            IrOp wr = build.inst(IrCmd::MUL_NUM, w, inv);
+            storeVecResult4(build, resultReg, xr, yr, zr, wr);
+#else
             storeVecResult3(build, resultReg, xr, yr, zr);
+#endif
         }
         else
         {
