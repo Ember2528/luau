@@ -1034,6 +1034,11 @@ void AssemblyBuilderX64::vminss(OperandX64 dst, OperandX64 src1, OperandX64 src2
     placeAvx("vminss", dst, src1, src2, 0x5d, false, AVX_0F, AVX_F3);
 }
 
+void AssemblyBuilderX64::vpminud(OperandX64 dst, OperandX64 src1, OperandX64 src2)
+{
+    placeAvx("vpminud", dst, src1, src2, 0x3b, false, AVX_0F38, AVX_66);
+}
+
 void AssemblyBuilderX64::vcmpeqsd(OperandX64 dst, OperandX64 src1, OperandX64 src2)
 {
     placeAvx("vcmpeqsd", dst, src1, src2, 0x00, 0xc2, false, AVX_0F, AVX_F2);
@@ -1069,6 +1074,11 @@ void AssemblyBuilderX64::vblendvpd(RegisterX64 dst, RegisterX64 src1, OperandX64
 void AssemblyBuilderX64::vpshufps(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, uint8_t shuffle)
 {
     placeAvx("vpshufps", dst, src1, src2, shuffle, 0xc6, false, AVX_0F, AVX_NP);
+}
+
+void AssemblyBuilderX64::vinsertps(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, uint8_t control)
+{
+    placeAvx("vinsertps", dst, src1, src2, control, 0x21, false, AVX_0F3A, AVX_66);
 }
 
 void AssemblyBuilderX64::vpinsrd(RegisterX64 dst, RegisterX64 src1, OperandX64 src2, uint8_t offset)
