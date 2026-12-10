@@ -569,6 +569,9 @@ TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AVXMoveInstructionForms")
     SINGLE_COMPARE(vmovq(rbx, xmm1), 0xc4, 0xe1, 0xf9, 0x7e, 0xcb);
     SINGLE_COMPARE(vmovq(xmm1, qword[r9]), 0xc4, 0xc1, 0xf9, 0x6e, 0x09);
     SINGLE_COMPARE(vmovq(qword[r9], xmm1), 0xc4, 0xc1, 0xf9, 0x7e, 0x09);
+    SINGLE_COMPARE(vpminud(xmm1, xmm2, xmm3), 0xc4, 0xe2, 0x69, 0x3b, 0xcb);
+    SINGLE_COMPARE(vpminud(xmm1, xmm2, xmmword[r9]), 0xc4, 0xc2, 0x69, 0x3b, 0x09);
+    SINGLE_COMPARE(vpminud(xmm10, xmm11, xmm12), 0xc4, 0x42, 0x21, 0x3b, 0xd4);
 }
 
 TEST_CASE_FIXTURE(AssemblyBuilderX64Fixture, "AVXConversionInstructionForms")
