@@ -4354,28 +4354,33 @@ void IrLoweringA64::checkObjectBarrierConditions(RegisterA64 object, RegisterA64
 
 void IrLoweringA64::lowerNewVector(IrInst& inst, uint32_t index)
 {
-    const RegisterA64 dst[3] = {d0, d1, d2};
-    IrOp ops[3] = {OP_A(inst), OP_B(inst), OP_C(inst)};
+    const RegisterA64 dst[4] = {d0, d1, d2, d3};
+    IrOp ops[4] = {OP_A(inst), OP_B(inst), OP_C(inst), {}};
     int count = 3;
+#if LUA_VECTOR_SIZE == 4
+    count = 4;
+    if (HAS_OP_D(inst))
+        ops[3] = OP_D(inst);
+#endif
 
-    RegisterA64 src[3] = {noreg, noreg, noreg};
+    RegisterA64 src[4] = {noreg, noreg, noreg, noreg};
     for (int i = 0; i < count; ++i)
     {
         if (ops[i].kind == IrOpKind::Inst)
             src[i] = regOp(ops[i]);
         else
-            CODEGEN_ASSERT(ops[i].kind == IrOpKind::Constant);
+            CODEGEN_ASSERT(ops[i].kind == IrOpKind::Constant || (i == 3 && ops[i].kind == IrOpKind::None));
     }
 
-    regs.spill(index, {src[0], src[1], src[2]});
+    regs.spill(index, {src[0], src[1], src[2], src[3]});
 
     build.mov(x0, rState);
 
-    bool done[3] = {};
+    bool done[4] = {};
     int remaining = 0;
     for (int i = 0; i < count; ++i)
     {
-        // Constants are materialized directly into dst[i] after register moves.
+        // Constants (and omitted w) are materialized directly into dst[i] after register moves.
         done[i] = (src[i] == noreg || src[i] == dst[i]);
         if (!done[i])
             remaining++;
@@ -4415,7 +4420,7 @@ void IrLoweringA64::lowerNewVector(IrInst& inst, uint32_t index)
         }
         else
         {
-            // Lazily pick a caller-saved scratch register outside d0..d2 and disjoint from active Inst sources.
+            // Lazily pick a caller-saved scratch register outside d0..d3 and disjoint from active Inst sources.
             // regs.spill() has already saved any live caller-saved SIMD registers.
             if (scratch == noreg)
             {
@@ -4460,10 +4465,10 @@ void IrLoweringA64::lowerNewVector(IrInst& inst, uint32_t index)
         }
     }
 
-    // Materialize constant operands directly into dst[0..count-1] using caller-saved x1.
+    // Materialize constant operands (and omitted 4th lane) directly into dst[0..count-1] using caller-saved x1.
     // Reuse an earlier dst[j] when a repeated non-fmov constant has the exact same 64-bit bit pattern.
-    bool hasConstBits[3] = {};
-    uint64_t constBits[3] = {};
+    bool hasConstBits[4] = {};
+    uint64_t constBits[4] = {};
     for (int i = 0; i < count; ++i)
     {
         if (ops[i].kind == IrOpKind::Constant)
@@ -4494,6 +4499,10 @@ void IrLoweringA64::lowerNewVector(IrInst& inst, uint32_t index)
                 hasConstBits[i] = true;
                 constBits[i] = bits;
             }
+        }
+        else if (ops[i].kind == IrOpKind::None)
+        {
+            build.fmov(dst[i], 0.0);
         }
     }
 

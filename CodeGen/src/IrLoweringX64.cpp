@@ -1926,8 +1926,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         auto addDoubleArg = [&](IrOp op)
         {
-            // +0.0 lowers to vxorpd in XMM registers and immediate 0 on Windows stack slots, preserving -0.0.
-            if (op.kind == IrOpKind::Constant && getDoubleBits(doubleOp(op)) == 0)
+            // +0.0 (and omitted w) lowers to vxorpd in XMM registers and immediate 0 on Windows stack slots, preserving -0.0.
+            if (op.kind == IrOpKind::None || (op.kind == IrOpKind::Constant && getDoubleBits(doubleOp(op)) == 0))
                 callWrap.addArgument(SizeX64::xmmword, OperandX64(0));
             else
                 callWrap.addArgument(SizeX64::xmmword, memRegDoubleOp(op), op);
@@ -1936,6 +1936,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         addDoubleArg(OP_A(inst));
         addDoubleArg(OP_B(inst));
         addDoubleArg(OP_C(inst));
+#if LUA_VECTOR_SIZE == 4
+        addDoubleArg(HAS_OP_D(inst) ? OP_D(inst) : IrOp());
+#endif
         callWrap.call(qword[rNativeContext + offsetof(NativeContext, newVector)]);
         inst.regX64 = regs.takeReg(rax, index);
         break;
