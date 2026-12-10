@@ -6,6 +6,7 @@
 #include "Luau/IrUtils.h"
 #include "Luau/LoweringStats.h"
 
+#include "BitUtils.h"
 #include "EmitCommonA64.h"
 #include "NativeState.h"
 
@@ -298,20 +299,37 @@ static void emitDispatchLuauCall(AssemblyBuilderA64& build, ModuleHelpers& helpe
     build.br(x3);
 }
 
-static uint64_t getDoubleBits(double value)
-{
-    uint64_t result;
-    static_assert(sizeof(result) == sizeof(value), "Expecting double to be 64-bit");
-    memcpy(&result, &value, sizeof(value));
-    return result;
-}
-
 static uint32_t getFloatBits(float value)
 {
     uint32_t result;
     static_assert(sizeof(result) == sizeof(value), "Expecting float to be 32-bit");
     memcpy(&result, &value, sizeof(value));
     return result;
+}
+
+static void emitConstDoubleToRegA64(AssemblyBuilderA64& build, RegisterA64 dst, RegisterA64 scratchX, double val)
+{
+    CODEGEN_ASSERT(dst.kind == KindA64::d && scratchX.kind == KindA64::x);
+    CODEGEN_ASSERT(!AssemblyBuilderA64::isFmovSupportedFp64(val));
+
+    uint64_t vali = getDoubleBits(val);
+
+    if ((vali << 16) == 0)
+    {
+        build.movz(scratchX, uint16_t(vali >> 48), 48);
+        build.fmov(dst, scratchX);
+    }
+    else if ((vali << 32) == 0)
+    {
+        build.movz(scratchX, uint16_t(vali >> 48), 48);
+        build.movk(scratchX, uint16_t(vali >> 32), 32);
+        build.fmov(dst, scratchX);
+    }
+    else
+    {
+        build.adr(scratchX, val);
+        build.ldr(dst, scratchX);
+    }
 }
 
 IrLoweringA64::IrLoweringA64(LogBuilder* logger, AssemblyBuilderA64& build, ModuleHelpers& helpers, IrFunction& function, LoweringStats* stats)
@@ -1990,26 +2008,8 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         break;
     }
     case IrCmd::NEW_VECTOR:
-    {
-        RegisterA64 tempx = tempDouble(OP_A(inst));
-        RegisterA64 tempy = tempDouble(OP_B(inst));
-        RegisterA64 tempz = tempDouble(OP_C(inst));
-
-        regs.spill(index, {tempx, tempy, tempz});
-
-        build.mov(x0, rState);
-        if (tempx != d0)
-            build.fmov(d0, tempx);
-        if (tempy != d1)
-            build.fmov(d1, tempy);
-        if (tempz != d2)
-            build.fmov(d2, tempz);
-        build.ldr(x1, mem(rNativeContext, offsetof(NativeContext, newVector)));
-        build.blr(x1);
-
-        inst.regA64 = regs.takeReg(x0, index);
+        lowerNewVector(inst, index);
         break;
-    }
     case IrCmd::INT64_TO_NUM:
     {
         inst.regA64 = regs.allocReg(KindA64::d, index);
@@ -4352,6 +4352,157 @@ void IrLoweringA64::checkObjectBarrierConditions(RegisterA64 object, RegisterA64
     build.b(ConditionA64::Equal, skip); // Equal = Zero after tst
 }
 
+void IrLoweringA64::lowerNewVector(IrInst& inst, uint32_t index)
+{
+    const RegisterA64 dst[3] = {d0, d1, d2};
+    IrOp ops[3] = {OP_A(inst), OP_B(inst), OP_C(inst)};
+    int count = 3;
+
+    RegisterA64 src[3] = {noreg, noreg, noreg};
+    for (int i = 0; i < count; ++i)
+    {
+        if (ops[i].kind == IrOpKind::Inst)
+            src[i] = regOp(ops[i]);
+        else
+            CODEGEN_ASSERT(ops[i].kind == IrOpKind::Constant);
+    }
+
+    regs.spill(index, {src[0], src[1], src[2]});
+
+    build.mov(x0, rState);
+
+    bool done[3] = {};
+    int remaining = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        // Constants are materialized directly into dst[i] after register moves.
+        done[i] = (src[i] == noreg || src[i] == dst[i]);
+        if (!done[i])
+            remaining++;
+    }
+
+    RegisterA64 scratch = noreg;
+    while (remaining > 0)
+    {
+        int ready = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            if (done[i])
+                continue;
+
+            bool clobbers = false;
+            for (int j = 0; j < count; ++j)
+            {
+                if (!done[j] && src[j] == dst[i])
+                {
+                    clobbers = true;
+                    break;
+                }
+            }
+
+            if (!clobbers)
+            {
+                ready = i;
+                break;
+            }
+        }
+
+        if (ready != -1)
+        {
+            build.fmov(dst[ready], src[ready]);
+            done[ready] = true;
+            remaining--;
+        }
+        else
+        {
+            // Lazily pick a caller-saved scratch register outside d0..d2 and disjoint from active Inst sources.
+            // regs.spill() has already saved any live caller-saved SIMD registers.
+            if (scratch == noreg)
+            {
+                static const RegisterA64 kScratchCandidates[5] = {d4, d5, d6, d7, d16};
+                for (RegisterA64 cand : kScratchCandidates)
+                {
+                    bool used = false;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        if (src[i] == cand)
+                        {
+                            used = true;
+                            break;
+                        }
+                    }
+                    if (!used)
+                    {
+                        scratch = cand;
+                        break;
+                    }
+                }
+                CODEGEN_ASSERT(scratch != noreg);
+            }
+
+            bool brokeCycle = false;
+            for (int i = 0; i < count; ++i)
+            {
+                if (!done[i])
+                {
+                    RegisterA64 oldSrc = src[i];
+                    build.fmov(scratch, oldSrc);
+                    for (int j = 0; j < count; ++j)
+                    {
+                        if (!done[j] && src[j] == oldSrc)
+                            src[j] = scratch;
+                    }
+                    brokeCycle = true;
+                    break;
+                }
+            }
+            CODEGEN_ASSERT(brokeCycle);
+        }
+    }
+
+    // Materialize constant operands directly into dst[0..count-1] using caller-saved x1.
+    // Reuse an earlier dst[j] when a repeated non-fmov constant has the exact same 64-bit bit pattern.
+    bool hasConstBits[3] = {};
+    uint64_t constBits[3] = {};
+    for (int i = 0; i < count; ++i)
+    {
+        if (ops[i].kind == IrOpKind::Constant)
+        {
+            double val = doubleOp(ops[i]);
+            if (AssemblyBuilderA64::isFmovSupportedFp64(val))
+            {
+                build.fmov(dst[i], val);
+            }
+            else
+            {
+                uint64_t bits = getDoubleBits(val);
+                int reuse = -1;
+                for (int j = 0; j < i; ++j)
+                {
+                    if (hasConstBits[j] && constBits[j] == bits)
+                    {
+                        reuse = j;
+                        break;
+                    }
+                }
+
+                if (reuse != -1)
+                    build.fmov(dst[i], dst[reuse]);
+                else
+                    emitConstDoubleToRegA64(build, dst[i], x1, val);
+
+                hasConstBits[i] = true;
+                constBits[i] = bits;
+            }
+        }
+    }
+
+    build.ldr(x1, mem(rNativeContext, offsetof(NativeContext, newVector)));
+    build.blr(x1);
+
+    inst.regA64 = regs.takeReg(x0, index);
+}
+
 RegisterA64 IrLoweringA64::tempDouble(IrOp op)
 {
     if (op.kind == IrOpKind::Inst)
@@ -4359,39 +4510,14 @@ RegisterA64 IrLoweringA64::tempDouble(IrOp op)
     else if (op.kind == IrOpKind::Constant)
     {
         double val = doubleOp(op);
+        RegisterA64 temp = regs.allocTemp(KindA64::d);
 
         if (AssemblyBuilderA64::isFmovSupportedFp64(val))
-        {
-            RegisterA64 temp = regs.allocTemp(KindA64::d);
             build.fmov(temp, val);
-            return temp;
-        }
         else
-        {
-            RegisterA64 temp1 = regs.allocTemp(KindA64::x);
-            RegisterA64 temp2 = regs.allocTemp(KindA64::d);
+            emitConstDoubleToRegA64(build, temp, regs.allocTemp(KindA64::x), val);
 
-            uint64_t vali = getDoubleBits(val);
-
-            if ((vali << 16) == 0)
-            {
-                build.movz(temp1, uint16_t(vali >> 48), 48);
-                build.fmov(temp2, temp1);
-            }
-            else if ((vali << 32) == 0)
-            {
-                build.movz(temp1, uint16_t(vali >> 48), 48);
-                build.movk(temp1, uint16_t(vali >> 32), 32);
-                build.fmov(temp2, temp1);
-            }
-            else
-            {
-                build.adr(temp1, val);
-                build.ldr(temp2, temp1);
-            }
-
-            return temp2;
-        }
+        return temp;
     }
     else
     {

@@ -3,6 +3,7 @@
 #include "Luau/IrAnalysis.h"
 #include "Luau/IrBuilder.h"
 #include "Luau/IrDump.h"
+#include "luaconf.h"
 
 #include "doctest.h"
 #include "ScopedFlags.h"
@@ -10,6 +11,8 @@
 #include <regex>
 
 using namespace Luau::CodeGen;
+
+LUAU_FASTFLAG(DebugCodegenLimitRegs)
 
 static void stripLinesContaining(std::string& text, const char* needle)
 {
@@ -62,6 +65,7 @@ static void normalizeStateOffsets(std::string& text)
 
         // NativeContext offsets depend on host pointer size
         line = std::regex_replace(line, std::regex(R"(\[r13\+[^\]]+\])"), "[r13+<offset>]");
+        line = std::regex_replace(line, std::regex(R"(\[x20,[^\]]+\])"), "[x20,<offset>]");
 
         result += line;
         if (eol < text.size())
@@ -906,5 +910,77 @@ bb_0:
 )"
     );
 }
+
+#if LUA_VECTOR_SIZE == 3 && LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NewVector3DoubleA64")
+{
+    ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+    options.target = AssemblyOptions::A64;
+
+    IrOp entry = build.block(IrBlockKind::Internal);
+    build.beginBlock(entry);
+    IrOp r0 = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+    IrOp r1 = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(1));
+    IrOp r2 = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(2));
+    IrOp r3 = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(3));
+    IrOp r4 = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(4));
+    IrOp v = build.inst(IrCmd::NEW_VECTOR, r0, r3, r4);
+    build.inst(IrCmd::STORE_POINTER, build.vmReg(5), v);
+    build.inst(IrCmd::STORE_TAG, build.vmReg(5), build.constTag(tvector));
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(6), build.inst(IrCmd::ADD_NUM, r1, r2));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(6), build.constTag(tnumber));
+    build.inst(IrCmd::RETURN, build.vmReg(5), build.constInt(2));
+    updateUseCounts(build.function);
+
+    CHECK_EQ(
+        "\n" + lower(),
+        R"(
+bb_0:
+.L12:
+  %0 = LOAD_DOUBLE R0
+ ldr         d5,[x25]
+  %1 = LOAD_DOUBLE R1
+ ldr         d4,[x25,#16]
+  %2 = LOAD_DOUBLE R2
+ ldr         d3,[x25,#32]
+  %3 = LOAD_DOUBLE R3
+ ldr         d2,[x25,#48]
+  %4 = LOAD_DOUBLE R4
+ ldr         d1,[x25,#64]
+  %5 = NEW_VECTOR %0, %3, %4
+ mov         x0,x19
+ fmov        d0,d5
+ fmov        d4,d2
+ fmov        d2,d1
+ fmov        d1,d4
+ ldr         x1,[x20,<offset>]
+ blr         x1
+  STORE_POINTER R5, %5
+ str         x0,[x25,#80]
+  STORE_TAG R5, tvector
+ movz        w6,#12
+ str         w6,[x25,#92]
+  %8 = ADD_NUM %1, %2
+ ldr         d4,[x25,#16]
+ ldr         d3,[x25,#32]
+ fadd        d5,d4,d3
+  STORE_DOUBLE R6, %8
+ str         d5,[x25,#96]
+  STORE_TAG R6, tnumber
+ movz        w6,#3
+ str         w6,[x25,#108]
+  RETURN R5, 2i
+ sub         x1,x25,#16
+ ldr         q0,[x25,#80]
+ str         q0,[x1]!,#16
+ ldr         q0,[x25,#96]
+ str         q0,[x1]!,#16
+ movz        w2,#2
+ b           .L7
+
+)"
+    );
+}
+#endif
 
 TEST_SUITE_END();
