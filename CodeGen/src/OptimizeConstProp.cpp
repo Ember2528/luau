@@ -327,11 +327,28 @@ struct ConstPropState
         arrayValueCache.clear();
     }
 
+    void invalidateMutableBufferData()
+    {
+        // LuauVector components are immutable after allocation; preserve LUA_TVECTOR reads across mutable heap/buffer writes.
+        for (size_t i = 0; i < bufferLoadStoreInfo.size();)
+        {
+            if (bufferLoadStoreInfo[i].tag != LUA_TVECTOR)
+            {
+                bufferLoadStoreInfo[i] = bufferLoadStoreInfo.back();
+                bufferLoadStoreInfo.pop_back();
+            }
+            else
+            {
+                i++;
+            }
+        }
+    }
+
     void invalidateHeapBufferData()
     {
         checkBufferLenCache.clear();
 
-        bufferLoadStoreInfo.clear();
+        invalidateMutableBufferData();
     }
 
     void invalidateUserdataData()
@@ -349,7 +366,7 @@ struct ConstPropState
 
         // Buffer length checks are not invalidated since buffer size is immutable
 
-        bufferLoadStoreInfo.clear();
+        invalidateMutableBufferData();
     }
 
     void invalidateUserCall()
@@ -939,7 +956,7 @@ struct ConstPropState
         int offset = function.intOp(OP_B(loadInst));
         uint8_t tag = function.tagOp(OP_C(loadInst));
 
-        if (loadInst.cmd == IrCmd::BUFFER_READF64 && OP_A(loadInst).kind == IrOpKind::Inst)
+        if (loadInst.cmd == IrCmd::BUFFER_READF64 && tag == LUA_TVECTOR && OP_A(loadInst).kind == IrOpKind::Inst)
         {
             IrInst& addrInst = function.instructions[OP_A(loadInst).index];
 
@@ -962,23 +979,29 @@ struct ConstPropState
                 }
             }
 
-            // Forward component reads from a constant vector pointer
-            if (addrInst.cmd == IrCmd::LOAD_POINTER && OP_A(addrInst).kind == IrOpKind::VmReg && function.proto)
+            // Forward component reads from a constant vector pointer (either directly from VmConst or via a VmReg loaded from VmConst)
+            if (addrInst.cmd == IrCmd::LOAD_POINTER && function.proto)
             {
-                if (uint32_t* prevIdx = getPreviousVersionedLoadIndex(IrCmd::LOAD_TVALUE, OP_A(addrInst)))
+                const TValue* tv = nullptr;
+                if (OP_A(addrInst).kind == IrOpKind::VmConst)
                 {
-                    IrInst& tvalueLoad = function.instructions[*prevIdx];
-
-                    if (tvalueLoad.cmd == IrCmd::LOAD_TVALUE && OP_A(tvalueLoad).kind == IrOpKind::VmConst)
+                    tv = &function.proto->k[vmConstOp(OP_A(addrInst))];
+                }
+                else if (OP_A(addrInst).kind == IrOpKind::VmReg)
+                {
+                    if (uint32_t* prevIdx = getPreviousVersionedLoadIndex(IrCmd::LOAD_TVALUE, OP_A(addrInst)))
                     {
-                        TValue* tv = &function.proto->k[vmConstOp(OP_A(tvalueLoad))];
+                        IrInst& tvalueLoad = function.instructions[*prevIdx];
 
-                        if (ttisvector(tv) && offset % 8 == 0 && unsigned(offset) / 8 < LUA_VECTOR_SIZE)
-                        {
-                            substitute(function, loadInst, build.constDouble(vvalue(tv)[offset / 8]));
-                            return;
-                        }
+                        if (tvalueLoad.cmd == IrCmd::LOAD_TVALUE && OP_A(tvalueLoad).kind == IrOpKind::VmConst)
+                            tv = &function.proto->k[vmConstOp(OP_A(tvalueLoad))];
                     }
+                }
+
+                if (tv && ttisvector(tv) && offset % 8 == 0 && unsigned(offset) / 8 < LUA_VECTOR_SIZE)
+                {
+                    substitute(function, loadInst, build.constDouble(vvalue(tv)[offset / 8]));
+                    return;
                 }
             }
         }

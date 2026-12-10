@@ -49,6 +49,11 @@ assert(ecall(function() doDot2(v124, "a") end) == "invalid argument #2 to 'dot' 
 assert(select("#", doDot1(v124, vector.create(5, 6, 7))) == 1)
 assert(select("#", doDot2(v124, vector.create(5, 6, 7))) == 1)
 
+if vector.create(16777217, 0, 0).x == 16777217 then
+    -- Preserve left-to-right reduction when large components cancel.
+    assert(vector.dot(noinline(vector.create(1e20, -1e20, 1)), vector.one) == 1)
+end
+
 -- 'cross' tests and next ones will only test basic results
 assert(vector.cross(vector.create(1, 0, 0), vector.create(0, 1, 0)) == vector.create(0, 0, 1))
 assert(vector.cross(vector.create(0, 1, 0), vector.create(1, 0, 0)) == vector.create(0, 0, -1))
