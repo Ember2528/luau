@@ -1723,6 +1723,7 @@ struct VmEnvironmentInfo
     static constexpr int kUdataTagLimit = 256;
     static constexpr int kUdataTagMaskWords = (kUdataTagLimit + 63) / 64;
     static constexpr uint8_t kUdataFastSlots = 16;
+    static constexpr uint8_t kUdataCapNoMt = 1u << 1;
 
     struct InlineFieldEntry
     {
@@ -1745,6 +1746,7 @@ struct VmEnvironmentInfo
     bool hasXpcall = false;
     bool hasImmutableUdata = false;
     bool allowVmSpecialization = true;
+    bool hasNoMtUdata = false;
     uint8_t udataFastSlot[kUdataTagLimit] = {};
     uint8_t udataCaps[kUdataTagLimit] = {};
     std::vector<InlineFieldEntry> inlineFields;
@@ -1765,6 +1767,8 @@ struct VmEnvironmentInfo
         if (unsigned(utag) < unsigned(kUdataTagLimit) && fastSlot < kUdataFastSlots)
         {
             hasImmutableUdata = true;
+            if ((caps & kUdataCapNoMt) != 0)
+                hasNoMtUdata = true;
             udataFastSlot[utag] = fastSlot;
             udataCaps[utag] = caps;
         }

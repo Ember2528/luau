@@ -180,6 +180,7 @@ inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L, bool allowVmSpe
     );
     static_assert(LUA_UTAG_MASK_WORDS <= VmEnvironmentInfo::kUdataTagMaskWords, "LUA_UTAG_MASK_WORDS exceeds VmEnvironmentInfo::kUdataTagMaskWords");
     static_assert(LUA_UTAG_FAST_SLOTS == VmEnvironmentInfo::kUdataFastSlots, "LUA_UTAG_FAST_SLOTS mismatch");
+    static_assert(VmEnvironmentInfo::kUdataCapNoMt == LUA_UDATA_CAP_NO_MT, "VmEnvironmentInfo NO_MT cap bit mismatch");
     if (!allowVmSpecialization)
     {
         // Keep dynamic immutable-userdata tag/extra loading active so shared modules never bake VM-local fast slots or caps.
@@ -192,6 +193,17 @@ inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L, bool allowVmSpe
     {
         memcpy(envInfo.udataFastSlot, ext->udatafastslot, sizeof(ext->udatafastslot));
         memcpy(envInfo.udataCaps, ext->udatacaps, sizeof(ext->udatacaps));
+        if (envInfo.hasImmutableUdata)
+        {
+            for (int i = 0; i < LUA_UTAG_LIMIT; i++)
+            {
+                if (ext->udatafastslot[i] < LUA_UTAG_FAST_SLOTS && (ext->udatacaps[i] & LUA_UDATA_CAP_NO_MT) != 0)
+                {
+                    envInfo.hasNoMtUdata = true;
+                    break;
+                }
+            }
+        }
         if (ext->inlinefieldcount > 0)
         {
             envInfo.inlineFields.reserve(ext->inlinefieldcount);
