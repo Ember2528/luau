@@ -356,6 +356,8 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_SAFE_ENV:
     case IrCmd::CHECK_YIELDABLE:
     case IrCmd::CHECK_ARRAY_SIZE:
+    case IrCmd::GET_DENSE_VEC:
+    case IrCmd::SET_DENSE_VEC:
     case IrCmd::CHECK_SLOT_MATCH:
     case IrCmd::CHECK_NODE_NO_NEXT:
     case IrCmd::CHECK_NODE_VALUE:
@@ -454,6 +456,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::BUFFER_READF32X4:
         return IrValueKind::Tvalue;
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
         return IrValueKind::None;
     case IrCmd::FALLBACK_NEWCLASS:
     case IrCmd::FALLBACK_NEWCLASSMEMBER:
@@ -2324,6 +2327,7 @@ IrCmdEffect classifyIrCmdEffect(IrCmd cmd)
     case IrCmd::JUMP_FORN_LOOP_COND:
     case IrCmd::JUMP_SLOT_MATCH:
     case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::JUMP_IF_DENSE_VEC:
     case IrCmd::RETURN:
     case IrCmd::ADJUST_STACK_TO_REG:
     case IrCmd::ADJUST_STACK_TO_TOP:
@@ -2362,6 +2366,8 @@ IrCmdEffect classifyIrCmdEffect(IrCmd cmd)
     case IrCmd::SET_UPVALUE:
     case IrCmd::TABLE_SETNUM:
     case IrCmd::CALL_ATOMIC_NOGC_VEC:
+    case IrCmd::GET_DENSE_VEC:
+    case IrCmd::SET_DENSE_VEC:
         return IrCmdEffect::Store;
 
     // C VM helpers that cannot invoke Lua/GC or clobber unrelated VM registers/heap TValues

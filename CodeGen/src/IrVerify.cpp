@@ -1169,6 +1169,14 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
 #else
                 break;
 #endif
+            case IrCmd::GET_DENSE_VEC:
+            case IrCmd::SET_DENSE_VEC:
+            case IrCmd::JUMP_IF_DENSE_VEC:
+#if LUA_VECTOR_DOUBLE == 0
+                return false;
+#else
+                break;
+#endif
             case IrCmd::STORE_DOUBLE_VEC:
 #if LUA_VECTOR_DOUBLE == 1
             {
