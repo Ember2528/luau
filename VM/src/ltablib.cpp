@@ -617,7 +617,7 @@ static int tfind(lua_State* L)
     }
 
     // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
-    if (!iscollectable(L->base + 1) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
+    if ((!iscollectable(L->base + 1) && !ttisfastlud(L->base + 1)) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
     {
         if (int index = luaH_rawfind(t, init, L->base + 1))
             lua_pushinteger(L, index);
