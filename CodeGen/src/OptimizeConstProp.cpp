@@ -43,6 +43,7 @@ struct RegisterInfo
 {
     uint8_t tag = 0xff;
     uint8_t fastSubTag = 0xff;
+    uint8_t fatHandleKind = 0xff;
     uint32_t knownObjectClass = kInvalidInstIdx;
 #if LUA_VECTOR_DOUBLE == 0
     bool zeroWVector = false;
@@ -172,7 +173,10 @@ struct ConstPropState
     void updateTag(IrOp op, uint8_t tag)
     {
         if (RegisterInfo* info = tryGetRegisterInfo(op))
+        {
             info->tag = tag;
+            info->fatHandleKind = 0xff;
+        }
     }
 
     void saveTag(IrOp op, uint8_t tag)
@@ -180,6 +184,7 @@ struct ConstPropState
         if (RegisterInfo* info = tryGetRegisterInfo(op))
         {
             info->fastSubTag = 0xff;
+            info->fatHandleKind = 0xff;
             info->knownObjectClass = kInvalidInstIdx;
             if (info->tag != tag)
             {
@@ -208,6 +213,26 @@ struct ConstPropState
         {
             info->tag = expectedTag;
             info->fastSubTag = subtag;
+            info->fatHandleKind = 0xff;
+        }
+    }
+
+    uint8_t tryGetFatHandleKind(IrOp op)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+            return info->fatHandleKind;
+        return 0xff;
+    }
+
+    void updateFatHandleKind(IrOp op, uint8_t kind)
+    {
+        if (RegisterInfo* info = tryGetRegisterInfo(op))
+        {
+            // Keep tag unknown: ConstProp treats LUA_TUSERDATA as real Udata* (e.g. CHECK_TAG(..., LUA_TUSERDATA) rejects fat handles).
+            info->tag = 0xff;
+            info->fastSubTag = 0xff;
+            info->fatHandleKind = kind;
+            info->knownObjectClass = kInvalidInstIdx;
         }
     }
 
@@ -281,6 +306,7 @@ struct ConstPropState
         {
             reg.tag = 0xff;
             reg.fastSubTag = 0xff;
+            reg.fatHandleKind = 0xff;
             reg.knownObjectClass = kInvalidInstIdx;
 #if LUA_VECTOR_DOUBLE == 0
             reg.zeroWVector = false;
@@ -1854,6 +1880,8 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             state.substituteOrRecordVmRegLoad(inst);
         }
         break;
+    case IrCmd::LOAD_INLINE_INT:
+        break;
     case IrCmd::LOAD_TVALUE:
         if (OP_A(inst).kind == IrOpKind::VmReg)
         {
@@ -1957,10 +1985,11 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT &&
-                    (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA && value != LUA_TOBJECT && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION && value != LUA_TOBJECT)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TLIGHTUSERDATA && value != LUA_TFUNCTION &&
+                    value != LUA_TUSERDATA && value != LUA_TOBJECT)
 #endif
                 {
                     state.killStore(block, inst);
@@ -1994,6 +2023,8 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         }
         break;
     case IrCmd::STORE_EXTRA:
+        if (OP_A(inst).kind == IrOpKind::VmReg)
+            state.invalidateValue(OP_A(inst));
         break;
     case IrCmd::STORE_POINTER:
         if (OP_A(inst).kind == IrOpKind::VmReg)
@@ -2166,7 +2197,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
             )
                 canSplitTvalueStore = true;
-            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TOBJECT && isGCO(tag) && value.kind == IrOpKind::Inst)
+            else if (tag != 0xff && tag != LUA_TFUNCTION && tag != LUA_TUSERDATA && tag != LUA_TOBJECT && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2374,6 +2405,12 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::CHECK_TAG:
     {
+        if (state.tryGetFatHandleKind(OP_A(inst)) != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
         uint8_t b = function.tagOp(OP_B(inst));
         uint8_t tag = state.tryGetTag(OP_A(inst));
 
@@ -2557,11 +2594,95 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             state.useradataTagCache.push_back(index);
         break;
     }
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    {
+        uint8_t utag = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if ((knownTag != 0xff && knownTag != LUA_TUSERDATA) || state.tryGetFatHandleKind(OP_A(inst)) != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TUSERDATA);
+        if (knownFast == utag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TUSERDATA, utag);
+        break;
+    }
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    {
+        uint8_t ltag = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if ((knownTag != 0xff && knownTag != LUA_TLIGHTUSERDATA) || state.tryGetFatHandleKind(OP_A(inst)) != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownFast = state.tryGetFastSubTag(OP_A(inst), LUA_TLIGHTUSERDATA);
+        if (knownFast == ltag)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownFast != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFastSubTag(OP_A(inst), LUA_TLIGHTUSERDATA, ltag);
+        break;
+    }
+    case IrCmd::CHECK_FATHANDLE_KIND:
+    {
+        uint8_t kind = uint8_t(function.intOp(OP_B(inst)));
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        uint8_t knownKind = state.tryGetFatHandleKind(OP_A(inst));
+        if (knownKind == kind)
+        {
+            if (FFlag::DebugLuauAbortingChecks)
+                replace(function, OP_C(inst), build.undef());
+            else
+                kill(function, inst);
+            break;
+        }
+        else if (knownKind != 0xff)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        state.updateFatHandleKind(OP_A(inst), kind);
+        break;
+    }
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     {
         uint8_t slot = uint8_t(function.intOp(OP_B(inst)));
         uint8_t knownTag = state.tryGetTag(OP_A(inst));
-        if (knownTag != 0xff && knownTag != LUA_TOBJECT)
+        if ((knownTag != 0xff && knownTag != LUA_TOBJECT) || state.tryGetFatHandleKind(OP_A(inst)) != 0xff)
         {
             replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
             break;
@@ -2588,7 +2709,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
     case IrCmd::CHECK_OBJECT_CLASS:
     {
         uint8_t knownTag = state.tryGetTag(OP_A(inst));
-        if (knownTag != 0xff && knownTag != LUA_TOBJECT)
+        if ((knownTag != 0xff && knownTag != LUA_TOBJECT) || state.tryGetFatHandleKind(OP_A(inst)) != 0xff)
         {
             replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
             break;
@@ -2606,6 +2727,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             }
 
             info->tag = LUA_TOBJECT;
+            info->fatHandleKind = 0xff;
             info->knownObjectClass = OP_B(inst).kind == IrOpKind::Inst ? OP_B(inst).index : kInvalidInstIdx;
         }
         break;
