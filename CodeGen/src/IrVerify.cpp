@@ -4,6 +4,7 @@
 #include "Luau/IrData.h"
 #include "Luau/IrUtils.h"
 
+#include "EmitCommon.h"
 #include "lobject.h"
 
 #include <vector>
@@ -39,6 +40,12 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
         for (uint32_t index = block.start; index <= block.finish; ++index)
         {
             IrInst& inst = function.instructions[index];
+            if (inst.cmd == IrCmd::SUBSTITUTE)
+            {
+                if (OP_A(inst).kind == IrOpKind::Inst && OP_A(inst).index < numInsts)
+                    safeTValue[index] = safeTValue[OP_A(inst).index];
+                continue;
+            }
             if (isPseudo(inst.cmd))
                 continue;
 

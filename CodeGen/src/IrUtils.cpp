@@ -318,6 +318,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::NUM_TO_FLOAT:
         return IrValueKind::Float;
     case IrCmd::FLOAT_TO_VEC:
+    case IrCmd::BUILD_VEC:
     case IrCmd::TAG_VECTOR:
     case IrCmd::UNTAG_VECTOR:
         return IrValueKind::Tvalue;
@@ -2135,6 +2136,7 @@ bool isInlineVectorProducer(IrCmd cmd)
     case IrCmd::ABS_VEC:
     case IrCmd::SELECT_VEC:
     case IrCmd::FLOAT_TO_VEC:
+    case IrCmd::BUILD_VEC:
     case IrCmd::TAG_VECTOR:
     case IrCmd::BUFFER_READVECTOR:
         return true;
@@ -2151,6 +2153,9 @@ bool isLocallySafeInlineVector(IrFunction& function, const IrInst& inst)
 #if LUA_NANTAG_INLINE_VEC
     if (inst.cmd == IrCmd::ABS_VEC)
         return true;
+
+    if (inst.cmd == IrCmd::BUILD_VEC)
+        return inst.ops.size() > 3 && inst.ops[3].kind == IrOpKind::Constant && isSafeInlineVectorW(float(function.doubleOp(inst.ops[3])));
 
     if (inst.cmd == IrCmd::BUFFER_READVECTOR)
         return inst.ops.size() > 3 && inst.ops[3].kind == IrOpKind::Constant && function.intOp(inst.ops[3]) < 4;
