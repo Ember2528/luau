@@ -7157,6 +7157,859 @@ return coroutine.resume(co, 1)
 #endif
     }
 }
+
+TEST_CASE("DenseDoubleVectorArrays")
+{
+    auto runDenseCase = [](bool useCodegen)
+    {
+        if (useCodegen && !Luau::CodeGen::isSupported())
+            return;
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* src = R"(
+-- 1. Untyped array creation -> generic non-vector vs dense vector
+local u1 = table.create(32)
+assert(#u1 == 0 and u1[1] == nil and u1[32] == nil)
+for _, _ in ipairs(u1) do assert(false) end
+for _, _ in pairs(u1) do assert(false) end
+u1[5] = 42
+u1[6] = "hello"
+assert(#u1 == 6 and u1[5] == 42 and u1[6] == "hello")
+
+local u2 = table.create(32)
+u2[1] = vector.create(1, 2, 3, 4)
+u2[32] = vector.create(5, 6, 7, 8)
+assert(#u2 == 32 and u2[1] == vector.create(1, 2, 3, 4) and u2[2] == nil and u2[32] == vector.create(5, 6, 7, 8))
+
+local u3 = table.create(64)
+u3.foo = 123
+u3[1] = vector.create(9, 8, 7)
+assert(u3.foo == 123 and #u3 == 1 and u3[1] == vector.create(9, 8, 7))
+for i = 1, 5 do
+    local t = {}
+    t.pos = vector.create(i, i + 1, i + 2)
+    t.vel = vector.create(i + 3, i + 4, i + 5)
+    local u = table.create(64)
+    u.pos = vector.create(i + 6, i + 7, i + 8)
+    u.vel = vector.create(i + 9, i + 10, i + 11)
+    assert(t.pos == vector.create(i, i + 1, i + 2) and t.vel == vector.create(i + 3, i + 4, i + 5))
+    assert(u.pos == vector.create(i + 6, i + 7, i + 8) and u.vel == vector.create(i + 9, i + 10, i + 11))
+end
+
+-- 2. Filled dense vector creation, constant GETTABLEN/SETTABLEN, GETTABLE/SETTABLE, ipairs, pairs
+local d = table.create(20, vector.create(1, 2, 3, 4))
+assert(#d == 20)
+d[1] = vector.create(10, 20, 30, 40)
+d[2] = vector.create(11, 21, 31, 41)
+d.label = "dense"
+d[-1] = "neg"
+d.hvec = vector.create(99, 98, 97, 96)
+assert(d[1] == vector.create(10, 20, 30, 40) and d[2] == vector.create(11, 21, 31, 41) and d[20] == vector.create(1, 2, 3, 4))
+assert(d.label == "dense" and d[-1] == "neg" and d.hvec == vector.create(99, 98, 97, 96))
+
+local ipSum = 0
+local ipCount = 0
+for i, v in ipairs(d) do
+    ipCount += 1
+    ipSum += v.x
+end
+assert(ipCount == 20 and ipSum == 10 + 11 + 18 * 1)
+
+-- 3. Holes, #t boundary, ipairs stop, pairs skip
+d[5] = nil
+assert(#d == 20)
+local sh = table.create(8, vector.create(1, 2, 3, 4))
+sh[8] = nil
+assert(#sh == 7)
+for i = 5, 7 do sh[i] = nil end
+assert(#sh == 4)
+local ipHole = 0
+for i, v in ipairs(d) do
+    ipHole += 1
+    assert(i == ipHole)
+end
+assert(ipHole == 4)
+local pairVecCount = 0
+local pairHashCount = 0
+for k, v in pairs(d) do
+    if type(k) == "number" and k >= 1 then
+        pairVecCount += 1
+        assert(type(v) == "vector")
+    else
+        pairHashCount += 1
+    end
+end
+assert(pairVecCount == 19 and pairHashCount == 3)
+d[5] = vector.create(5, 5, 5, 5)
+assert(#d == 20)
+
+local coCnt, coSum = 0, 0
+local co = coroutine.create(function(t)
+    for _, v in ipairs(t) do
+        coCnt += 1
+        coSum += v.x
+    end
+end)
+assert(coroutine.resume(co, d))
+assert(coCnt == 20 and coSum == 10 + 11 + 5 + 17 * 1)
+
+-- 4. Empty table {} promotion & doubling dense growth + table.insert/remove
+local empty = {}
+for i = 1, 25 do
+    empty[i] = vector.create(i, i * 2, i * 3, i * 4)
+end
+assert(#empty == 25 and empty[25] == vector.create(25, 50, 75, 100))
+table.insert(empty, vector.create(26, 52, 78, 104))
+assert(#empty == 26 and empty[26].x == 26)
+local rem = table.remove(empty, 2)
+assert(rem == vector.create(2, 4, 6, 8) and #empty == 25 and empty[2] == vector.create(3, 6, 9, 12))
+
+-- 5. table.clone, table.clear, table.move (dense-dense overlap/non-overlap, dense->untyped, dense->generic), unpack, find, maxn, sort, freeze
+local cloned = table.clone(d)
+assert(#cloned == 20 and cloned[1] == d[1] and cloned.label == "dense" and cloned.hvec == d.hvec)
+cloned[1] = vector.create(0, 0, 0, 0)
+assert(d[1] == vector.create(10, 20, 30, 40))
+
+local dstMove = table.create(16)
+table.move(empty, 1, 10, 1, dstMove)
+assert(#dstMove == 10 and dstMove[10] == empty[10])
+table.move(dstMove, 1, 5, 3, dstMove) -- overlap forward
+assert(dstMove[7] == empty[5])
+table.move(dstMove, 3, 7, 1, dstMove) -- overlap backward
+assert(dstMove[1] == empty[1] and dstMove[5] == empty[5])
+
+local a1, a2, a3, a4 = table.unpack(empty, 1, 4)
+assert(a1 == empty[1] and a4 == empty[4])
+assert(table.find(empty, vector.create(26, 52, 78, 104)) == 25)
+assert(table.find(empty, vector.create(999, 0, 0, 0)) == nil)
+assert(table.find(empty, vector.create(1, 2, 3, 4), 2) == nil)
+assert(table.find(empty, vector.create(1, 2, 3, 4), 50) == nil)
+local eqProxy = setmetatable({}, { __eq = function() return false end })
+assert(table.find(empty, eqProxy) == nil)
+assert(table.maxn(d) == 20)
+
+table.clear(cloned)
+assert(#cloned == 0 and cloned[1] == nil and cloned.label == nil)
+
+local frozen = table.create(8, vector.create(2, 4, 6, 8))
+table.freeze(frozen)
+assert(frozen[1] == vector.create(2, 4, 6, 8))
+local okWrite = pcall(function() frozen[1] = vector.create(0, 0, 0, 0) end)
+local okSort = pcall(function() table.sort(frozen, function() return false end) end)
+assert(not okWrite and not okSort)
+
+-- 6. Metatables on DenseVec: __index on holes, __newindex ONLY on holes
+local mtLog = {}
+local mtab = table.create(8, vector.create(1, 1, 1, 1))
+mtab[4] = nil
+setmetatable(mtab, {
+    __index = function(_, k)
+        return "miss-" .. tostring(k)
+    end,
+    __newindex = function(t, k, v)
+        table.insert(mtLog, tostring(k))
+        rawset(t, k, v)
+    end,
+})
+assert(mtab[1] == vector.create(1, 1, 1, 1) and mtab[4] == "miss-4" and mtab[12] == "miss-12")
+mtab[1] = vector.create(2, 2, 2, 2) -- overwrite non-hole: must NOT fire __newindex
+assert(#mtLog == 0 and mtab[1] == vector.create(2, 2, 2, 2))
+mtab[4] = vector.create(4, 4, 4, 4) -- write hole: MUST fire __newindex
+assert(#mtLog == 1 and mtLog[1] == "4" and mtab[4] == vector.create(4, 4, 4, 4))
+
+-- Readonly table with metamethod skips metacache safely
+local vecMt = table.create(4, vector.create(3, 3, 3, 3))
+vecMt.__index = vecMt
+table.freeze(vecMt)
+local sub = setmetatable({}, vecMt)
+assert(sub[1] == vector.create(3, 3, 3, 3))
+
+-- 7. Demotion on non-vector write + bit-exact hole-sentinel NaN preservation
+local demo = table.create(12, vector.create(3, 4, 5, 6))
+demo.extra = vector.create(7, 8, 9, 10)
+demo[5] = "demoted"
+assert(#demo == 12 and demo[5] == "demoted" and demo[1] == vector.create(3, 4, 5, 6) and demo.extra == vector.create(7, 8, 9, 10))
+table.sort(empty, function(lhs, rhs) return lhs.x > rhs.x end)
+assert(empty[1].x >= empty[2].x)
+
+local buf = buffer.create(8)
+buffer.writeu32(buf, 0, 0x00000001)
+buffer.writeu32(buf, 4, 0xfff80000)
+local holeNan = buffer.readf64(buf, 0)
+local nanVec = vector.create(holeNan, 2, 3, 4)
+local nanArr = table.create(8, vector.create(1, 1, 1, 1))
+nanArr[3] = nanVec
+assert(nanArr[3] ~= nil)
+local readBack = nanArr[3]
+buffer.writef64(buf, 0, readBack.x)
+assert(buffer.readu32(buf, 0) == 0x00000001 and buffer.readu32(buf, 4) == 0xfff80000)
+
+local nanArr2 = table.create(8, nanVec)
+assert(nanArr2[8] ~= nil)
+buffer.writef64(buf, 0, nanArr2[8].x)
+assert(buffer.readu32(buf, 0) == 0x00000001 and buffer.readu32(buf, 4) == 0xfff80000)
+
+-- 7b. GET_DENSE_VEC overwrite-in-place tag/liveness (ra==rb / ra==rc on holes) and SET_DENSE_VEC reload
+local function readAliasSelf(t, i, idx)
+    local a = t
+    a = a[i]
+    local k = i
+    k = t[k]
+    local x = vector.create(1, 2, 3, 4)
+    x = 1e300
+    x = t[idx]
+    local y = t[2]
+    y = 2e300
+    y = t[2]
+    t[3] = vector.create(7, 8, 9, 10)
+    local z = t[3]
+    return a, k, x, y, z
+end
+local fillTbl = table.create(4, vector.create(5, 6, 7, 8))
+local a1, k1, x1, y1, z1 = readAliasSelf(fillTbl, 1, 2)
+assert(a1 == vector.create(5, 6, 7, 8) and k1 == a1 and x1 == a1 and y1 == a1 and z1 == vector.create(7, 8, 9, 10))
+local holeTbl = table.create(4, vector.create(1, 2, 3, 4))
+holeTbl[1] = nil
+local a2, k2, x2, y2, z2 = readAliasSelf(holeTbl, 1, 1)
+assert(a2 == nil and k2 == nil and x2 == nil and y2 == vector.create(1, 2, 3, 4) and z2 == vector.create(7, 8, 9, 10))
+
+return d, u2
+)";
+
+        loadNanTagScript(L, "=DenseVecTest", src, useCodegen);
+
+        int status = lua_pcall(L, 0, 2, 0);
+        if (status != 0)
+            FAIL_CHECK(std::string(lua_tostring(L, -1)));
+        REQUIRE(status == 0);
+
+        // 8. C API inspection & mutation on dense arrays (lua_rawgeti, lua_rawget, lua_rawseti, lua_rawset, lua_rawiter)
+        REQUIRE(lua_istable(L, -2));
+        REQUIRE(lua_istable(L, -1));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 2)));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 1)));
+
+        int niter = 0;
+        int iterCount = 0;
+        while ((niter = lua_rawiter(L, -2, niter)) != -1)
+        {
+            iterCount++;
+            lua_pop(L, 2);
+        }
+        CHECK_EQ(iterCount, 23); // 20 dense + label + -1 + hvec
+
+        lua_rawgeti(L, -2, 1);
+        CHECK_EQ(lua_type(L, -1), LUA_TVECTOR);
+        lua_pop(L, 1);
+
+        lua_pushnumber(L, 2);
+        lua_rawget(L, -3);
+        CHECK_EQ(lua_type(L, -1), LUA_TVECTOR);
+        lua_pop(L, 1);
+
+        lua_pushvector3(L, 12, 13, 14);
+        lua_rawseti(L, -3, 3);
+        CHECK(luai_isdensevecarray(hvalue(L->top - 2)));
+
+        lua_pushnumber(L, 4);
+        lua_pushstring(L, "c_demote");
+        lua_rawset(L, -4);
+        CHECK(!luai_isdensevecarray(hvalue(L->top - 2)));
+
+        auto pushUntyped64 = [L]()
+        {
+            lua_getglobal(L, "table");
+            lua_getfield(L, -1, "create");
+            lua_pushinteger(L, 64);
+            lua_call(L, 1, 1);
+            lua_remove(L, -2);
+            REQUIRE(luai_isuntypedarray(hvalue(L->top - 1)));
+        };
+        pushUntyped64();
+        lua_pushinteger(L, 42);
+        lua_rawsetfield(L, -2, "field");
+        CHECK(!luai_isuntypedarray(hvalue(L->top - 1)));
+        CHECK_EQ(hvalue(L->top - 1)->sizearray, 64);
+        lua_pop(L, 1);
+
+        pushUntyped64();
+        lua_pushinteger(L, 77);
+        lua_rawsetptagged(L, -2, reinterpret_cast<void*>(0x1234), 3);
+        CHECK(!luai_isuntypedarray(hvalue(L->top - 1)));
+        CHECK_EQ(hvalue(L->top - 1)->sizearray, 64);
+        lua_pop(L, 1);
+
+        pushUntyped64();
+        luaH_resizehash(L, hvalue(L->top - 1), 8);
+        CHECK(!luai_isuntypedarray(hvalue(L->top - 1)));
+        CHECK_EQ(hvalue(L->top - 1)->sizearray, 64);
+        lua_pushvector3(L, 1, 2, 3);
+        lua_rawseti(L, -2, 64);
+        lua_pop(L, 1);
+
+        luaC_validate(L);
+    };
+
+    runDenseCase(false);
+    runDenseCase(true);
+
+    // 9. Exhaustive OOM injection across dense creation, untyped promotion, dense grow, and dense->TableLanes demotion
+    const char* oomSrc = R"(
+local a = table.create(64)
+a[1] = vector.create(1, 2, 3, 4)
+local b = table.create(64, vector.create(2, 3, 4, 5))
+b.extra = vector.create(9, 8, 7, 6)
+b[65] = vector.create(3, 4, 5, 6)
+local c = {}
+for i = 1, 20 do c[i] = vector.create(i, 0, 0, 0) end
+b[1] = "demote"
+c[2] = "demote"
+local d = table.clone(a)
+return d[1].x
+)";
+    std::string oomBc = compileNanTagScript(oomSrc, /*optimizationLevel=*/1);
+
+    for (int k = 1;; ++k)
+    {
+        OomAllocState st;
+        {
+            LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+            lua_State* L = state.get();
+            loadNanTagBytecode(L, "=DenseOom", oomBc, /*enableCodegen=*/false);
+            st.failAt = k;
+            st.active = true;
+            int status = lua_pcall(L, 0, 1, 0);
+            st.active = false;
+            luaC_validate(L);
+            if (!st.triggered)
+                CHECK_EQ(status, 0);
+        }
+        CHECK_EQ(st.liveBytes, 0u);
+        if (!st.triggered)
+            break;
+    }
+
+    // 10. Fresh-thread (stacklanes == nullptr) OOM in dense LOP_GETTABLE / LOP_GETTABLEN / LOP_FORGLOOP
+    for (const char* denseOpSrc : {
+             "local t = dense; armOom(); local v = t[1]; return v",
+             "local t, i = dense, 2; armOom(); local v = t[i]; return v",
+             "local t = dense; armOom(); local s = 0; for _, v in ipairs(t) do s += v.x end; return s",
+         })
+    {
+        OomAllocState st;
+        {
+            LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+            lua_State* L = state.get();
+            REQUIRE(L != nullptr);
+
+            lua_State* co = lua_newthread(L);
+            loadNanTagScript(co, "=DenseSetup", "dense = table.create(4, vector.create(1, 2, 3, 4))", /*enableCodegen=*/false);
+            REQUIRE(lua_pcall(co, 0, 0, 0) == 0);
+            lua_pop(L, 1); // pop co thread
+            REQUIRE((L->stacklanes == nullptr));
+            REQUIRE(L->global->hasdoublevectors == 1);
+
+            lua_pushlightuserdata(L, &st);
+            lua_pushcclosure(
+                L,
+                [](lua_State* C) -> int
+                {
+                    OomAllocState* s = static_cast<OomAllocState*>(lua_touserdata(C, lua_upvalueindex(1)));
+                    s->allocCalls = 0;
+                    s->failAt = 1;
+                    s->triggered = false;
+                    s->active = true;
+                    return 0;
+                },
+                "armOom",
+                1
+            );
+            lua_setglobal(L, "armOom");
+
+            std::string bc = compileNanTagScript(denseOpSrc, /*optimizationLevel=*/1);
+            loadNanTagBytecode(L, "=DenseReadOom", bc, /*enableCodegen=*/false);
+            int status = lua_pcall(L, 0, 1, 0);
+            st.active = false;
+            if (status != LUA_OK)
+                lua_pop(L, 1);
+            CHECK_EQ(status, LUA_ERRMEM);
+            CHECK(st.triggered);
+            CHECK((L->stacklanes == nullptr));
+            luaC_validate(L);
+        }
+        CHECK_EQ(st.liveBytes, 0u);
+    }
+
+    // 11. Native GET_DENSE_VEC cold EnsureStackLanes OOM must refresh L->ci->savedpc
+    if (Luau::CodeGen::isSupported())
+    {
+        struct DenseSavedPcCtx
+        {
+            OomAllocState* st = nullptr;
+            int line = -1;
+            bool wasNative = false;
+        };
+
+        const char* denseCodegenSrc = "return function(dense, arm)\n"
+                                      "    arm()\n"
+                                      "    local a = 1\n"
+                                      "    local b = a + 1\n"
+                                      "    local v = dense[1]\n"
+                                      "    return v\n"
+                                      "end\n";
+        std::string bc = compileNanTagScript(denseCodegenSrc, /*optimizationLevel=*/2, /*vectorConstFolder=*/true);
+
+        OomAllocState st;
+        {
+            LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+            lua_State* L = state.get();
+            REQUIRE(L != nullptr);
+
+            luaL_sandbox(L);
+            luaL_sandboxthread(L);
+            loadNanTagScript(L, "=DenseSavedPcSetup", "return table.create(4, vector.create(1, 2, 3, 4))", /*enableCodegen=*/false);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // L[1] = dense
+
+            loadNanTagBytecode(L, "=DenseSavedPcOom", bc, /*enableCodegen=*/true);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // L[2] = fn
+
+            lua_State* co = lua_newthread(L); // L[3] = co
+            REQUIRE((co->stacklanes == nullptr));
+
+            DenseSavedPcCtx errCtx{&st, -1, false};
+            lua_pushlightuserdata(co, &errCtx);
+            lua_pushcclosure(
+                co,
+                [](lua_State* L1) -> int
+                {
+                    DenseSavedPcCtx* ctx = static_cast<DenseSavedPcCtx*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                    ctx->st->active = false;
+                    ctx->wasNative = (L1->ci[-1].flags & LUA_CALLINFO_NATIVE) != 0;
+                    lua_Debug ar = {};
+                    if (lua_getinfo(L1, 1, "l", &ar))
+                        ctx->line = ar.currentline;
+                    return 1;
+                },
+                "denseOomErrHandler",
+                1
+            ); // co[1] = errfunc
+
+            lua_pushvalue(L, 2);
+            lua_xmove(L, co, 1); // co[2] = fn
+            lua_pushvalue(L, 1);
+            lua_xmove(L, co, 1); // co[3] = dense
+
+            lua_pushlightuserdata(co, &st);
+            lua_pushcclosure(
+                co,
+                [](lua_State* L1) -> int
+                {
+                    OomAllocState* oom = static_cast<OomAllocState*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                    oom->allocCalls = 0;
+                    oom->failAt = 1;
+                    oom->triggered = false;
+                    oom->active = true;
+                    return 0;
+                },
+                "armDenseOom",
+                1
+            ); // co[4] = arm
+
+            REQUIRE((co->stacklanes == nullptr));
+            int status = lua_pcall(co, 2, 1, 1);
+            st.active = false;
+            CHECK_EQ(status, LUA_ERRMEM);
+            CHECK(st.triggered);
+            CHECK(errCtx.wasNative);
+            CHECK_EQ(errCtx.line, 5);
+            CHECK((co->stacklanes == nullptr));
+            lua_pop(L, 3); // pop co, fn, dense
+            luaC_validate(L);
+        }
+        CHECK_EQ(st.liveBytes, 0u);
+    }
+
+    // 12. lua_unref must demote a dense double-vector registry before luaH_getnum
+    {
+        LuauStatePtr state = makeTestState(/*openLibs=*/false);
+        lua_State* L = state.get();
+        REQUIRE(L != nullptr);
+
+        lua_createtable(L, 0, 0);
+        lua_pushvector3(L, 1.0, 2.0, 3.0);
+        lua_rawseti(L, -2, 1);
+        lua_pushvector3(L, 4.0, 5.0, 6.0);
+        lua_rawseti(L, -2, 2);
+        LuaTable* reg = hvalue(L->top - 1);
+        REQUIRE(luai_isdensevecarray(reg));
+        lua_replace(L, LUA_REGISTRYINDEX);
+
+        lua_unref(L, 1);
+        CHECK(!luai_isdensevecarray(reg));
+
+        lua_rawgeti(L, LUA_REGISTRYINDEX, 2);
+        const LUA_VECTOR_TYPE* v = lua_tovector(L, -1);
+        REQUIRE(v != nullptr);
+        CHECK_EQ(v[0], doctest::Approx(4.0));
+        CHECK_EQ(v[1], doctest::Approx(5.0));
+        CHECK_EQ(v[2], doctest::Approx(6.0));
+        lua_pop(L, 1);
+
+        lua_pushinteger(L, 99);
+        int reused = lua_ref(L, -1);
+        lua_pop(L, 1);
+        CHECK_EQ(reused, 1);
+        lua_getref(L, reused);
+        CHECK_EQ(lua_tointeger(L, -1), 99);
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 13. SingleStep debugstep latch into dense FORGLOOP (ipairs and pairs)
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+
+        int stepCount = 0;
+        lua_callbacks(L)->userdata = &stepCount;
+        lua_callbacks(L)->debugstep = [](lua_State* cbL, lua_Debug*)
+        {
+            int* count = static_cast<int*>(lua_callbacks(cbL)->userdata);
+            (*count)++;
+            if (*count == 2)
+            {
+                lua_checkstack(cbL, 4);
+                lua_createtable(cbL, 0, 0);
+                lua_pushvector3(cbL, 1.0, 2.0, 3.0);
+                lua_rawseti(cbL, -2, 1);
+                lua_pushvector3(cbL, 10.0, 20.0, 30.0);
+                lua_rawseti(cbL, -2, 2);
+                lua_pushvector3(cbL, 100.0, 200.0, 300.0);
+                lua_rawseti(cbL, -2, 3);
+                lua_setglobal(cbL, "denseArr");
+            }
+        };
+        lua_singlestep(L, 1);
+
+        loadNanTagScript(
+            L,
+            "=DenseSingleStepForgloop",
+            "local a = 1 + 2\n"
+            "local b = a + 3\n"
+            "local sx, sy, sz = 0, 0, 0\n"
+            "for i, v in ipairs(_G.denseArr) do\n"
+            "    sx += v.x * i\n"
+            "    sy += v.y\n"
+            "    sz += v.z\n"
+            "end\n"
+            "local px = 0\n"
+            "for _, v in pairs(_G.denseArr) do\n"
+            "    px += v.x\n"
+            "end\n"
+            "return a + b, sx, sy, sz, px\n",
+            /*enableCodegen=*/false,
+            /*optLevel=*/2,
+            /*nativeRun=*/false,
+            /*constFolder=*/false
+        );
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 5, 0) == 0);
+        CHECK(stepCount > 2);
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        CHECK_EQ(lua_tonumber(L, -5), doctest::Approx(9.0));
+        CHECK_EQ(lua_tonumber(L, -4), doctest::Approx(321.0));
+        CHECK_EQ(lua_tonumber(L, -3), doctest::Approx(222.0));
+        CHECK_EQ(lua_tonumber(L, -2), doctest::Approx(333.0));
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(111.0));
+        lua_pop(L, 5);
+
+        lua_getglobal(L, "denseArr");
+        REQUIRE(lua_istable(L, -1));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 1)));
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 14. VM_CHECK_GC(L) GC-interrupt (gc >= 0) latch inside LOP_FORGLOOP promoting untyped table.create(16) to dense array
+    {
+        struct DenseGcLatchCtx
+        {
+            int negHits = 0;
+            int gcHits = 0;
+            bool promoted = false;
+        };
+
+        const char* src = "gcDenseArr = table.create(16)\n"
+                          "local isx, isy, isz = 0, 0, 0\n"
+                          "local px = 0\n"
+                          "armGc()\n"
+                          "for i, v in ipairs(gcDenseArr) do\n"
+                          "    isx += v.x * i\n"
+                          "    isy += v.y\n"
+                          "    isz += v.z\n"
+                          "end\n"
+                          "for _, v in pairs(gcDenseArr) do\n"
+                          "    px += v.x\n"
+                          "end\n"
+                          "return isx, isy, isz, px\n";
+        std::string bc = compileNanTagScript(src, /*optimizationLevel=*/2, /*vectorConstFolder=*/false);
+
+        int expectedNeg = 0;
+        {
+            LuauStatePtr state = makeTestState();
+            lua_State* L = state.get();
+            luaL_sandbox(L);
+            luaL_sandboxthread(L);
+            lua_pushcfunction(
+                L,
+                [](lua_State* cL) -> int
+                {
+                    lua_getglobal(cL, "gcDenseArr");
+                    lua_pushvector3(cL, 1.0, 2.0, 3.0);
+                    lua_rawseti(cL, -2, 1);
+                    lua_pushvector3(cL, 10.0, 20.0, 30.0);
+                    lua_rawseti(cL, -2, 2);
+                    lua_pushvector3(cL, 100.0, 200.0, 300.0);
+                    lua_rawseti(cL, -2, 3);
+                    lua_pop(cL, 1);
+                    return 0;
+                },
+                "armGc"
+            );
+            lua_setglobal(L, "armGc");
+            loadNanTagBytecode(L, "=DenseGcPopulatedBaseline", bc, /*enableCodegen=*/false);
+            lua_callbacks(L)->userdata = &expectedNeg;
+            lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+            {
+                if (gc < 0)
+                    (*static_cast<int*>(lua_callbacks(cbL)->userdata))++;
+            };
+            REQUIRE(lua_pcall(L, 0, 4, 0) == 0);
+            CHECK_EQ(lua_tonumber(L, -4), doctest::Approx(321.0));
+            lua_pop(L, 4);
+            luaC_validate(L);
+        }
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        luaL_sandbox(L);
+        luaL_sandboxthread(L);
+        lua_pushcfunction(
+            L,
+            [](lua_State* cL) -> int
+            {
+                cL->global->GCthreshold = cL->global->totalbytes;
+                return 0;
+            },
+            "armGc"
+        );
+        lua_setglobal(L, "armGc");
+        loadNanTagBytecode(L, "=DenseGcLatchForgloop", bc, /*enableCodegen=*/false);
+
+        DenseGcLatchCtx ctx;
+        lua_callbacks(L)->userdata = &ctx;
+        lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+        {
+            DenseGcLatchCtx* c = static_cast<DenseGcLatchCtx*>(lua_callbacks(cbL)->userdata);
+            if (gc < 0)
+            {
+                c->negHits++;
+                return;
+            }
+            c->gcHits++;
+            if (!c->promoted)
+            {
+                c->promoted = true;
+                lua_checkstack(cbL, 4);
+                lua_getglobal(cbL, "gcDenseArr");
+                lua_pushvector3(cbL, 1.0, 2.0, 3.0);
+                lua_rawseti(cbL, -2, 1);
+                lua_pushvector3(cbL, 10.0, 20.0, 30.0);
+                lua_rawseti(cbL, -2, 2);
+                lua_pushvector3(cbL, 100.0, 200.0, 300.0);
+                lua_rawseti(cbL, -2, 3);
+                lua_pop(cbL, 1);
+            }
+        };
+
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 4, 0) == 0);
+        CHECK(ctx.promoted);
+        CHECK(ctx.gcHits >= 1);
+        CHECK_EQ(ctx.negHits, expectedNeg);
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        CHECK_EQ(lua_tonumber(L, -4), doctest::Approx(321.0));
+        CHECK_EQ(lua_tonumber(L, -3), doctest::Approx(222.0));
+        CHECK_EQ(lua_tonumber(L, -2), doctest::Approx(333.0));
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(111.0));
+        lua_pop(L, 4);
+
+        lua_getglobal(L, "gcDenseArr");
+        REQUIRE(lua_istable(L, -1));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 1)));
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+}
+
+TEST_CASE("DenseDoubleVectorHardening")
+{
+    auto runReturn = [](lua_State* L, const char* name, const char* src, int nresults = 1)
+    {
+        Luau::CompileOptions opts;
+        opts.optimizationLevel = 2;
+        opts.vectorPrecision = LUA_VECTOR_DOUBLE;
+        std::string bc = Luau::compile(src, opts);
+        REQUIRE(luau_load(L, name, bc.data(), bc.size(), 0) == 0);
+        if (codegen && Luau::CodeGen::isSupported())
+        {
+            if (L->global->ecb.context == nullptr)
+                Luau::CodeGen::create(L);
+            Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::CompilationResult cr = Luau::CodeGen::compile(L, -1, nativeOptions);
+            CHECK(cr.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+            CHECK(!cr.hasErrors());
+        }
+        int status = lua_pcall(L, 0, nresults, 0);
+        std::string err = status != 0 && lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+        REQUIRE_MESSAGE(status == 0, err);
+    };
+
+    // 1. table.sort with n <= 1 or invalid comparator does not demote densevec arrays.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* sortSrc = R"(
+local empty = table.create(16, vector.zero)
+table.clear(empty)
+table.sort(empty)
+
+local one = table.create(16)
+one[1] = vector.create(1, 2, 3)
+table.sort(one)
+table.sort(one, function(a, b) return a.x < b.x end)
+
+local multi = table.create(16, vector.create(1, 2, 3))
+local ok = pcall(table.sort, multi, 123)
+assert(not ok)
+return empty, one, multi
+)";
+        runReturn(L, "=DenseSortNoDemote", sortSrc, 3);
+        CHECK(luai_isdensevecarray(hvalue(L->top - 3)));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 2)));
+        CHECK(luai_isdensevecarray(hvalue(L->top - 1)));
+        lua_pop(L, 3);
+        luaC_validate(L);
+    }
+
+    // 2. Densevec tables with unrelated string/non-positive hash keys promote and grow without demoting,
+    //    and table.clear releases hash-side TableLanes while keeping densevec backing.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* hashGrowSrc = R"(
+local function newEmpty()
+    return {}
+end
+local pts = newEmpty()
+for i = 1, 2 do
+    pts[i] = vector.create(i, i * 2, i * 3)
+end
+pts.tag = "mesh"
+pts[0] = vector.create(9, 8, 7)
+pts.meta = vector.create(4, 5, 6)
+for i = 3, 100 do
+    pts[i] = vector.create(i, i * 2, i * 3)
+end
+assert(#pts == 100)
+assert(pts.tag == "mesh")
+assert(pts[0] == vector.create(9, 8, 7))
+assert(pts.meta == vector.create(4, 5, 6))
+for i = 1, 100 do
+    assert(pts[i] == vector.create(i, i * 2, i * 3))
+end
+
+local pts2 = { tag = "prehashed" }
+for i = 1, 100 do
+    pts2[i] = vector.create(i, i + 1, i + 2)
+end
+assert(#pts2 == 100 and pts2.tag == "prehashed" and pts2[100] == vector.create(100, 101, 102))
+
+-- Ensure positive integer key already in hash prevents densevec promotion
+local sparse = {}
+sparse[100] = 1
+sparse[1] = vector.create(1, 2, 3)
+assert(sparse[100] == 1 and sparse[1] == vector.create(1, 2, 3))
+return pts, pts2, sparse
+)";
+        runReturn(L, "=DenseGrowWithHashKeys", hashGrowSrc, 3);
+        LuaTable* pts = hvalue(L->top - 3);
+        LuaTable* pts2 = hvalue(L->top - 2);
+        LuaTable* sparse = hvalue(L->top - 1);
+        CHECK(luai_isdensevecarray(pts));
+        CHECK((pts->marked & MARK_VEC_TABLE_LANES) != 0);
+        CHECK(luaV_tablelanebytes(L->global, pts) > 0);
+        CHECK(luai_isdensevecarray(pts2));
+        CHECK(!luai_isdensevecarray(sparse));
+
+        lua_cleartable(L, -3);
+        CHECK(luai_isdensevecarray(pts));
+        CHECK_EQ((pts->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK_EQ(luaV_tablelanebytes(L->global, pts), 0u);
+        lua_pop(L, 3);
+        luaC_validate(L);
+    }
+
+    // 3. table.move(denseSrc, ...) onto untyped table.create(N) / table.create(M < N) / dense with hash keys
+    //    takes the direct dense fast path with zero TableLanes allocation.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* moveSrc = R"(
+local src = table.create(64)
+for i = 1, 64 do
+    src[i] = vector.create(i, i + 0.5, i * 2)
+end
+
+local dstExact = table.create(64)
+table.move(src, 1, 64, 1, dstExact)
+
+local dstGrow = table.create(24)
+table.move(src, 1, 64, 1, dstGrow)
+
+local dstHash = table.create(16, vector.zero)
+dstHash.label = "keep"
+table.move(src, 1, 64, 1, dstHash)
+
+for i = 1, 64 do
+    local expected = vector.create(i, i + 0.5, i * 2)
+    assert(dstExact[i] == expected)
+    assert(dstGrow[i] == expected)
+    assert(dstHash[i] == expected)
+end
+assert(#dstExact == 64 and #dstGrow == 64 and #dstHash == 64 and dstHash.label == "keep")
+return dstExact, dstGrow, dstHash
+)";
+        runReturn(L, "=DenseMoveUntypedAndHash", moveSrc, 3);
+        LuaTable* dstExact = hvalue(L->top - 3);
+        LuaTable* dstGrow = hvalue(L->top - 2);
+        LuaTable* dstHash = hvalue(L->top - 1);
+        CHECK(luai_isdensevecarray(dstExact));
+        CHECK_EQ((dstExact->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK(luai_isdensevecarray(dstGrow));
+        CHECK_EQ((dstGrow->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK(luai_isdensevecarray(dstHash));
+        CHECK_EQ((dstHash->marked & MARK_VEC_TABLE_LANES), 0u);
+        lua_pop(L, 3);
+        luaC_validate(L);
+    }
+}
 #endif
 
 TEST_CASE("NaNTagTrailingNextWidths")

@@ -2664,6 +2664,70 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesTagReuseAndBarrierInst")
     }
     options.includeRegSpills = prevSpills;
 }
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "DenseDoubleVectorLoweringAndLimitRegs")
+{
+    auto emitDenseOps = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp fb = b.fallbackBlock(0);
+        IrOp next = b.block(IrBlockKind::Internal);
+        IrOp exitBlk = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp idx = b.inst(IrCmd::LOAD_INT, b.vmReg(1));
+        IrOp d1 = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(5));
+        IrOp d2 = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(6));
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, idx, b.vmReg(2), fb);
+        b.inst(IrCmd::SET_DENSE_VEC, tbl, b.constInt(3), b.vmReg(2), fb);
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, b.constInt(200), b.vmReg(3), fb);
+        b.inst(IrCmd::SET_DENSE_VEC, tbl, b.constInt(5000), b.vmReg(3), fb);
+        b.inst(IrCmd::GET_DENSE_VEC, tbl, b.constInt(100000000), b.vmReg(4), fb);
+        b.inst(IrCmd::SET_DENSE_VEC, tbl, idx, b.vmReg(3), fb);
+        b.inst(IrCmd::JUMP_IF_DENSE_VEC, tbl, next, exitBlk);
+
+        b.beginBlock(next);
+        IrOp dsum = b.inst(IrCmd::ADD_NUM, d1, d2);
+        b.inst(IrCmd::STORE_DOUBLE, b.vmReg(5), dsum);
+        b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(1));
+
+        b.beginBlock(exitBlk);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+
+        b.beginBlock(fb);
+        b.inst(IrCmd::SET_SAVEDPC, b.constUint(1));
+        b.inst(IrCmd::GET_TABLE, b.vmReg(2), b.vmReg(0), b.vmReg(1));
+        b.inst(IrCmd::JUMP, exitBlk);
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitDenseOps);
+            INFO(asmOut);
+            CHECK(!asmOut.empty());
+            if (target == AssemblyOptions::A64)
+            {
+                CHECK(asmOut.find("tst") != std::string::npos);
+                CHECK(asmOut.find("tbz") == std::string::npos);
+                CHECK(asmOut.find("tbnz") == std::string::npos);
+                CHECK(asmOut.find("movz") != std::string::npos);
+                CHECK(asmOut.find("movk") != std::string::npos);
+            }
+            else
+            {
+                CHECK(asmOut.find("vzeroupper") == std::string::npos);
+                CHECK(asmOut.find("ymm") == std::string::npos);
+                CHECK(asmOut.find("vmovupd") != std::string::npos);
+                CHECK(asmOut.find("FFF8000000000001h") != std::string::npos);
+            }
+        }
+    }
+}
 #endif
 
 TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagStoreTagNilInvalidatesTrackedValueAndAtomicVecClamp")
@@ -2883,6 +2947,24 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesVerifyAtomicVecAndStackNo
         updateUseCounts(b.function);
         CHECK_FALSE(verifyTValueSafety(b.function, {0}));
     }
+}
+#endif
+
+#if LUA_VECTOR_DOUBLE == 0
+TEST_CASE_FIXTURE(IrAssemblyFixture, "DenseDoubleVecIrRejectedOnFloatBuild")
+{
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp dst = b.block(IrBlockKind::Internal);
+            b.beginBlock(entry);
+            IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            b.inst(IrCmd::JUMP_IF_DENSE_VEC, tbl, dst, dst);
+            b.beginBlock(dst);
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
 }
 #endif
 
