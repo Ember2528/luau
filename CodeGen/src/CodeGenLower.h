@@ -165,18 +165,42 @@ void optimizeInlineVectorTags(IrFunction& function);
 #endif
 void fuseBooleanTagStores(IrFunction& function);
 void optimizeTagTruthiness(IrFunction& function);
+void optimizeFastUdataOps(IrFunction& function);
+void finalizeSubstitutions(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 
 inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L, bool allowVmSpecialization = true)
 {
     VmEnvironmentInfo envInfo;
+    envInfo.allowVmSpecialization = allowVmSpecialization;
     envInfo.hasPcall = L->global->builtinPcall != nullptr;
     envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    static_assert(
+        LUA_UTAG_LIMIT > 0 && LUA_UTAG_LIMIT <= VmEnvironmentInfo::kUdataTagLimit, "LUA_UTAG_LIMIT exceeds VmEnvironmentInfo::kUdataTagLimit"
+    );
+    static_assert(LUA_UTAG_MASK_WORDS <= VmEnvironmentInfo::kUdataTagMaskWords, "LUA_UTAG_MASK_WORDS exceeds VmEnvironmentInfo::kUdataTagMaskWords");
+    static_assert(LUA_UTAG_FAST_SLOTS == VmEnvironmentInfo::kUdataFastSlots, "LUA_UTAG_FAST_SLOTS mismatch");
     if (!allowVmSpecialization)
+    {
+        // Keep dynamic immutable-userdata tag/extra loading active so shared modules never bake VM-local fast slots or caps.
+        envInfo.hasImmutableUdata = true;
         return envInfo;
+    }
 
+    envInfo.hasImmutableUdata = L->global->hasimmutableudata;
     if (LuauExtState* ext = L->global->ext)
     {
+        memcpy(envInfo.udataFastSlot, ext->udatafastslot, sizeof(ext->udatafastslot));
+        memcpy(envInfo.udataCaps, ext->udatacaps, sizeof(ext->udatacaps));
+        if (ext->inlinefieldcount > 0)
+        {
+            envInfo.inlineFields.reserve(ext->inlinefieldcount);
+            for (uint8_t i = 0; i < ext->inlinefieldcount; i++)
+            {
+                const LuauInlineFieldDesc& d = ext->inlinefields[i];
+                envInfo.inlineFields.push_back({d.name, d.kind, d.tagorkind, d.fieldtype, d.offsetorbit, d.bitwidth});
+            }
+        }
         if (FFlag::DebugLuauUserDefinedClassesRuntime)
         {
             for (uint8_t slot = 0; slot < LUA_OBJECT_FAST_SLOTS; slot++)
@@ -196,6 +220,46 @@ inline VmEnvironmentInfo populateVmEnvironmentInfo(lua_State* L, bool allowVmSpe
         }
     }
     return envInfo;
+}
+
+struct VmSpecializationLocks
+{
+    std::vector<IrFunction::UsedInlineFieldKey> inlineFields;
+    uint64_t bakedUdataTags[VmEnvironmentInfo::kUdataTagMaskWords] = {};
+    bool bakedGenericNonImmUdataStore = false;
+};
+
+inline void recordVmSpecializationLocks(VmSpecializationLocks& dst, const IrFunction& fn)
+{
+    dst.inlineFields.insert(dst.inlineFields.end(), fn.usedInlineFields.begin(), fn.usedInlineFields.end());
+    for (int i = 0; i < VmEnvironmentInfo::kUdataTagMaskWords; i++)
+        dst.bakedUdataTags[i] |= fn.bakedUdataTags[i];
+    dst.bakedGenericNonImmUdataStore |= fn.bakedGenericNonImmUdataStore;
+}
+
+inline void commitVmSpecializationLocks(lua_State* L, const VmSpecializationLocks& locks) noexcept
+{
+    global_State* g = L->global;
+    if (locks.bakedGenericNonImmUdataStore)
+        g->udatagenericstorelocked = true;
+    for (int i = 0; i < LUA_UTAG_MASK_WORDS; i++)
+        g->udatastaticbaked[i] |= locks.bakedUdataTags[i];
+
+    if (!locks.inlineFields.empty())
+    {
+        if (LuauExtState* ext = g->ext)
+        {
+            for (const IrFunction::UsedInlineFieldKey& key : locks.inlineFields)
+            {
+                for (uint8_t i = 0; i < ext->inlinefieldcount; i++)
+                {
+                    LuauInlineFieldDesc& desc = ext->inlinefields[i];
+                    if (desc.kind == key.kind && desc.tagorkind == key.tagOrKind && desc.name == key.namePtr)
+                        desc.locked = 1;
+                }
+            }
+        }
+    }
 }
 
 template<typename AssemblyBuilder, typename IrLowering>
@@ -530,6 +594,7 @@ inline bool lowerFunction(
     computeCfgInfo(ir.function);
 
     fuseBooleanTagStores(ir.function);
+    optimizeFastUdataOps(ir.function);
 
     constPropInBlockChains(ir);
 

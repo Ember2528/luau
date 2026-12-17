@@ -73,6 +73,9 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_OBJECT_CLASS:
     case IrCmd::CHECK_CMP_NUM:
@@ -142,6 +145,45 @@ inline bool hasSideEffects(IrCmd cmd)
     // Instructions that don't produce a result most likely have other side-effects to make them useful
     // Right now, a full switch would mirror the 'hasResult' function, so we use this simple condition
     return !hasResult(cmd);
+}
+
+// Fail-closed effect classification for IR commands.
+// Any unrecognized command defaults to CallOrClobber so optimization and verification passes fail closed.
+enum class IrCmdEffect : uint8_t
+{
+    Pure,          // Pseudo, loads, address calculations, arithmetic, conversions, pure cmps, libm, buffer reads
+    Check,         // Read-only guard checks that may exit/branch (excludes CHECK_GC)
+    JumpOrMeta,    // Branches, returns, GC write barriers, savedpc/counters/capture/close_upvals/stack adjust
+    PayloadWrite,  // Raw payload writes (BUFFER_WRITE*, CALL_ATOMIC_NOGC_BOXED) that do not modify TValue tags or invoke Lua/GC
+    Store,         // Direct TValue/slot stores (STORE_*, SET_UPVALUE, TABLE_SETNUM, CALL_ATOMIC_NOGC_VEC)
+    VmHelperNoLua, // C VM helpers that cannot invoke Lua/GC or clobber unrelated VM registers or heap TValues
+    CallOrClobber, // Calls, fallbacks, GC, interrupts, metamethods, or unknown commands (fail-closed default)
+};
+
+IrCmdEffect classifyIrCmdEffect(IrCmd cmd);
+
+inline bool isCallOrRegClobber(IrCmd cmd)
+{
+    return classifyIrCmdEffect(cmd) == IrCmdEffect::CallOrClobber;
+}
+
+inline bool isHeapMutatingCmd(const IrInst& inst)
+{
+    IrCmdEffect eff = classifyIrCmdEffect(inst.cmd);
+    if (eff == IrCmdEffect::CallOrClobber)
+        return true;
+    if (eff != IrCmdEffect::Store)
+        return false;
+    switch (inst.cmd)
+    {
+    case IrCmd::SET_UPVALUE:
+    case IrCmd::TABLE_SETNUM:
+        return true;
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+        return false;
+    default:
+        return inst.ops.empty() || inst.ops[0].kind != IrOpKind::VmReg;
+    }
 }
 
 inline bool producesDirtyHighRegisterBits(IrCmd cmd)

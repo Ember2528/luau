@@ -1176,7 +1176,8 @@ template<typename AssemblyBuilder>
     const CompilationOptions& options,
     CodeGenCompilationResult& result,
     const VmEnvironmentInfo& envInfo,
-    const BytecodeFeedback* feedback
+    const BytecodeFeedback* feedback,
+    VmSpecializationLocks* locks = nullptr
 )
 {
     IrBuilder ir(options.hooks, envInfo);
@@ -1223,6 +1224,9 @@ template<typename AssemblyBuilder>
     {
         return {};
     }
+
+    if (locks)
+        recordVmSpecializationLocks(*locks, ir.function);
 
     return createNativeProtoExecData(proto, ir);
 }
@@ -1314,6 +1318,7 @@ template<typename AssemblyBuilder>
 
     const bool allowVmSpecialization = !(moduleId.has_value() && codeGenContext->isShared());
     VmEnvironmentInfo envInfo = populateVmEnvironmentInfo(L, allowVmSpecialization);
+    VmSpecializationLocks specializationLocks;
 
     CompilationResult compilationResult;
 
@@ -1333,8 +1338,19 @@ template<typename AssemblyBuilder>
 
         const BytecodeFeedback* feedback = feedbacks ? &(*feedbacks)[i] : nullptr;
 
-        NativeProtoExecDataPtr nativeExecData =
-            createNativeFunction(nullptr, build, helpers, protos[i], irInstCount, totalIrInstCount, options, protoResult, envInfo, feedback);
+        NativeProtoExecDataPtr nativeExecData = createNativeFunction(
+            nullptr,
+            build,
+            helpers,
+            protos[i],
+            irInstCount,
+            totalIrInstCount,
+            options,
+            protoResult,
+            envInfo,
+            feedback,
+            allowVmSpecialization ? &specializationLocks : nullptr
+        );
 
         if (nativeExecData != nullptr)
         {
@@ -1416,6 +1432,8 @@ template<typename AssemblyBuilder>
 
     if (bindResult.compilationResult != CodeGenCompilationResult::Success)
         compilationResult.result = bindResult.compilationResult;
+    else if (allowVmSpecialization)
+        commitVmSpecializationLocks(L, specializationLocks);
 
     return compilationResult;
 }

@@ -167,6 +167,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::LOAD_DOUBLE:
         return IrValueKind::Double;
     case IrCmd::LOAD_INT:
+    case IrCmd::LOAD_INLINE_INT:
         return IrValueKind::Int;
     case IrCmd::LOAD_FLOAT:
         return IrValueKind::Float;
@@ -360,6 +361,9 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_OBJECT_CLASS:
     case IrCmd::CHECK_CMP_NUM:
@@ -2137,6 +2141,247 @@ bool isZeroOneBoolProducer(const IrFunction& function, IrOp op)
         return true;
     default:
         return false;
+    }
+}
+
+IrCmdEffect classifyIrCmdEffect(IrCmd cmd)
+{
+    switch (cmd)
+    {
+    // Pseudo, loads, address computations, arithmetic, bitops, selects, pure cmps, conversions, libm, buffer reads
+    case IrCmd::NOP:
+    case IrCmd::SUBSTITUTE:
+    case IrCmd::MARK_USED:
+    case IrCmd::MARK_DEAD:
+    case IrCmd::LOAD_TAG:
+    case IrCmd::LOAD_POINTER:
+    case IrCmd::LOAD_DOUBLE:
+    case IrCmd::LOAD_INT:
+    case IrCmd::LOAD_FLOAT:
+    case IrCmd::LOAD_INLINE_INT:
+    case IrCmd::LOAD_TVALUE:
+    case IrCmd::LOAD_ENV:
+    case IrCmd::GET_ARR_ADDR:
+    case IrCmd::GET_SLOT_NODE_ADDR:
+    case IrCmd::GET_HASH_NODE_ADDR:
+    case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+    case IrCmd::GET_UPVALUE:
+    case IrCmd::GET_TYPE:
+    case IrCmd::STRING_LEN:
+    case IrCmd::ADD_INT:
+    case IrCmd::SUB_INT:
+    case IrCmd::ADD_INT64:
+    case IrCmd::SUB_INT64:
+    case IrCmd::MUL_INT64:
+    case IrCmd::DIV_INT64:
+    case IrCmd::IDIV_INT64:
+    case IrCmd::UDIV_INT64:
+    case IrCmd::REM_INT64:
+    case IrCmd::UREM_INT64:
+    case IrCmd::MOD_INT64:
+    case IrCmd::SEXTI8_INT:
+    case IrCmd::SEXTI16_INT:
+    case IrCmd::ADD_NUM:
+    case IrCmd::SUB_NUM:
+    case IrCmd::MUL_NUM:
+    case IrCmd::DIV_NUM:
+    case IrCmd::IDIV_NUM:
+    case IrCmd::MOD_NUM:
+    case IrCmd::MULADD_NUM:
+    case IrCmd::MIN_NUM:
+    case IrCmd::MAX_NUM:
+    case IrCmd::UNM_NUM:
+    case IrCmd::FLOOR_NUM:
+    case IrCmd::CEIL_NUM:
+    case IrCmd::ROUND_NUM:
+    case IrCmd::SQRT_NUM:
+    case IrCmd::ABS_NUM:
+    case IrCmd::SIGN_NUM:
+    case IrCmd::ADD_FLOAT:
+    case IrCmd::SUB_FLOAT:
+    case IrCmd::MUL_FLOAT:
+    case IrCmd::DIV_FLOAT:
+    case IrCmd::MIN_FLOAT:
+    case IrCmd::MAX_FLOAT:
+    case IrCmd::UNM_FLOAT:
+    case IrCmd::FLOOR_FLOAT:
+    case IrCmd::CEIL_FLOAT:
+    case IrCmd::SQRT_FLOAT:
+    case IrCmd::ABS_FLOAT:
+    case IrCmd::SIGN_FLOAT:
+    case IrCmd::SELECT_NUM:
+    case IrCmd::SELECT_INT64:
+    case IrCmd::SELECT_VEC:
+    case IrCmd::SELECT_IF_TRUTHY:
+    case IrCmd::ADD_VEC:
+    case IrCmd::SUB_VEC:
+    case IrCmd::MUL_VEC:
+    case IrCmd::DIV_VEC:
+    case IrCmd::IDIV_VEC:
+    case IrCmd::MULADD_VEC:
+    case IrCmd::UNM_VEC:
+    case IrCmd::MIN_VEC:
+    case IrCmd::MAX_VEC:
+    case IrCmd::FLOOR_VEC:
+    case IrCmd::CEIL_VEC:
+    case IrCmd::ABS_VEC:
+    case IrCmd::DOT_VEC:
+    case IrCmd::EXTRACT_VEC:
+    case IrCmd::NOT_ANY:
+    case IrCmd::CMP_INT:
+    case IrCmd::CMP_INT64:
+    case IrCmd::CMP_TAG:
+    case IrCmd::CMP_SPLIT_TVALUE:
+    case IrCmd::INT_TO_NUM:
+    case IrCmd::INT64_TO_NUM:
+    case IrCmd::UINT_TO_NUM:
+    case IrCmd::UINT_TO_FLOAT:
+    case IrCmd::NUM_TO_INT:
+    case IrCmd::NUM_TO_INT64:
+    case IrCmd::NUM_TO_UINT:
+    case IrCmd::FLOAT_TO_NUM:
+    case IrCmd::NUM_TO_FLOAT:
+    case IrCmd::FLOAT_TO_VEC:
+    case IrCmd::BUILD_VEC:
+    case IrCmd::TAG_VECTOR:
+    case IrCmd::TRUNCATE_UINT:
+    case IrCmd::BITAND_INT64:
+    case IrCmd::BITXOR_INT64:
+    case IrCmd::BITOR_INT64:
+    case IrCmd::BITNOT_INT64:
+    case IrCmd::BITLSHIFT_INT64:
+    case IrCmd::BITRSHIFT_INT64:
+    case IrCmd::BITARSHIFT_INT64:
+    case IrCmd::BITLROTATE_INT64:
+    case IrCmd::BITRROTATE_INT64:
+    case IrCmd::BITCOUNTLZ_INT64:
+    case IrCmd::BITCOUNTRZ_INT64:
+    case IrCmd::BYTESWAP_INT64:
+    case IrCmd::BITAND_UINT:
+    case IrCmd::BITXOR_UINT:
+    case IrCmd::BITOR_UINT:
+    case IrCmd::BITNOT_UINT:
+    case IrCmd::BITLSHIFT_UINT:
+    case IrCmd::BITRSHIFT_UINT:
+    case IrCmd::BITARSHIFT_UINT:
+    case IrCmd::BITLROTATE_UINT:
+    case IrCmd::BITRROTATE_UINT:
+    case IrCmd::BITCOUNTLZ_UINT:
+    case IrCmd::BITCOUNTRZ_UINT:
+    case IrCmd::BYTESWAP_UINT:
+    case IrCmd::INVOKE_LIBM:
+    case IrCmd::BUFFER_READI8:
+    case IrCmd::BUFFER_READU8:
+    case IrCmd::BUFFER_READI16:
+    case IrCmd::BUFFER_READU16:
+    case IrCmd::BUFFER_READI32:
+    case IrCmd::BUFFER_READF32:
+    case IrCmd::BUFFER_READF64:
+    case IrCmd::BUFFER_READI64:
+    case IrCmd::BUFFER_READVECTOR:
+    case IrCmd::BUFFER_READF32X4:
+        return IrCmdEffect::Pure;
+
+    // Read-only guard checks (excludes CHECK_GC which may run GC)
+    case IrCmd::CHECK_DIV_INT64:
+    case IrCmd::CHECK_FASTCALL_RES:
+    case IrCmd::CHECK_TAG:
+    case IrCmd::CHECK_TRUTHY:
+    case IrCmd::CHECK_READONLY:
+    case IrCmd::CHECK_NO_METATABLE:
+    case IrCmd::CHECK_SAFE_ENV:
+    case IrCmd::CHECK_YIELDABLE:
+    case IrCmd::CHECK_ARRAY_SIZE:
+    case IrCmd::CHECK_SLOT_MATCH:
+    case IrCmd::CHECK_NODE_NO_NEXT:
+    case IrCmd::CHECK_NODE_VALUE:
+    case IrCmd::CHECK_BUFFER_LEN:
+    case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_UDATA_TAG:
+    case IrCmd::CHECK_FAST_LUD_TAG:
+    case IrCmd::CHECK_FATHANDLE_KIND:
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
+    case IrCmd::CHECK_CMP_NUM:
+    case IrCmd::CHECK_CMP_FLOAT:
+    case IrCmd::CHECK_CMP_INT:
+    case IrCmd::CHECK_CMP_INT64:
+        return IrCmdEffect::Check;
+
+    // Control flow, GC write barriers, and VM metadata
+    case IrCmd::JUMP:
+    case IrCmd::JUMP_IF_TRUTHY:
+    case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    case IrCmd::JUMP_EQ_TAG:
+    case IrCmd::JUMP_CMP_INT:
+    case IrCmd::JUMP_CMP_INT64:
+    case IrCmd::JUMP_EQ_POINTER:
+    case IrCmd::JUMP_CMP_NUM:
+    case IrCmd::JUMP_CMP_FLOAT:
+    case IrCmd::JUMP_FORN_LOOP_COND:
+    case IrCmd::JUMP_SLOT_MATCH:
+    case IrCmd::JUMP_CMP_PROTOID:
+    case IrCmd::RETURN:
+    case IrCmd::ADJUST_STACK_TO_REG:
+    case IrCmd::ADJUST_STACK_TO_TOP:
+    case IrCmd::UPDATE_COUNTERS:
+    case IrCmd::BARRIER_OBJ:
+    case IrCmd::BARRIER_TABLE_BACK:
+    case IrCmd::BARRIER_TABLE_FORWARD:
+    case IrCmd::SET_SAVEDPC:
+    case IrCmd::CLOSE_UPVALS:
+    case IrCmd::CAPTURE:
+    case IrCmd::COVERAGE:
+        return IrCmdEffect::JumpOrMeta;
+
+    // Raw payload writes that never invoke Lua/GC or modify TValue tags
+    case IrCmd::BUFFER_WRITEI8:
+    case IrCmd::BUFFER_WRITEI16:
+    case IrCmd::BUFFER_WRITEI32:
+    case IrCmd::BUFFER_WRITEF32:
+    case IrCmd::BUFFER_WRITEF64:
+    case IrCmd::BUFFER_WRITEI64:
+    case IrCmd::BUFFER_WRITEVECTOR:
+    case IrCmd::BUFFER_WRITEF32X4:
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
+        return IrCmdEffect::PayloadWrite;
+
+    // Direct TValue/slot stores
+    case IrCmd::STORE_TAG:
+    case IrCmd::STORE_EXTRA:
+    case IrCmd::STORE_POINTER:
+    case IrCmd::STORE_DOUBLE:
+    case IrCmd::STORE_INT:
+    case IrCmd::STORE_VECTOR:
+    case IrCmd::STORE_TVALUE:
+    case IrCmd::STORE_SPLIT_TVALUE:
+    case IrCmd::SET_UPVALUE:
+    case IrCmd::TABLE_SETNUM:
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+        return IrCmdEffect::Store;
+
+    // C VM helpers that cannot invoke Lua/GC or clobber unrelated VM registers/heap TValues
+    case IrCmd::TABLE_LEN:
+    case IrCmd::NEW_TABLE:
+    case IrCmd::DUP_TABLE:
+    case IrCmd::LOAD_UPVAL_CLASS:
+    case IrCmd::TRY_NUM_TO_INDEX:
+    case IrCmd::TRY_CALL_FASTGETTM:
+    case IrCmd::NEW_USERDATA:
+    case IrCmd::NEW_VECTOR:
+    case IrCmd::NEWCLOSURE:
+    case IrCmd::FINDUPVAL:
+    case IrCmd::GET_TYPEOF:
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
+        return IrCmdEffect::VmHelperNoLua;
+
+    // Fail-closed default: calls, fallbacks, GC, interrupts, metamethods, or unknown future commands
+    default:
+        return IrCmdEffect::CallOrClobber;
     }
 }
 
