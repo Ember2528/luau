@@ -12,6 +12,9 @@
 #include "ludata.h"
 
 #include <string.h>
+#if LUA_NANTAG
+#include <new>
+#endif
 
 LUAU_FASTFLAG(LuauGcTraceUdata)
 LUAU_FASTFLAGVARIABLE(LuauBufferCage)
@@ -194,10 +197,18 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
     if (l == nullptr)
         return nullptr;
 
+#if LUA_NANTAG
+    // Value-initialize LG so every embedded TValue (pseudotemp, registry, weakregistry,
+    // udatadirect, and any future TValue members) starts as LUA_TNIL via NaNTag's default constructor.
+    LG* lg = new (l) LG();
+    lua_State* L = &lg->l;
+    global_State* g = &lg->g;
+#else
     memset(l, 0, sizeof(LG));
 
     lua_State* L = &((LG*)l)->l;
     global_State* g = &((LG*)l)->g;
+#endif
 
     L->tt = LUA_TTHREAD;
     L->marked = g->currentwhite = bit2mask(WHITE0BIT, FIXEDBIT);

@@ -114,7 +114,7 @@ LUAU_FASTFLAG(LuauBufferCage)
 #define ABISWITCH(x64, ms32, gcc32) (sizeof(void*) == 8 ? x64 : ms32)
 #endif
 
-#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
+#if LUA_VECTOR_SIZE == 4 && !LUA_NANTAG && LUA_VECTOR_DOUBLE == 0
 static_assert(sizeof(TValue) == ABISWITCH(24, 24, 24), "size mismatch for value");
 static_assert(sizeof(LuaNode) == ABISWITCH(48, 48, 48), "size mismatch for table entry");
 #else
