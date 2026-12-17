@@ -6,7 +6,7 @@
 #include "lobject.h"
 #include "lmem.h"
 
-#if LUA_NANTAG_INLINE_VEC && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || _M_IX86_FP >= 2)))
+#if LUA_VECTOR_DOUBLE == 0 && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || _M_IX86_FP >= 2)))
 #include <emmintrin.h>
 #if defined(__SSE4_1__) || defined(__AVX__)
 #include <smmintrin.h>
@@ -16,7 +16,7 @@
 #define LUAU_VEC_SIMD_SSE2 0
 #endif
 
-#if LUA_NANTAG_INLINE_VEC && (defined(__aarch64__) || defined(_M_ARM64))
+#if LUA_VECTOR_DOUBLE == 0 && (defined(__aarch64__) || defined(_M_ARM64))
 #if defined(_MSC_VER)
 #include <arm64_neon.h>
 #else

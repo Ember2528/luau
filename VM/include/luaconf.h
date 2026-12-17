@@ -137,27 +137,19 @@
 #define LUA_VECTOR_SIZE 3 // must be 3 or 4
 #endif
 
+#if LUA_VECTOR_SIZE != 3 && LUA_VECTOR_SIZE != 4
+#error "LUA_VECTOR_SIZE must be 3 or 4"
+#endif
+
 #ifndef LUA_VECTOR_DOUBLE
 #define LUA_VECTOR_DOUBLE 0
 #endif
 
-#ifndef LUA_NANTAG
-#define LUA_NANTAG 0
-#endif
-
-// True when float vectors are stored inline across all 16 bytes of TValue (bits < LUA_NANTAG_BASE).
-// When LUA_VECTOR_DOUBLE == 1 under LUA_NANTAG, TValue::tt still uses NaNTag encoding,
-// while LUA_TVECTOR is a normal collectable GC LuauVector* tag (LUA_NANTAG_BASE | LUA_TVECTOR).
-#define LUA_NANTAG_INLINE_VEC (LUA_NANTAG && LUA_VECTOR_DOUBLE == 0)
+#define LUA_NANTAG 1
+#define LUA_NANTAG_INLINE_VEC (LUA_VECTOR_DOUBLE == 0)
 
 #if LUA_VECTOR_DOUBLE == 1
 #define LUA_VECTOR_TYPE double
 #else
 #define LUA_VECTOR_TYPE float
-#endif
-
-#if LUA_NANTAG || LUA_VECTOR_DOUBLE == 1
-#define LUA_EXTRA_SIZE 1
-#else
-#define LUA_EXTRA_SIZE (LUA_VECTOR_SIZE - 2)
 #endif

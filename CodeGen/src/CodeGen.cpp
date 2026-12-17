@@ -191,17 +191,10 @@ unsigned int getCpuFeaturesX64()
 }
 #endif
 
+static_assert(sizeof(TValue) == 16 && sizeof(LuaNode) == 32, "CodeGen requires 16-byte TValue and 32-byte LuaNode");
+
 bool isSupported()
 {
-    if (LUA_EXTRA_SIZE != 1)
-        return false;
-
-    if (sizeof(TValue) != 16)
-        return false;
-
-    if (sizeof(LuaNode) != 32)
-        return false;
-
     // Windows CRT uses stack unwinding in longjmp so we have to use unwind data; on other platforms, it's only necessary for C++ EH.
 #if defined(_WIN32)
     if (!isUnwindSupported())
