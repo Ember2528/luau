@@ -374,7 +374,7 @@ TEST_CASE("handler_setvector_result")
         CHECK(fv[3] == LUA_VECTOR_TYPE(4.0));
 #endif
 
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 4
         // Colliding negative quiet-NaN lane-3 payloads must canonicalize to 0xffffff7f (never forge tags)
         for (uint32_t badBits : {0xffffff7fu, 0xffffff80u, 0xffffffc5u, 0xffffffffu})
         {

@@ -134,7 +134,7 @@ inline void emitDecodeTagA64(AssemblyBuilderA64& build, RegisterA64 dstW, Regist
 // Materializes a 64-bit value with encodeTagImm(tag) in bits [63:32] and 0xffffffff in the
 // unused TValue padding [31:0]. Writing 8 bytes at [offsetof(TValue, tt) - 4] matches
 // LOAD_TAG's 8-byte read and avoids 4B->8B store-to-load forwarding stalls.
-// Must never be used for LUA_TLIGHTUSERDATA (which stores lightuserdatatag in extra[0])
+// Must never be used for LUA_TLIGHTUSERDATA (which stores lightuserdatatag in extra)
 // or inline LUA_TVECTOR (where [31:0] holds vector lane z).
 inline void emitLoadTagImm64A64(AssemblyBuilderA64& build, RegisterA64 regX, uint8_t tag)
 {

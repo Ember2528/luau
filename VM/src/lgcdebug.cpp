@@ -51,7 +51,6 @@ static void validatetable(global_State* g, LuaTable* h)
     {
         LuaNode* n = &h->node[i];
 
-#if LUA_NANTAG
         uint32_t nextdelta = luai_getnodenext(h, i);
         LUAU_ASSERT(nextdelta < uint32_t(sizenode));
         LUAU_ASSERT(!luai_isdeadkey(gkey(n)) || ttisnil(gval(n)));
@@ -60,10 +59,6 @@ static void validatetable(global_State* g, LuaTable* h)
             LUAU_ASSERT(ttisnil(gval(n)));
             LUAU_ASSERT(nextdelta == 0);
         }
-#else
-        LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
-        LUAU_ASSERT(i + gnext(n) >= 0 && i + gnext(n) < sizenode);
-#endif
 
         if (!ttisnil(gval(n)))
         {
