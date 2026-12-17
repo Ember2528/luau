@@ -6,6 +6,10 @@
 #include "lcommon.h"
 #include "lbytecode.h"
 
+#if LUA_NANTAG
+#include <string.h>
+#endif
+
 /*
 ** Union of all collectible objects
 */
@@ -43,12 +47,136 @@ typedef union
 ** Tagged Values
 */
 
+#if LUA_NANTAG
+// Top-of-uint32 NaN-tag encoding for 16-byte TValues:
+//   Reserves the top 128 negative quiet-NaN bit patterns (0xffffff80..0xffffffff), fitting in
+//   x86-64 signed imm8 (-128..-1) and ARM64 CMN/MOVN/UBFX, structured by bits [6:0]:
+//     bit 6 (0x40): GC bit (0 = non-collectable 0xffffff80..0xffffffbf, 1 = collectable 0xffffffc0..0xffffffff)
+//     bits [5:4]  : reserved for subtype and extension tag blocks
+//     bits [3:0]  : base lua_Type (0..15, matching TKey::tt : 4)
+//   When LUA_NANTAG_INLINE_VEC (LUA_VECTOR_DOUBLE == 0):
+//     0x00000000 .. 0xffffff7f : raw IEEE-754 float32 lane 3 of an inline float vector (non-collectable;
+//                                user-visible 'w' for LUA_VECTOR_SIZE == 4, hidden 0.0f for LUA_VECTOR_SIZE == 3)
+//     The 128 colliding negative quiet-NaN w payloads (0xffffff80..0xffffffff) are canonicalized to
+//     LUA_NANTAG_MAX_INLINE_W (0xffffff7f, still a negative quiet NaN) when constructing or storing vectors.
+//   When LUA_VECTOR_DOUBLE == 1:
+//     Every tag (including collectable LUA_TVECTOR pointing to GC LuauVector) uses the NaNTag encoding.
+#define LUA_NANTAG_BASE 0xffffff80u
+#define LUA_NANTAG_GC_BIT 0x40u
+#define LUA_NANTAG_GC_BASE (LUA_NANTAG_BASE | LUA_NANTAG_GC_BIT)
+#define LUA_NANTAG_MAX_INLINE_W (LUA_NANTAG_BASE - 1u)
+#define LUA_NANTAG_COLLECTABLE_MIN LUA_NANTAG_GC_BASE
+#define LUA_NANTAG_DECODE_BITS 4
+#define LUA_NANTAG_DECODE_MASK 0x0fu
+
+#if LUA_NANTAG_INLINE_VEC
+static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
+#else
+static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR >= LUA_TSTRING, "NaN-tag double vector layout assumes <= 16 base tags and LUA_TVECTOR >= LUA_TSTRING");
+#endif
+
+constexpr uint32_t luai_encodenantag(int tag)
+{
+#if LUA_NANTAG_INLINE_VEC
+    return tag == LUA_TVECTOR ? 0u : ((tag >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag));
+#else
+    return (tag >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag);
+#endif
+}
+
+constexpr int luai_decodenantag(uint32_t bits)
+{
+#if LUA_NANTAG_INLINE_VEC
+    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : int(bits & LUA_NANTAG_DECODE_MASK);
+#else
+    return int(bits & LUA_NANTAG_DECODE_MASK);
+#endif
+}
+
+// Returns true iff every TValue with logical Lua type `tag` has the single canonical NaNTag encoding luai_encodenantag(tag).
+constexpr bool luai_hasuniquenantag(int tag)
+{
+#if LUA_NANTAG_INLINE_VEC
+    return tag != LUA_TVECTOR;
+#else
+    return true;
+#endif
+}
+
+struct NaNTag
+{
+    uint32_t bits;
+
+    constexpr NaNTag()
+        : bits(LUA_NANTAG_BASE | uint32_t(LUA_TNIL))
+    {
+    }
+
+    operator int() const
+    {
+        return luai_decodenantag(bits);
+    }
+
+    NaNTag& operator=(int tag)
+    {
+        bits = luai_encodenantag(tag);
+        return *this;
+    }
+
+    bool operator==(int tag) const
+    {
+#if LUA_NANTAG_INLINE_VEC
+        if (tag == LUA_TVECTOR)
+            return bits < LUA_NANTAG_BASE;
+#endif
+        return bits == luai_encodenantag(tag);
+    }
+
+    bool operator!=(int tag) const
+    {
+        return !(*this == tag);
+    }
+
+    // Disallow raw NaNTag-to-NaNTag equality; use luai_sametype (logical Lua type) or luai_sameexacttag (exact tag encoding).
+    bool operator==(NaNTag other) const = delete;
+    bool operator!=(NaNTag other) const = delete;
+};
+
+inline bool operator==(int tag, NaNTag t)
+{
+    return t == tag;
+}
+
+inline bool operator!=(int tag, NaNTag t)
+{
+    return t != tag;
+}
+
+inline bool operator==(unsigned int tag, NaNTag t)
+{
+    return t == int(tag);
+}
+
+inline bool operator!=(unsigned int tag, NaNTag t)
+{
+    return t != int(tag);
+}
+#endif
+
 typedef struct lua_TValue
 {
     Value value;
     int extra[LUA_EXTRA_SIZE];
+#if LUA_NANTAG
+    NaNTag tt;
+#else
     int tt;
+#endif
 } TValue;
+
+#if LUA_NANTAG
+static_assert(sizeof(TValue) == 16, "NaN-tagged TValue must remain 16 bytes");
+#endif
 
 #if LUA_VECTOR_SIZE == 4
 #define condvector4(vec4expr, vec3expr) vec4expr
@@ -80,10 +208,52 @@ typedef struct lua_TValue
 
 // Macros to access values
 #define ttype(o) ((o)->tt)
+inline bool luai_sametype(const TValue* a, const TValue* b)
+{
+#if LUA_NANTAG
+    return int(a->tt) == int(b->tt);
+#else
+    return a->tt == b->tt;
+#endif
+}
+inline bool luai_sameexacttag(const TValue* a, const TValue* b)
+{
+#if LUA_NANTAG
+#if LUA_NANTAG_INLINE_VEC
+    if (a->tt.bits == b->tt.bits)
+        return true;
+    return a->tt.bits < LUA_NANTAG_BASE && b->tt.bits < LUA_NANTAG_BASE;
+#else
+    return a->tt.bits == b->tt.bits;
+#endif
+#else
+    return a->tt == b->tt;
+#endif
+}
 #define gcvalue(o) check_exp(iscollectable(o), (o)->value.gc)
 #define pvalue(o) check_exp(ttislightuserdata(o), (o)->value.p)
 #define nvalue(o) check_exp(ttisnumber(o), (o)->value.n)
+#if LUA_NANTAG
+struct TKey;
+inline bool luai_iscollectable(const TValue* o)
+{
+    return o->tt.bits >= LUA_NANTAG_COLLECTABLE_MIN;
+}
+inline bool luai_iscollectable(const TKey* k);
+template<typename T>
+inline bool luai_iscollectable(const T* o)
+{
+    return o->tt >= LUA_TSTRING;
+}
+#endif
+#if LUA_NANTAG_INLINE_VEC
+inline float* luai_vectorptr(TValue* o);
+inline const float* luai_vectorptr(const TValue* o);
+inline const float* luai_vectorptr(const TKey* k);
+#define vvalue(o) check_exp(ttisvector(o), luai_vectorptr(o))
+#else
 #define vvalue(o) check_exp(ttisvector(o), condvectordouble((o)->value.gc->vec.v, (o)->value.v))
+#endif
 #define tsvalue(o) check_exp(ttisstring(o), &(o)->value.gc->ts)
 #define uvalue(o) check_exp(ttisuserdata(o), &(o)->value.gc->u)
 #define clvalue(o) check_exp(ttisfunction(o), &(o)->value.gc->cl)
@@ -128,6 +298,27 @@ typedef struct lua_TValue
         i_o->tt = LUA_TVECTOR; \
         checkliveness((L)->global, i_o); \
     }
+#elif LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+LUAI_FUNC void luaO_setnanveccanon(TValue* dest, float x, float y, float z);
+inline void luai_setnanvec(TValue* dest, float x, float y, float z, float w)
+{
+    float lanes[4] = {x, y, z, w};
+    uint32_t wbits;
+    memcpy(&wbits, &lanes[3], sizeof(wbits));
+    if (LUAU_LIKELY(wbits < LUA_NANTAG_BASE))
+        memcpy(dest, lanes, sizeof(lanes));
+    else
+        luaO_setnanveccanon(dest, x, y, z);
+}
+#define setvvalue(L, obj, x, y, z, w) ((void)(L), luai_setnanvec((obj), float(x), float(y), float(z), float(w)))
+#elif LUA_NANTAG_INLINE_VEC
+// 3-wide inline float vector: lane 3 is always +0.0f (< LUA_NANTAG_BASE), never exposed to Lua.
+inline void luai_setnanvec3(TValue* dest, float x, float y, float z)
+{
+    float lanes[4] = {x, y, z, 0.0f};
+    memcpy(dest, lanes, sizeof(lanes));
+}
+#define setvvalue(L, obj, x, y, z, w) ((void)(L), luai_setnanvec3((obj), float(x), float(y), float(z)))
 #else
 #define setvvalue(L, obj, x, y, z, w) \
     { \
@@ -262,7 +453,11 @@ typedef struct lua_TValue
 
 #define setttype(obj, tt) (ttype(obj) = (tt))
 
+#if LUA_NANTAG
+#define iscollectable(o) luai_iscollectable(o)
+#else
 #define iscollectable(o) (ttype(o) >= LUA_TSTRING)
+#endif
 
 // wrapper for returning userdata properties directly
 struct DirectFieldResult
@@ -489,7 +684,11 @@ typedef struct UpVal
 
             // thread linked list (when open)
             struct UpVal* threadnext;
+#if LUA_NANTAG
+        } open = {};
+#else
         } open;
+#endif
     } u;
 } UpVal;
 
@@ -549,6 +748,30 @@ typedef struct LuaNode
     TValue val;
     TKey key;
 } LuaNode;
+
+#if LUA_NANTAG
+static_assert(sizeof(TKey) == 16 && sizeof(LuaNode) == 32, "NaN-tagged LuaNode must remain 32 bytes");
+
+inline bool luai_iscollectable(const TKey* k)
+{
+    return k->tt >= LUA_TSTRING;
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+inline float* luai_vectorptr(TValue* o)
+{
+    return reinterpret_cast<float*>(o);
+}
+inline const float* luai_vectorptr(const TValue* o)
+{
+    return reinterpret_cast<const float*>(o);
+}
+inline const float* luai_vectorptr(const TKey* k)
+{
+    return static_cast<const float*>(k->value.p);
+}
+#endif
 
 // copy a value into a key
 #define setnodekey(L, node, obj) \
