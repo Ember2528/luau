@@ -618,10 +618,12 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         if (tagOp(OP_B(inst)) == LUA_TBOOLEAN)
         {
-            emitStoreTagImmA64(build, temptX, tagAddr, tagOp(OP_B(inst)));
             if (OP_C(inst).kind == IrOpKind::Constant)
             {
-                if (intOp(OP_C(inst)))
+                bool bval = intOp(OP_C(inst)) != 0;
+                emitLoadBoolTagImm64A64(build, temptX, bval);
+                build.str(temptX, tagAddr);
+                if (bval)
                 {
                     build.mov(tempt, 1);
                     build.str(tempt, addr);
@@ -632,7 +634,14 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                 }
             }
             else
-                build.str(regOp(OP_C(inst)), addr);
+            {
+                RegisterA64 valW = regOp(OP_C(inst));
+                CODEGEN_ASSERT(valW.kind == KindA64::w);
+                emitLoadBoolTagImm64A64(build, temptX, false);
+                build.orr(temptX, temptX, castReg(KindA64::x, valW), 36);
+                build.str(temptX, tagAddr);
+                build.str(valW, addr);
+            }
         }
         else if (tagOp(OP_B(inst)) == LUA_TNUMBER)
         {
@@ -1133,19 +1142,12 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 c = regOp(OP_C(inst));
 
         RegisterA64 temp = regs.allocTemp(KindA64::w);
-        Label saveRhs, exit;
+        Label exit;
 
-        // Check tag first
+        // Check falsiness directly from tag (NIL = 0xffffff80, FALSE = 0xffffff81)
         build.umov_4s(temp, regOp(OP_A(inst)), 3);
-        emitJumpIfNilA64(build, temp, saveRhs); // rhs if 'A' is nil
-        emitCompareTagA64(build, temp, LUA_TBOOLEAN);
-        build.b(ConditionA64::NotEqual, exit); // Keep lhs if 'A' is not a boolean
-
-        // Check the boolean value
-        build.umov_4s(temp, regOp(OP_A(inst)), 0);
-        build.cbnz(temp, exit); // Keep lhs if 'A' is true
-
-        build.setLabel(saveRhs);
+        emitTestFalsyTagA64(build, temp, temp);
+        build.b(ConditionA64::UnsignedGreater, exit); // Keep lhs if 'A' is truthy
         build.mov(inst.regA64, c);
 
         build.setLabel(exit);
@@ -1352,12 +1354,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     }
     case IrCmd::NOT_ANY:
     {
-        inst.regA64 = regs.allocReuse(KindA64::w, index, {OP_A(inst), OP_B(inst)});
-
         if (OP_A(inst).kind == IrOpKind::Constant)
         {
             // other cases should've been constant folded
             CODEGEN_ASSERT(tagOp(OP_A(inst)) == LUA_TBOOLEAN);
+            inst.regA64 = regs.allocReuse(KindA64::w, index, {OP_B(inst)});
             if (OP_B(inst).kind == IrOpKind::Constant)
                 build.mov(inst.regA64, intOp(OP_B(inst)) == 0 ? 1 : 0);
             else
@@ -1365,24 +1366,9 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
         {
-            Label notBool, exit;
-
-            emitCompareTagA64(build, regOp(OP_A(inst)), LUA_TBOOLEAN);
-            build.b(ConditionA64::NotEqual, notBool);
-
-            if (OP_B(inst).kind == IrOpKind::Constant)
-                build.mov(inst.regA64, intOp(OP_B(inst)) == 0 ? 1 : 0);
-            else
-                build.eor(inst.regA64, regOp(OP_B(inst)), 1); // boolean => invert value
-
-            build.b(exit);
-
-            // not boolean => result is true iff tag was nil
-            build.setLabel(notBool);
-            emitCompareTagA64(build, regOp(OP_A(inst)), LUA_TNIL);
-            build.cset(inst.regA64, ConditionA64::Equal);
-
-            build.setLabel(exit);
+            inst.regA64 = regs.allocReuse(KindA64::w, index, {OP_A(inst)});
+            emitTestFalsyTagA64(build, inst.regA64, regOp(OP_A(inst)));
+            build.cset(inst.regA64, ConditionA64::UnsignedLessEqual);
         }
         break;
     }
@@ -1574,25 +1560,20 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
         {
-#if LUA_VECTOR_DOUBLE == 0
-            Label setEq, setNe, done;
+            Label done;
+            RegisterA64 decA = regs.allocTemp(KindA64::w);
+            RegisterA64 decB = regs.allocTemp(KindA64::w);
+            RegisterA64 tmp = regs.allocTemp(KindA64::w);
+
             build.cmp(aReg, bReg);
-            build.b(ConditionA64::Equal, setEq);
-            emitTestVectorTagA64(build, aReg);
-            build.b(ConditionA64::CarrySet, setNe);
-            emitTestVectorTagA64(build, bReg);
-            build.cset(inst.regA64, cond == IrCondition::Equal ? ConditionA64::CarryClear : ConditionA64::CarrySet);
-            build.b(done);
-            build.setLabel(setEq);
-            build.mov(inst.regA64, cond == IrCondition::Equal ? 1 : 0);
-            build.b(done);
-            build.setLabel(setNe);
-            build.mov(inst.regA64, cond == IrCondition::Equal ? 0 : 1);
+            build.b(ConditionA64::Equal, done);
+
+            emitDecodeTagA64(build, decA, tmp, aReg);
+            emitDecodeTagA64(build, decB, tmp, bReg);
+            build.cmp(decA, decB);
+
             build.setLabel(done);
-#else
-            build.cmp(aReg, bReg);
             build.cset(inst.regA64, getConditionInt(cond));
-#endif
         }
         break;
     }
@@ -1684,15 +1665,8 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 tempX = regs.allocTemp(KindA64::x);
         RegisterA64 temp = castReg(KindA64::w, tempX);
         emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
-        // nil => falsy
-        emitJumpIfNilA64(build, temp, labelOp(OP_C(inst)));
-        // not boolean => truthy
-        emitCompareTagA64(build, temp, LUA_TBOOLEAN);
-        build.b(ConditionA64::NotEqual, labelOp(OP_B(inst)));
-        // compare boolean value
-        build.ldr(temp, tempAddr(OP_A(inst), offsetof(TValue, value)));
-        build.cbnz(temp, labelOp(OP_B(inst)));
-        jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        emitTestFalsyTagA64(build, temp, temp);
+        emitCondBranch(ConditionA64::UnsignedGreater, OP_B(inst), OP_C(inst), next);
         break;
     }
     case IrCmd::JUMP_IF_FALSY:
@@ -1700,15 +1674,17 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 tempX = regs.allocTemp(KindA64::x);
         RegisterA64 temp = castReg(KindA64::w, tempX);
         emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
-        // nil => falsy
-        emitJumpIfNilA64(build, temp, labelOp(OP_B(inst)));
-        // not boolean => truthy
-        emitCompareTagA64(build, temp, LUA_TBOOLEAN);
-        build.b(ConditionA64::NotEqual, labelOp(OP_C(inst)));
-        // compare boolean value
-        build.ldr(temp, tempAddr(OP_A(inst), offsetof(TValue, value)));
-        build.cbz(temp, labelOp(OP_B(inst)));
-        jumpOrFallthrough(blockOp(OP_C(inst)), next);
+        emitTestFalsyTagA64(build, temp, temp);
+        emitCondBranch(ConditionA64::UnsignedLessEqual, OP_B(inst), OP_C(inst), next);
+        break;
+    }
+    case IrCmd::JUMP_EQ_LCLOSURE:
+    {
+        RegisterA64 tempX = regs.allocTemp(KindA64::x);
+        RegisterA64 temp = castReg(KindA64::w, tempX);
+        emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
+        build.cmn(temp, uint16_t(0u - LUA_NANTAG_LCLOSURE));
+        emitCondBranch(ConditionA64::Equal, OP_B(inst), OP_C(inst), next);
         break;
     }
     case IrCmd::JUMP_EQ_TAG:
@@ -1755,16 +1731,17 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
         {
+            RegisterA64 decA = regs.allocTemp(KindA64::w);
+            RegisterA64 decB = regs.allocTemp(KindA64::w);
+            RegisterA64 tmp = regs.allocTemp(KindA64::w);
+
             build.cmp(aReg, bReg);
-#if LUA_VECTOR_DOUBLE == 0
             build.b(ConditionA64::Equal, labelOp(OP_C(inst)));
-            emitTestVectorTagA64(build, aReg);
-            build.b(ConditionA64::CarrySet, labelOp(OP_D(inst)));
-            emitTestVectorTagA64(build, bReg);
-            emitCondBranch(ConditionA64::CarryClear, OP_C(inst), OP_D(inst), next);
-#else
+
+            emitDecodeTagA64(build, decA, tmp, aReg);
+            emitDecodeTagA64(build, decB, tmp, bReg);
+            build.cmp(decA, decB);
             emitCondBranch(ConditionA64::Equal, OP_C(inst), OP_D(inst), next);
-#endif
         }
         break;
     }
@@ -2546,31 +2523,20 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         Label fresh; // used when guard aborts execution or jumps to a VM exit
         Label& target = getTargetLabel(OP_C(inst), index, fresh);
 
-        Label skip;
-
         if (OP_A(inst).kind != IrOpKind::Constant)
         {
-            // fail to fallback on 'nil' (falsy)
-            emitJumpIfNilA64(build, regOp(OP_A(inst)), target);
-
-            // skip value test if it's not a boolean (truthy)
-            emitCompareTagA64(build, regOp(OP_A(inst)), LUA_TBOOLEAN);
-            build.b(ConditionA64::NotEqual, skip);
+            RegisterA64 tmp = regs.allocTemp(KindA64::w);
+            emitTestFalsyTagA64(build, tmp, regOp(OP_A(inst)));
+            build.b(ConditionA64::UnsignedLessEqual, target);
         }
-
-        // fail to fallback on 'false' boolean value (falsy)
-        if (OP_B(inst).kind != IrOpKind::Constant)
+        else if (OP_B(inst).kind != IrOpKind::Constant)
         {
             build.cbz(regOp(OP_B(inst)), target);
         }
-        else
+        else if (intOp(OP_B(inst)) == 0)
         {
-            if (intOp(OP_B(inst)) == 0)
-                build.b(target);
+            build.b(target);
         }
-
-        if (OP_A(inst).kind != IrOpKind::Constant)
-            build.setLabel(skip);
 
         finalizeTargetLabel(OP_C(inst), index, fresh);
         break;
@@ -4220,9 +4186,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 temp = regs.allocTemp(KindA64::x);
         RegisterA64 tempw = castReg(KindA64::w, temp);
 
-        // Is it a C closure?
-        build.ldrb(tempw, mem(regOp(OP_A(inst)), offsetof(Closure, isC)));
-        build.cbnz(tempw, labelOp(OP_D(inst)));
+        // Caller (JUMP_EQ_LCLOSURE) guarantees OP_A is a Lua closure (!isC).
 
         // Load Proto and compare funid
         build.ldr(temp, mem(regOp(OP_A(inst)), offsetof(Closure, l.p)));
@@ -5058,6 +5022,18 @@ ConditionA64 IrLoweringA64::emitTestConstTag(RegisterA64 srcW, uint8_t ctag)
         return ConditionA64::CarryClear;
     }
 #endif
+    if (ctag == LUA_TBOOLEAN)
+    {
+        RegisterA64 tmp = regs.allocTemp(KindA64::w);
+        emitTestBoolTagA64(build, tmp, srcW);
+        return ConditionA64::Equal;
+    }
+    if (ctag == LUA_TFUNCTION)
+    {
+        RegisterA64 tmp = regs.allocTemp(KindA64::w);
+        emitTestFuncTagA64(build, tmp, srcW);
+        return ConditionA64::Equal;
+    }
     emitCompareTagA64(build, srcW, ctag);
     return ConditionA64::Equal;
 }

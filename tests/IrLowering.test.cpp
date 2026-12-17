@@ -635,16 +635,14 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %7 = LOAD_TVALUE R0, 0i, tvector
   %8 = ABS_VEC %7
-)"
-        R"(  STORE_TVALUE R1, %8
+  STORE_TVALUE R1, %8
   %15 = FLOOR_VEC %7
   %16 = TAG_VECTOR %15
   STORE_TVALUE R2, %16
   %23 = CEIL_VEC %7
   %24 = TAG_VECTOR %23
   STORE_TVALUE R3, %24
-)"
-        R"(  INTERRUPT 15u
+  INTERRUPT 15u
   RETURN R1, 3i
 )"
     );
@@ -712,8 +710,8 @@ bb_2:
   implicit CHECK_SAFE_ENV exit(3)
   GET_CACHED_IMPORT R1, K1 (nil), 1073741824u ('_'), 4u
   SET_SAVEDPC 7u
-  %14 = NEW_TABLE 0u, 0u
-  STORE_POINTER R1, %14
+  %13 = NEW_TABLE 0u, 0u
+  STORE_POINTER R1, %13
   STORE_TAG R1, ttable
   STORE_TAG R0, tnil
   INTERRUPT 9u
@@ -760,8 +758,7 @@ bb_bytecode_0:
   %1 = LOAD_POINTER R0
   %2 = LOAD_POINTER K0 ('test')
   %3 = CMP_SPLIT_TVALUE %0, tstring, %1, %2, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %3
+  STORE_SPLIT_TVALUE R1, tboolean, %3
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 4u
@@ -791,8 +788,7 @@ bb_bytecode_1:
   %5 = LOAD_POINTER R0
   %6 = LOAD_POINTER K0 ('test')
   %7 = CMP_SPLIT_TVALUE tstring, tstring, %5, %6, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %7
+  STORE_SPLIT_TVALUE R1, tboolean, %7
   JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
@@ -816,8 +812,7 @@ end
 bb_bytecode_0:
   %0 = LOAD_TAG R0
   %1 = CMP_TAG %0, tnil, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %1
+  STORE_SPLIT_TVALUE R1, tboolean, %1
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 4u
@@ -847,23 +842,19 @@ bb_bytecode_0:
   %5 = LOAD_TAG R0
   %6 = LOAD_INT R0
   %7 = CMP_SPLIT_TVALUE %5, tboolean, %6, 1i, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %7
+  STORE_SPLIT_TVALUE R2, tboolean, %7
   JUMP bb_bytecode_2
 bb_bytecode_2:
-  %16 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, eq
-  STORE_TAG R3, tboolean
-  STORE_INT R3, %16
+  %14 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, eq
+  STORE_SPLIT_TVALUE R3, tboolean, %14
   JUMP bb_bytecode_4
 bb_bytecode_4:
-  %25 = CMP_SPLIT_TVALUE %5, tboolean, %6, 1i, not_eq
-  STORE_TAG R4, tboolean
-  STORE_INT R4, %25
+  %21 = CMP_SPLIT_TVALUE %5, tboolean, %6, 1i, not_eq
+  STORE_SPLIT_TVALUE R4, tboolean, %21
   JUMP bb_bytecode_6
 bb_bytecode_6:
-  %34 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, not_eq
-  STORE_TAG R5, tboolean
-  STORE_INT R5, %34
+  %28 = CMP_SPLIT_TVALUE %5, tboolean, %6, 0i, not_eq
+  STORE_SPLIT_TVALUE R5, tboolean, %28
   JUMP bb_bytecode_8
 bb_bytecode_8:
   SETLIST 18u, R1, R2, 4i, 1u, 4u
@@ -894,13 +885,11 @@ bb_bytecode_0:
   %5 = LOAD_TAG R0
   %6 = LOAD_DOUBLE R0
   %7 = CMP_SPLIT_TVALUE %5, tnumber, %6, 4, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %7
+  STORE_SPLIT_TVALUE R2, tboolean, %7
   JUMP bb_bytecode_2
 bb_bytecode_2:
-  %16 = CMP_SPLIT_TVALUE %5, tnumber, %6, 3, not_eq
-  STORE_TAG R3, tboolean
-  STORE_INT R3, %16
+  %14 = CMP_SPLIT_TVALUE %5, tnumber, %6, 3, not_eq
+  STORE_SPLIT_TVALUE R3, tboolean, %14
   JUMP bb_bytecode_4
 bb_bytecode_4:
   SETLIST 10u, R1, R2, 2i, 1u, 2u
@@ -933,17 +922,15 @@ bb_bytecode_0:
   %9 = LOAD_DOUBLE R0
   %10 = LOAD_DOUBLE R1
   %11 = CMP_SPLIT_TVALUE tnumber, tnumber, %9, %10, eq
-  STORE_INT R4, %11
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, %11
   JUMP bb_bytecode_2
 bb_bytecode_2:
   CHECK_TAG R0, tnumber, bb_fallback_6
   CHECK_TAG R2, tnumber, bb_fallback_6
-  %27 = LOAD_DOUBLE R0
-  %28 = LOAD_DOUBLE R2
-  %29 = CMP_SPLIT_TVALUE tnumber, tnumber, %27, %28, not_eq
-  STORE_INT R5, %29
-  STORE_TAG R5, tboolean
+  %24 = LOAD_DOUBLE R0
+  %25 = LOAD_DOUBLE R2
+  %26 = CMP_SPLIT_TVALUE tnumber, tnumber, %24, %25, not_eq
+  STORE_SPLIT_TVALUE R5, tboolean, %26
   JUMP bb_bytecode_4
 bb_bytecode_4:
   SETLIST 10u, R3, R4, 2i, 1u, undef
@@ -981,14 +968,12 @@ bb_bytecode_1:
   %17 = LOAD_DOUBLE R0
   %18 = LOAD_DOUBLE R1
   %19 = CMP_SPLIT_TVALUE tnumber, tnumber, %17, %18, eq
-  STORE_INT R4, %19
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, %19
   JUMP bb_bytecode_3
 bb_bytecode_3:
-  %31 = LOAD_DOUBLE R2
-  %32 = CMP_SPLIT_TVALUE tnumber, tnumber, %17, %31, not_eq
-  STORE_INT R5, %32
-  STORE_TAG R5, tboolean
+  %29 = LOAD_DOUBLE R2
+  %30 = CMP_SPLIT_TVALUE tnumber, tnumber, %17, %29, not_eq
+  STORE_SPLIT_TVALUE R5, tboolean, %30
   JUMP bb_bytecode_5
 bb_bytecode_5:
   SETLIST 10u, R3, R4, 2i, 1u, 2u
@@ -1014,8 +999,7 @@ bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   %1 = LOAD_TAG R0
   %9 = CMP_TAG %1, tnumber, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %9
+  STORE_SPLIT_TVALUE R1, tboolean, %9
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1039,8 +1023,7 @@ end
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   %8 = CMP_TAG R0, tnumber, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %8
+  STORE_SPLIT_TVALUE R1, tboolean, %8
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1066,8 +1049,7 @@ bb_bytecode_0:
   %1 = GET_TYPEOF R0
   %7 = LOAD_POINTER K2 ('User')
   %8 = CMP_SPLIT_TVALUE tstring, tstring, %1, %7, eq
-  STORE_TAG R1, tboolean
-  STORE_INT R1, %8
+  STORE_SPLIT_TVALUE R1, tboolean, %8
   JUMP bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 9u
@@ -1182,17 +1164,16 @@ bb_bytecode_0:
   STORE_POINTER R3, %2
   STORE_TAG R3, tstring
   %9 = CMP_TAG %1, tnumber, eq
-  STORE_TAG R2, tboolean
-  STORE_INT R2, %9
+  STORE_SPLIT_TVALUE R2, tboolean, %9
   JUMP bb_bytecode_2
 bb_bytecode_2:
   CHECK_TRUTHY tboolean, %9, exit(10)
   JUMP bb_5
 bb_5:
   CHECK_TAG %1, tnumber, bb_fallback_6
-  %30 = LOAD_DOUBLE R0
-  %31 = ADD_NUM %30, %30
-  STORE_DOUBLE R1, %31
+  %28 = LOAD_DOUBLE R0
+  %29 = ADD_NUM %28, %28
+  STORE_DOUBLE R1, %29
   STORE_TAG R1, tnumber
   JUMP bb_7
 bb_7:
@@ -1577,10 +1558,8 @@ bb_4:
   %35 = MUL_FLOAT %24, %23
   %36 = SUB_FLOAT %34, %35
   STORE_VECTOR R3, %30, %33, %36
-)"
-        R"(  STORE_TAG R3, tvector
-)"
-        R"(  %41 = LOAD_POINTER R0
+  STORE_TAG R3, tvector
+  %41 = LOAD_POINTER R0
   %42 = GET_SLOT_NODE_ADDR %41, 7u, K3 ('b')
   CHECK_SLOT_MATCH %42, K3 ('b'), bb_fallback_5
   %44 = LOAD_TVALUE %42, 0i
@@ -1634,11 +1613,9 @@ bb_bytecode_1:
   %9 = MUL_VEC %6, %8
   %14 = EXTRACT_VEC %9, 0i
   %20 = EXTRACT_VEC %9, 1i
-)"
-        R"(  %43 = BUILD_VEC %14, %20, %14, 0
+  %43 = BUILD_VEC %14, %20, %14, 0
   STORE_TVALUE R1, %43
-)"
-        R"(  INTERRUPT 11u
+  INTERRUPT 11u
   RETURN R1, 1i
 )"
     );
@@ -2000,15 +1977,11 @@ bb_bytecode_2:
   %32 = LOAD_DOUBLE R2
   JUMP_CMP_NUM %23, %32, le, bb_bytecode_3, bb_8
 bb_8:
-)"
-        R"(  STORE_INT R3, 0i
-  STORE_TAG R3, tboolean
+  STORE_SPLIT_TVALUE R3, tboolean, 0i
   JUMP bb_bytecode_4
 bb_bytecode_3:
-  STORE_INT R3, 1i
-  STORE_TAG R3, tboolean
-)"
-        R"(  JUMP bb_bytecode_4
+  STORE_SPLIT_TVALUE R3, tboolean, 1i
+  JUMP bb_bytecode_4
 bb_bytecode_4:
   INTERRUPT 11u
   RETURN R3, 1i
@@ -2873,8 +2846,7 @@ bb_linear_34:
   %261 = LOAD_DOUBLE R4
   %262 = NUM_TO_FLOAT %260
   %263 = NUM_TO_FLOAT %261
-)"
-        R"(  %264 = BUILD_VEC %262, %263, 0, 0
+  %264 = BUILD_VEC %262, %263, 0, 0
   %267 = LOAD_TVALUE R1, 0i, tvector
   %268 = MUL_VEC %267, %264
   %271 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
@@ -2910,8 +2882,7 @@ bb_linear_34:
   STORE_DOUBLE R8, %371
   %387 = MUL_NUM %371, %260
   STORE_SPLIT_TVALUE R8, tnumber, %387
-)"
-        R"(  INTERRUPT 50u
+  INTERRUPT 50u
   RETURN R4, 5i
 )"
     );
@@ -3331,11 +3302,9 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-)"
-        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  %17 = BUILD_VEC %14, 2, 3, 0
   STORE_TVALUE R2, %17
-)"
-        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = LOAD_FLOAT R2, 0i
   %24 = FLOAT_TO_NUM %23
@@ -3387,11 +3356,9 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-)"
-        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  %17 = BUILD_VEC %14, 2, 3, 0
   SET_UPVALUE U0, %17, tvector
-)"
-        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = GET_UPVALUE U0
   STORE_TVALUE R3, %23
@@ -3513,12 +3480,10 @@ bb_bytecode_0:
    ; exit sync: R5, R3, {}
   %12 = LOAD_DOUBLE R1
   %15 = NUM_TO_FLOAT %12
-)"
-        R"(  %25 = FLOAT_TO_NUM %15
+  %25 = FLOAT_TO_NUM %15
   %40 = ADD_NUM %25, 3
   STORE_SPLIT_TVALUE R2, tnumber, %40
-)"
-        R"(  INTERRUPT 14u
+  INTERRUPT 14u
   RETURN R2, 1i
 )"
     );
@@ -4630,14 +4595,13 @@ end
 ; function foo() line 2
 bb_bytecode_0:
   STORE_TAG R0, tnil
-  STORE_INT R1, 1i
-  STORE_TAG R1, tboolean
+  STORE_SPLIT_TVALUE R1, tboolean, 1i
   STORE_DOUBLE R2, 4.75
   STORE_TAG R2, tnumber
-  %5 = LOAD_TVALUE K1 (1, 2, 4), 0i, tvector
-  STORE_TVALUE R3, %5
-  %7 = LOAD_TVALUE K2 ('test'), 0i, tstring
-  STORE_TVALUE R4, %7
+  %4 = LOAD_TVALUE K1 (1, 2, 4), 0i, tvector
+  STORE_TVALUE R3, %4
+  %6 = LOAD_TVALUE K2 ('test'), 0i, tstring
+  STORE_TVALUE R4, %6
   INTERRUPT 5u
   RETURN R0, 5i
 )"
@@ -4663,11 +4627,8 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %7 = LOAD_DOUBLE R0
   %8 = CMP_SPLIT_TVALUE tnumber, tnumber, %7, %7, not_eq
-)"
-        R"(  STORE_INT R1, %8
-  STORE_TAG R1, tboolean
-)"
-        R"(  INTERRUPT 5u
+  STORE_SPLIT_TVALUE R1, tboolean, %8
+  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -4694,11 +4655,8 @@ bb_bytecode_1:
   %8 = NUM_TO_UINT %7
   %10 = BITAND_UINT %8, 31i
   %11 = CMP_INT %10, 0i, not_eq
-)"
-        R"(  STORE_INT R1, %11
-  STORE_TAG R1, tboolean
-)"
-        R"(  INTERRUPT 7u
+  STORE_SPLIT_TVALUE R1, tboolean, %11
+  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -4744,11 +4702,9 @@ bb_bytecode_1:
   %96 = UINT_TO_FLOAT %12
   %97 = UINT_TO_FLOAT %23
   %98 = UINT_TO_FLOAT %81
-)"
-        R"(  %99 = BUILD_VEC %96, %97, %98, 0
+  %99 = BUILD_VEC %96, %97, %98, 0
   STORE_TVALUE R6, %99
-)"
-        R"(  %107 = FLOAT_TO_NUM %96
+  %107 = FLOAT_TO_NUM %96
   %113 = FLOAT_TO_NUM %97
   %122 = ADD_NUM %107, %113
   STORE_SPLIT_TVALUE R7, tnumber, %122
@@ -4854,11 +4810,8 @@ bb_bytecode_1:
   %7 = LOAD_DOUBLE R0
   %8 = NUM_TO_UINT %7
   %9 = CMP_INT %8, 0i, not_eq
-)"
-        R"(  STORE_INT R1, %9
-  STORE_TAG R1, tboolean
-)"
-        R"(  INTERRUPT 5u
+  STORE_SPLIT_TVALUE R1, tboolean, %9
+  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -4920,11 +4873,9 @@ bb_bytecode_1:
   %6 = LOAD_FLOAT R0, 8i
   %12 = LOAD_FLOAT R0, 0i
   %18 = LOAD_FLOAT R0, 4i
-)"
-        R"(  %35 = BUILD_VEC %6, %12, %18, 0
+  %35 = BUILD_VEC %6, %12, %18, 0
   STORE_TVALUE R1, %35
-)"
-        R"(  INTERRUPT 10u
+  INTERRUPT 10u
   RETURN R1, 1i
 )"
     );
@@ -4955,11 +4906,9 @@ bb_bytecode_1:
   %8 = LOAD_FLOAT R0, 0i
   %20 = LOAD_FLOAT R0, 8i
   %42 = LOAD_FLOAT R1, 4i
-)"
-        R"(  %105 = BUILD_VEC %20, %42, %8, 0
+  %105 = BUILD_VEC %20, %42, %8, 0
   STORE_TVALUE R4, %105
-)"
-        R"(  INTERRUPT 30u
+  INTERRUPT 30u
   RETURN R4, 1i
 )"
     );
@@ -5064,11 +5013,9 @@ bb_bytecode_1:
   %7 = ADD_NUM %6, %6
   %17 = NUM_TO_FLOAT %6
   %18 = NUM_TO_FLOAT %7
-)"
-        R"(  %19 = BUILD_VEC %17, %18, 0, 0
+  %19 = BUILD_VEC %17, %18, 0, 0
   STORE_TVALUE R1, %19
-)"
-        R"(  INTERRUPT 7u
+  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -5093,11 +5040,8 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %7 = CMP_ANY R0, R1, eq
-)"
-        R"(  STORE_INT R2, %7
-  STORE_TAG R2, tboolean
-)"
-        R"(  JUMP bb_bytecode_3
+  STORE_SPLIT_TVALUE R2, tboolean, %7
+  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -5123,11 +5067,8 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %5 = CMP_ANY R0, R1, eq
-)"
-        R"(  STORE_INT R2, %5
-  STORE_TAG R2, tboolean
-)"
-        R"(  JUMP bb_bytecode_3
+  STORE_SPLIT_TVALUE R2, tboolean, %5
+  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -5156,21 +5097,18 @@ bb_bytecode_0:
   STORE_POINTER R2, %2
   STORE_TAG R2, tstring
   %6 = LOAD_TAG R0
-  %7 = LOAD_INT R0
-  %8 = NOT_ANY %6, %7
-  STORE_INT R4, %8
-  STORE_TAG R4, tboolean
+  %8 = NOT_ANY %6, undef
+  STORE_SPLIT_TVALUE R4, tboolean, %8
   SET_SAVEDPC 7u
-  %12 = CMP_ANY R4, R1, eq
-  %13 = SUB_INT 1i, %12
-  STORE_INT R3, %13
-  STORE_TAG R3, tboolean
+  %11 = CMP_ANY R4, R1, eq
+  %12 = SUB_INT 1i, %11
+  STORE_SPLIT_TVALUE R3, tboolean, %12
   JUMP bb_bytecode_2
 bb_bytecode_2:
   implicit CHECK_SAFE_ENV exit(10)
-  %21 = LOAD_TAG R1
-  %22 = GET_TYPE %21
-  STORE_POINTER R4, %22
+  %18 = LOAD_TAG R1
+  %19 = GET_TYPE %18
+  STORE_POINTER R4, %19
   STORE_TAG R4, tstring
   INTERRUPT 15u
   RETURN R2, 3i
@@ -5234,16 +5172,14 @@ bb_0:
 bb_4:
   JUMP bb_bytecode_1
 bb_bytecode_1:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, 0i
   SET_SAVEDPC 2u
-  %13 = CMP_ANY R0, R1, eq
-  JUMP_CMP_INT %13, 0i, eq, bb_bytecode_3, bb_5
+  %12 = CMP_ANY R0, R1, eq
+  JUMP_CMP_INT %12, 0i, eq, bb_bytecode_3, bb_5
 bb_5:
   SET_SAVEDPC 4u
-  %16 = CMP_ANY R2, R3, eq
-  STORE_INT R4, %16
-  STORE_TAG R4, tboolean
+  %15 = CMP_ANY R2, R3, eq
+  STORE_SPLIT_TVALUE R4, tboolean, %15
   JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 7u
@@ -5271,22 +5207,19 @@ bb_0:
 bb_4:
   JUMP bb_bytecode_1
 bb_bytecode_1:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, 0i
   SET_SAVEDPC 2u
-  %13 = CMP_ANY R1, R0, lt
-  JUMP_CMP_INT %13, 0i, eq, bb_bytecode_3, bb_5
+  %12 = CMP_ANY R1, R0, lt
+  JUMP_CMP_INT %12, 0i, eq, bb_bytecode_3, bb_5
 bb_5:
   SET_SAVEDPC 4u
-  %16 = CMP_ANY R3, R2, lt
-  JUMP_CMP_INT %16, 0i, eq, bb_6, bb_bytecode_2
+  %15 = CMP_ANY R3, R2, lt
+  JUMP_CMP_INT %15, 0i, eq, bb_6, bb_bytecode_2
 bb_6:
-  STORE_INT R4, 0i
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, 0i
   JUMP bb_bytecode_3
 bb_bytecode_2:
-  STORE_INT R4, 1i
-  STORE_TAG R4, tboolean
+  STORE_SPLIT_TVALUE R4, tboolean, 1i
   JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 7u
@@ -6690,8 +6623,7 @@ end
 bb_bytecode_0:
   implicit CHECK_SAFE_ENV exit(0)
   FALLBACK_PREPVARARGS 0u, 0i
-  STORE_INT R0, 0i
-  STORE_TAG R0, tboolean
+  STORE_SPLIT_TVALUE R0, tboolean, 0i
   JUMP_IF_FALSY R0, bb_bytecode_1, bb_4
 bb_4:
   INTERRUPT 11u
@@ -6701,8 +6633,7 @@ bb_bytecode_1:
   GET_CACHED_IMPORT R3, K6 (nil), 1078984704u ('_'), 15u
   CHECK_TAG R3, tnumber, bb_exit_6
    ; exit sync: R5, R4, R2, R1, {}
-  STORE_INT R0, 0i
-  STORE_TAG R0, tboolean
+  STORE_SPLIT_TVALUE R0, tboolean, 0i
   JUMP_IF_FALSY R0, bb_bytecode_2, bb_bytecode_2
 bb_bytecode_2:
   INTERRUPT 23u
@@ -8061,11 +7992,9 @@ bb_bytecode_1:
   %181 = NUM_TO_FLOAT %57
   %182 = NUM_TO_FLOAT %112
   %183 = NUM_TO_FLOAT %167
-)"
-        R"(  %184 = BUILD_VEC %181, %182, %183, 0
+  %184 = BUILD_VEC %181, %182, %183, 0
   STORE_TVALUE R2, %184
-)"
-        R"(  INTERRUPT 52u
+  INTERRUPT 52u
   RETURN R2, 1i
 )"
     );
@@ -8113,11 +8042,9 @@ bb_bytecode_1:
   %104 = NUM_TO_FLOAT %30
   %105 = NUM_TO_FLOAT %60
   %106 = NUM_TO_FLOAT %90
-)"
-        R"(  %107 = BUILD_VEC %104, %105, %106, 0
+  %107 = BUILD_VEC %104, %105, %106, 0
   STORE_TVALUE R1, %107
-)"
-        R"(  INTERRUPT 37u
+  INTERRUPT 37u
   RETURN R1, 1i
 )"
     );
@@ -9030,5 +8957,4 @@ return f()
     CHECK(lenRegion.find("movn        x0,") == std::string::npos);
     CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
-
 TEST_SUITE_END();

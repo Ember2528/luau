@@ -22,6 +22,30 @@ static_assert(luai_encodenantag(LUA_TSTRING) >= LUA_NANTAG_COLLECTABLE_MIN, "Col
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TNUMBER)) == LUA_TNUMBER, "Non-collectable NaNTag must round-trip");
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TSTRING)) == LUA_TSTRING, "Collectable NaNTag must round-trip");
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TUPVAL)) == LUA_TUPVAL, "Internal GC NaNTag must round-trip");
+static_assert(
+    LUA_NANTAG_FALSE == luai_encodenantag(LUA_TBOOLEAN) && LUA_NANTAG_TRUE == (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT),
+    "Split boolean NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_FALSE < LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_TRUE < LUA_NANTAG_COLLECTABLE_MIN,
+    "Split boolean NaNTags must remain non-collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FALSE) == LUA_TBOOLEAN && luai_decodenantag(LUA_NANTAG_TRUE) == LUA_TBOOLEAN,
+    "Split boolean NaNTags must decode to LUA_TBOOLEAN"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE == luai_encodenantag(LUA_TFUNCTION) && LUA_NANTAG_CCLOSURE == (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT),
+    "Split closure NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_CCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN,
+    "Split closure NaNTags must remain collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
+    "Split closure NaNTags must decode to LUA_TFUNCTION"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
@@ -40,6 +64,67 @@ LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
     memcpy(dest, lanes, sizeof(lanes));
 }
 #endif
+static constexpr uint32_t luai_fastnodekeytag(int tag)
+{
+    return (tag < LUA_T_COUNT && (((1u << uint32_t(tag)) & LUA_TKEY_SPECIAL_MASK) == 0)) ? luai_encodenantag(tag) : 0u;
+}
+
+alignas(64) const uint32_t luaO_keytt_fast_nantag[16] = {
+    luai_fastnodekeytag(0),
+    luai_fastnodekeytag(1),
+    luai_fastnodekeytag(2),
+    luai_fastnodekeytag(3),
+    luai_fastnodekeytag(4),
+    luai_fastnodekeytag(5),
+    luai_fastnodekeytag(6),
+    luai_fastnodekeytag(7),
+    luai_fastnodekeytag(8),
+    luai_fastnodekeytag(9),
+    luai_fastnodekeytag(10),
+    luai_fastnodekeytag(11),
+    luai_fastnodekeytag(12),
+    luai_fastnodekeytag(13),
+    luai_fastnodekeytag(14),
+    luai_fastnodekeytag(15),
+};
+
+static_assert(
+    luai_fastnodekeytag(LUA_TSTRING) == luai_encodenantag(LUA_TSTRING) && luai_fastnodekeytag(LUA_TNUMBER) == luai_encodenantag(LUA_TNUMBER) &&
+        luai_fastnodekeytag(LUA_TTABLE) == luai_encodenantag(LUA_TTABLE),
+    "Common node key types must use fast NaNTag LUT"
+);
+static_assert(
+    luai_fastnodekeytag(LUA_TBOOLEAN) == 0u && luai_fastnodekeytag(LUA_TFUNCTION) == 0u,
+    "Special node key types must route to luaO_getspecialnodekey"
+);
+#if LUA_VECTOR_DOUBLE == 0
+static_assert(luai_fastnodekeytag(LUA_TVECTOR) == 0u, "Inline float vector node keys must route to luaO_getspecialnodekey");
+#else
+static_assert(luai_fastnodekeytag(LUA_TVECTOR) == luai_encodenantag(LUA_TVECTOR), "GC double vector node keys must use fast NaNTag LUT");
+#endif
+
+LUAU_NOINLINE void luaO_getspecialnodekey(TValue* out, const LuaNode* node)
+{
+    uint32_t tt = node->key.tt;
+#if LUA_VECTOR_DOUBLE == 0
+    if (tt == LUA_TVECTOR)
+    {
+        memcpy(out, node->key.value.p, sizeof(TValue));
+        return;
+    }
+#endif
+    out->value = node->key.value;
+    out->extra = 0;
+    if (tt == LUA_TBOOLEAN)
+    {
+        out->tt.bits = node->key.value.b ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE;
+    }
+    else
+    {
+        LUAU_ASSERT(tt == LUA_TFUNCTION);
+        out->tt.bits = luai_closurenantag(&node->key.value.gc->cl);
+    }
+}
 
 int luaO_log2(unsigned int x)
 {
@@ -67,13 +152,12 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         switch (ttype(t1))
         {
         case LUA_TNIL:
-            return 1;
+        case LUA_TBOOLEAN:
+            return 1; // FALSE and TRUE occupy distinct NaNTag slots
         case LUA_TNUMBER:
             return luai_numeq(nvalue(t1), nvalue(t2));
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
-        case LUA_TBOOLEAN:
-            return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
         case LUA_TLIGHTUSERDATA:
             return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
         default:
@@ -96,7 +180,7 @@ int luaO_rawequalKey(const TKey* t1, const TValue* t2)
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
         case LUA_TBOOLEAN:
-            return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
+            return bvalue(t1) == bvalue(t2); // TKey::tt does not encode FALSE vs TRUE
         case LUA_TLIGHTUSERDATA:
             return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
         default:

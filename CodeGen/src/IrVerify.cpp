@@ -20,6 +20,83 @@ namespace Luau
 namespace CodeGen
 {
 
+// Fuse adjacent STORE_INT(dst, val) + STORE_TAG(dst, LUA_TBOOLEAN) pairs (including those emitted
+// by host userdata hooks) into a single STORE_SPLIT_TVALUE(dst, LUA_TBOOLEAN, val) before constprop.
+void fuseBooleanTagStores(IrFunction& function)
+{
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if (inst.cmd != IrCmd::STORE_TAG || OP_B(inst).kind != IrOpKind::Constant)
+                continue;
+
+            const IrConst& tagConst = function.constOp(OP_B(inst));
+            if (tagConst.kind != IrConstKind::Tag || tagConst.valueTag != LUA_TBOOLEAN)
+                continue;
+
+            IrOp dst = OP_A(inst);
+            uint32_t storeIntIdx = kInvalidInstIdx;
+            for (uint32_t j = index; j > block.start;)
+            {
+                --j;
+                IrInst& prev = function.instructions[j];
+                if (isPseudo(prev.cmd))
+                    continue;
+                if (prev.cmd == IrCmd::STORE_INT && OP_A(prev) == dst)
+                {
+                    storeIntIdx = j;
+                    break;
+                }
+                if (hasSideEffects(prev.cmd))
+                    break;
+                bool touchesDst = false;
+                for (const IrOp& op : prev.ops)
+                {
+                    if (op == dst)
+                    {
+                        touchesDst = true;
+                        break;
+                    }
+                }
+                if (touchesDst)
+                    break;
+            }
+
+            if (storeIntIdx != kInvalidInstIdx)
+            {
+                IrOp valOp = OP_B(function.instructions[storeIntIdx]);
+                replace(function, block, index, IrInst{IrCmd::STORE_SPLIT_TVALUE, {dst, OP_B(inst), valOp}});
+                kill(function, function.instructions[storeIntIdx]);
+            }
+        }
+    }
+}
+
+// Under split FALSE/TRUE NaNTag encoding, CHECK_TRUTHY and NOT_ANY with a dynamic tag
+// inspect only OP_A (tt.bits) and never read OP_B (value.b). Drop OP_B so dead LOAD_INTs are removed.
+void optimizeTagTruthiness(IrFunction& function)
+{
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if ((inst.cmd == IrCmd::CHECK_TRUTHY || inst.cmd == IrCmd::NOT_ANY) && OP_A(inst).kind != IrOpKind::Constant &&
+                OP_B(inst).kind != IrOpKind::Undef)
+            {
+                replace(function, OP_B(inst), IrOp{IrOpKind::Undef, 0});
+            }
+        }
+    }
+}
 
 namespace
 {
@@ -865,6 +942,8 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
             {
                 uint8_t tag = 0;
                 if (!getConstTag(function, OP_B(inst), tag))
+                    return false;
+                if (inst.cmd == IrCmd::STORE_TAG && tag == LUA_TBOOLEAN)
                     return false;
                 if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && (LUA_VECTOR_DOUBLE == 0) && tag == LUA_TVECTOR)
                     return false;

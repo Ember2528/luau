@@ -162,7 +162,7 @@ bool TValueVmConstImpl::compare(const BcOp& lhsOp, const BcOp& rhsOp, BcConditio
     {
         TValue*& lhs = func.constOp(lhsOp);
         TValue*& rhs = func.constOp(rhsOp);
-        LUAU_ASSERT(ttype(lhs) == ttype(rhs));
+        LUAU_ASSERT(luai_sametype(lhs, rhs));
 
         if (ttisstring(lhs))
         {
@@ -224,7 +224,7 @@ bool TValueVmConstImpl::kindEquals(const BcOp& lhsOp, const BcOp& rhsOp) const
     TValue*& lhs = func.constOp(lhsOp);
     TValue*& rhs = func.constOp(rhsOp);
 
-    return ttype(lhs) == ttype(rhs);
+    return luai_sametype(lhs, rhs);
 }
 
 bool TValueVmConstImpl::fullyequal(const BcOp& lhsOp, const BcOp& rhsOp) const
@@ -259,7 +259,7 @@ std::optional<bool> TValueVmConstImpl::eq(const BcOp& lhsOp, const BcOp& rhsOp) 
         TValue*& lhs = func.constOp(lhsOp);
         TValue*& rhs = func.constOp(rhsOp);
 
-        if (ttype(lhs) != ttype(rhs))
+        if (!luai_sametype(lhs, rhs))
             return false;
 
         if (ttisstring(lhs))

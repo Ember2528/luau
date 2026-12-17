@@ -1773,7 +1773,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 IrInst& prev = function.instructions[prevIdx];
 
                 // Unpack the STORE_TVALUE of a TAG_VECTOR value (under NaN-tagging, keep TAG_VECTOR on lane 3 so canonical NaN bits match VM)
-                if (prev.cmd == IrCmd::TAG_VECTOR && ((LUA_VECTOR_DOUBLE == 1) || component < 3))
+                if (prev.cmd == IrCmd::TAG_VECTOR && (LUA_VECTOR_DOUBLE == 1 || component < 3))
                 {
                     if (function.asInstOp(OP_A(prev)))
                         prevIdx = OP_A(prev).index;
@@ -1928,9 +1928,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 std::tie(activeLoadCmd, activeLoadValue) = state.getPreviousVersionedLoadForTag(value, source);
 
 #if LUA_VECTOR_DOUBLE == 0
-                if (state.tryGetTag(source) == value && (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION &&
+                    (value != LUA_TVECTOR || state.isKnownZeroWVector(source)))
 #else
-                if (state.tryGetTag(source) == value)
+                if (state.tryGetTag(source) == value && value != LUA_TBOOLEAN && value != LUA_TFUNCTION)
 #endif
                 {
                     state.killStore(block, inst);
@@ -2136,7 +2137,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 (value.kind == IrOpKind::Inst || (value.kind == IrOpKind::Constant && function.constOp(value).kind == IrConstKind::Double))
             )
                 canSplitTvalueStore = true;
-            else if (tag != 0xff && isGCO(tag) && value.kind == IrOpKind::Inst)
+            else if (tag != 0xff && tag != LUA_TFUNCTION && isGCO(tag) && value.kind == IrOpKind::Inst)
                 canSplitTvalueStore = true;
 
             if (canSplitTvalueStore)
@@ -2202,6 +2203,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             else if (tag != LUA_TBOOLEAN)
                 replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         }
+        break;
+    case IrCmd::JUMP_EQ_LCLOSURE:
+        if (uint8_t tag = state.tryGetTag(OP_A(inst)); tag != 0xff && tag != LUA_TFUNCTION)
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         break;
     case IrCmd::JUMP_EQ_TAG:
     {
@@ -3313,7 +3318,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
 
     case IrCmd::DOT_VEC:
-        if ((LUA_VECTOR_DOUBLE == 0) || !FFlag::LuauCodegenMultiLaneDot || function.intOp(OP_C(inst)) == 3)
+        if (LUA_VECTOR_DOUBLE == 0 || !FFlag::LuauCodegenMultiLaneDot || function.intOp(OP_C(inst)) == 3)
         {
             if (IrInst* a = function.asInstOp(OP_A(inst)); a && a->cmd == IrCmd::TAG_VECTOR)
                 replace(function, OP_A(inst), OP_A(a));

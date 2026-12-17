@@ -24,6 +24,11 @@ inline constexpr int32_t encodeTagImm(uint8_t tag)
     return int32_t(luai_encodenantag(tag));
 }
 
+inline constexpr int32_t encodeBoolTagImm(bool value)
+{
+    return int32_t(value ? LUA_NANTAG_TRUE : LUA_NANTAG_FALSE);
+}
+
 #if LUA_VECTOR_DOUBLE == 0
 // Shared constant-w inline float vector predicate used by OptimizeConstProp and IrAnalysis.
 inline bool isSafeInlineVectorW(float w)

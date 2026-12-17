@@ -876,14 +876,11 @@ static bool tryReplaceValueWithFullStore(
             regInfo.tvalueInstIdx = instIndex;
             return true;
         }
-#if LUA_VECTOR_DOUBLE == 0
         else if (
-            prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.knownTag != LUA_TVECTOR &&
-            regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
+            prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.knownTag != LUA_TBOOLEAN &&
+            regInfo.knownTag != LUA_TVECTOR && regInfo.knownTag != LUA_TFUNCTION && regInfo.tagInstIdx == kInvalidInstIdx &&
+            regInfo.valueInstIdx == kInvalidInstIdx
         )
-#else
-        else if (prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.tagInstIdx == kInvalidInstIdx)
-#endif
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
             replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, prevTagOp, valueOp}});
@@ -1276,6 +1273,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
     case IrCmd::JUMP_CMP_INT64:
@@ -1645,11 +1643,8 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
-#if LUA_VECTOR_DOUBLE == 0
-            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TVECTOR)
-#else
-            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag)
-#endif
+            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TBOOLEAN &&
+                regStore.expectedTag != LUA_TVECTOR && regStore.expectedTag != LUA_TFUNCTION)
             {
                 for (auto& record : regStore.stores)
                 {

@@ -112,6 +112,8 @@ inline void invalidateCallClobberedVmRegs(Visitor& visitor, const IrInst& inst)
 #if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function);
 #endif
+void fuseBooleanTagStores(IrFunction& function);
+void optimizeTagTruthiness(IrFunction& function);
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 
 template<typename AssemblyBuilder, typename IrLowering>
@@ -445,6 +447,8 @@ inline bool lowerFunction(
 
     computeCfgInfo(ir.function);
 
+    fuseBooleanTagStores(ir.function);
+
     constPropInBlockChains(ir);
 
     if (!FFlag::DebugCodegenOptSize)
@@ -471,6 +475,7 @@ inline bool lowerFunction(
 #if LUA_VECTOR_DOUBLE == 0
     optimizeInlineVectorTags(ir.function);
 #endif
+    optimizeTagTruthiness(ir.function);
 
     markDeadStoresInBlockChains(ir);
 
