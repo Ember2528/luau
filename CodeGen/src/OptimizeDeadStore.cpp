@@ -90,6 +90,10 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
         return FFlag::LuauCodegenNoStringLenSink && OP_A(inst).kind != IrOpKind::Undef;
 
+    // Source LuauObject can get collected by a GC assist
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
+        return FFlag::LuauCodegenNoStringLenSink;
+
     default:
         return false;
     }
@@ -1299,6 +1303,10 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.checkLiveIns(OP_F(inst), index, true);
         break;
     case IrCmd::CHECK_USERDATA_TAG:
+        state.checkLiveIns(OP_C(inst), index, true);
+        break;
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+        visitVmRegDefsUses(state, function, inst);
         state.checkLiveIns(OP_C(inst), index, true);
         break;
     case IrCmd::CHECK_CMP_NUM:

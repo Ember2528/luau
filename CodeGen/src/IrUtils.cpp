@@ -177,6 +177,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::GET_SLOT_NODE_ADDR:
     case IrCmd::GET_HASH_NODE_ADDR:
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
         return IrValueKind::Pointer;
     case IrCmd::STORE_TAG:
     case IrCmd::STORE_EXTRA:
@@ -357,6 +358,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::CHECK_NODE_VALUE:
     case IrCmd::CHECK_BUFFER_LEN:
     case IrCmd::CHECK_USERDATA_TAG:
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_FLOAT:
     case IrCmd::CHECK_CMP_INT:

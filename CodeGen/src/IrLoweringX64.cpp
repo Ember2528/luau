@@ -218,6 +218,14 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.add(inst.regX64, offsetof(Closure, l.uprefs) + sizeof(TValue) * vmUpvalueOp(OP_B(inst)));
         break;
     }
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
+    {
+        inst.regX64 = regs.allocRegOrReuse(SizeX64::qword, index, {OP_A(inst)});
+        build.mov(inst.regX64, qword[regOp(OP_A(inst)) + offsetof(LuauObject, members)]);
+        if (int offset = intOp(OP_B(inst)))
+            build.add(inst.regX64, int32_t(offset * sizeof(TValue)));
+        break;
+    }
     case IrCmd::STORE_TAG:
         if (OP_B(inst).kind == IrOpKind::Constant)
         {
@@ -1574,22 +1582,26 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             build.mov(tmp.reg, memRegTagOp(OP_A(inst)));
             build.cmp(memRegTagOp(OP_B(inst)), tmp.reg);
 
-#if LUA_VECTOR_DOUBLE == 0
             Label doCall;
             build.jcc(ConditionX64::Equal, doCall);
 
+#if LUA_VECTOR_DOUBLE == 0
+            Label checkObject;
             // Two vectors with different w lanes have different raw tt words and still need luaV_equalval (e.g. +0.0 vs -0.0).
             emitTestVectorTagX64(build, tmp.reg);
-            build.jcc(ConditionX64::AboveEqual, skip);
+            build.jcc(ConditionX64::AboveEqual, checkObject);
 
             emitTestVectorTagX64(build, memRegTagOp(OP_B(inst)));
-            build.jcc(ConditionX64::AboveEqual, skip);
+            build.jcc(ConditionX64::Below, doCall);
+
+            build.setLabel(checkObject);
+#endif
+            // Two LuauObject instances with distinct fast/generic class slots may share an inherited __eq metamethod.
+            emitJumpIfNotObjectTagX64(build, tmp.reg, tmp.reg, skip);
+            emitJumpIfObjectTagX64(build, tmp.reg, memRegTagOp(OP_B(inst)), doCall);
+            build.jmp(skip);
 
             build.setLabel(doCall);
-#else
-            // If the tags are not equal, skip the call and set result to 0
-            build.jcc(ConditionX64::NotEqual, skip);
-#endif
         }
 
         {
@@ -1636,8 +1648,18 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         IrCondition cond = conditionOp(OP_C(inst));
         CODEGEN_ASSERT(cond == IrCondition::Equal || cond == IrCondition::NotEqual);
 
-        ConditionX64 eqCond = emitTestConstTag(memRegTagOp(OP_A(inst)), tagOp(OP_B(inst)));
-        build.setcc(cond == IrCondition::Equal ? eqCond : negateTagCondX64(eqCond), byteReg(inst.regX64));
+        uint8_t ctag = tagOp(OP_B(inst));
+        if (ctag == LUA_TOBJECT)
+        {
+            ScopedRegX64 tmp1{regs, SizeX64::dword};
+            ScopedRegX64 tmp2{regs, SizeX64::dword};
+            emitCmpObjectTagX64(build, inst.regX64, tmp1.reg, tmp2.reg, memRegTagOp(OP_A(inst)), cond == IrCondition::Equal);
+        }
+        else
+        {
+            ConditionX64 eqCond = emitTestConstTag(memRegTagOp(OP_A(inst)), ctag);
+            build.setcc(cond == IrCondition::Equal ? eqCond : negateTagCondX64(eqCond), byteReg(inst.regX64));
+        }
         break;
     }
     case IrCmd::CMP_SPLIT_TVALUE:
@@ -1765,8 +1787,25 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             uint8_t ctag = OP_A(inst).kind == IrOpKind::Constant ? tagOp(OP_A(inst)) : tagOp(OP_B(inst));
             IrOp other = OP_A(inst).kind == IrOpKind::Constant ? OP_B(inst) : OP_A(inst);
-            ConditionX64 eqCond = emitTestConstTag(memRegTagOp(other), ctag);
-            emitCondBranch(eqCond, OP_C(inst), OP_D(inst), next);
+            if (ctag == LUA_TOBJECT)
+            {
+                ScopedRegX64 tmp{regs, SizeX64::dword};
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfObjectTagX64(build, tmp.reg, memRegTagOp(other), labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotObjectTagX64(build, tmp.reg, memRegTagOp(other), labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
+            }
+            else
+            {
+                ConditionX64 eqCond = emitTestConstTag(memRegTagOp(other), ctag);
+                emitCondBranch(eqCond, OP_C(inst), OP_D(inst), next);
+            }
         }
         else
         {
@@ -2447,8 +2486,25 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     }
     case IrCmd::CHECK_TAG:
     {
-        ConditionX64 eqCond = emitTestConstTag(memRegTagOp(OP_A(inst)), tagOp(OP_B(inst)));
-        jumpOrAbortOnUndef(negateTagCondX64(eqCond), OP_C(inst), index, next);
+        uint8_t ctag = tagOp(OP_B(inst));
+        if (ctag == LUA_TOBJECT)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::dword};
+            OperandX64 src = memRegTagOp(OP_A(inst));
+            if (src.cat != CategoryX64::reg || src.base != tmp.reg)
+                build.mov(tmp.reg, src);
+            Label isObject;
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_FAST_OBJECT_BASE));
+            build.jcc(ConditionX64::AboveEqual, isObject);
+            build.cmp(tmp.reg, int32_t(LUA_NANTAG_OBJECT));
+            jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+            build.setLabel(isObject);
+        }
+        else
+        {
+            ConditionX64 eqCond = emitTestConstTag(memRegTagOp(OP_A(inst)), ctag);
+            jumpOrAbortOnUndef(negateTagCondX64(eqCond), OP_C(inst), index, next);
+        }
         break;
     }
     case IrCmd::CHECK_TRUTHY:
@@ -2719,6 +2775,14 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     case IrCmd::CHECK_USERDATA_TAG:
     {
         build.cmp(byte[regOp(OP_A(inst)) + offsetof(Udata, tag)], intOp(OP_B(inst)));
+        jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
+        break;
+    }
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    {
+        int slot = intOp(OP_B(inst));
+        CODEGEN_ASSERT(unsigned(slot) < LUA_OBJECT_FAST_SLOTS);
+        build.cmp(luauRegTag(vmRegOp(OP_A(inst))), int32_t(LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot)));
         jumpOrAbortOnUndef(ConditionX64::NotEqual, OP_C(inst), index, next);
         break;
     }
