@@ -43,6 +43,7 @@ struct RegisterInfo
 {
     uint8_t tag = 0xff;
     uint8_t fastSubTag = 0xff;
+    uint32_t knownObjectClass = kInvalidInstIdx;
 #if LUA_VECTOR_DOUBLE == 0
     bool zeroWVector = false;
 #endif
@@ -179,6 +180,7 @@ struct ConstPropState
         if (RegisterInfo* info = tryGetRegisterInfo(op))
         {
             info->fastSubTag = 0xff;
+            info->knownObjectClass = kInvalidInstIdx;
             if (info->tag != tag)
             {
                 info->tag = tag;
@@ -279,6 +281,7 @@ struct ConstPropState
         {
             reg.tag = 0xff;
             reg.fastSubTag = 0xff;
+            reg.knownObjectClass = kInvalidInstIdx;
 #if LUA_VECTOR_DOUBLE == 0
             reg.zeroWVector = false;
 #endif
@@ -351,6 +354,7 @@ struct ConstPropState
     {
         valueMap.clear();
         upvalueMap.clear();
+        upvalClassMap.clear();
 
         tryNumToIndexCache.clear();
 
@@ -772,6 +776,7 @@ struct ConstPropState
     {
         // Future loads of this upvalue version can use the value we stored
         upvalueMap[vmUpvalueOp(OP_A(storeInst))] = OP_B(storeInst).index;
+        upvalClassMap[vmUpvalueOp(OP_A(storeInst))] = kInvalidInstIdx;
     }
 
     // For a LOAD_FLOAT operation, it is possible to find an operand from a previous STORE_VECTOR instruction
@@ -1543,6 +1548,8 @@ struct ConstPropState
 
     // For upvalue load-store optimizations, we just keep track of the last known value of the upvalue
     DenseHashMap<uint8_t, uint32_t> upvalueMap;
+    // Cached LOAD_UPVAL_CLASS instructions keyed by upvalue slot
+    DenseHashMap<uint8_t, uint32_t> upvalClassMap;
 
     // For load-store optimizations of table elements, separate maps for hash and array parts as writes to one do not affect the other
     DenseHashMap<uint32_t, uint32_t> hashValueCache;
@@ -2578,6 +2585,31 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         state.updateFastSubTag(OP_A(inst), LUA_TOBJECT, slot);
         break;
     }
+    case IrCmd::CHECK_OBJECT_CLASS:
+    {
+        uint8_t knownTag = state.tryGetTag(OP_A(inst));
+        if (knownTag != 0xff && knownTag != LUA_TOBJECT)
+        {
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
+            break;
+        }
+
+        if (RegisterInfo* info = state.tryGetRegisterInfo(OP_A(inst)))
+        {
+            if (OP_B(inst).kind == IrOpKind::Inst && info->knownObjectClass == OP_B(inst).index)
+            {
+                if (FFlag::DebugLuauAbortingChecks)
+                    replace(function, OP_C(inst), build.undef());
+                else
+                    kill(function, inst);
+                break;
+            }
+
+            info->tag = LUA_TOBJECT;
+            info->knownObjectClass = OP_B(inst).kind == IrOpKind::Inst ? OP_B(inst).index : kInvalidInstIdx;
+        }
+        break;
+    }
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
@@ -2781,7 +2813,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::GET_HASH_NODE_ADDR:
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+        break;
     case IrCmd::GET_OBJECT_MEMBER_ADDR:
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
+        state.substituteOrRecord(inst, index);
         break;
     case IrCmd::ADD_INT64:
     case IrCmd::SUB_INT64:
@@ -3056,6 +3091,20 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
         break;
     case IrCmd::DUP_TABLE:
         break;
+    case IrCmd::LOAD_UPVAL_CLASS:
+    {
+        if (OP_A(inst).kind != IrOpKind::VmUpvalue)
+            break;
+        uint8_t up = vmUpvalueOp(OP_A(inst));
+        if (uint32_t* prevIdx = state.upvalClassMap.find(up); prevIdx && *prevIdx != kInvalidInstIdx)
+        {
+            substitute(function, inst, IrOp{IrOpKind::Inst, *prevIdx});
+            break;
+        }
+
+        state.upvalClassMap[up] = index;
+        break;
+    }
     case IrCmd::TRY_NUM_TO_INDEX:
         for (uint32_t prevIdx : state.tryNumToIndexCache)
         {

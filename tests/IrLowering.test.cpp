@@ -8659,20 +8659,53 @@ end
         R"(
 ; function _helper($arg0) line 4
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0
-  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 0u
+; out regs: R1
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = LOAD_POINTER R0
+  %3 = GET_OBJECT_MEMBER_ADDR %2, 0i, %0
+  %4 = LOAD_TVALUE %3
+  STORE_TVALUE R1, %4
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
+; in regs: R1
   INTERRUPT 2u
   RETURN R1, 1i
 ; function set($arg0, $arg1) line 7
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0, R1
-  FALLBACK_SETPRIVATEFIELD 0u, R1, R0
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = LOAD_POINTER R0
+  %3 = GET_OBJECT_MEMBER_ADDR %2, 0i, %0
+  %4 = LOAD_TVALUE R1
+  STORE_TVALUE %3, %4
+  BARRIER_OBJ %2, R1, undef
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
   INTERRUPT 2u
   RETURN R0, 0i
 ; function get($arg0) line 10
 bb_bytecode_0:
+; successors: bb_fallback_1, bb_fallback_1, bb_2
 ; in regs: R0
-  FALLBACK_GETPRIVATEFIELD 0u, R1, R0, 1u
+; out regs: R1, R2
+  %0 = LOAD_UPVAL_CLASS U0, bb_fallback_1
+  CHECK_OBJECT_CLASS R0, %0, bb_fallback_1
+  %2 = GET_CLASS_PRIVATE_STATIC_ADDR %0, 0i
+  %3 = LOAD_TVALUE %2
+  %4 = LOAD_TVALUE R0, 0i, tobject
+  STORE_TVALUE R2, %4
+  STORE_TVALUE R1, %3
+  JUMP bb_2
+bb_2:
+; predecessors: bb_bytecode_0, bb_fallback_1
+; in regs: R1, R2
   INTERRUPT 2u
   SET_SAVEDPC 3u
   CALL R1, 1i, -1i
