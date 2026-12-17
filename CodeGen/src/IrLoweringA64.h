@@ -8,6 +8,7 @@
 
 #include "IrRegAllocA64.h"
 #include "IrValueLocationTracking.h"
+#include "luaconf.h"
 
 #include <vector>
 
@@ -74,6 +75,9 @@ struct IrLoweringA64
     IrBlock& blockOp(IrOp op) const;
     Label& labelOp(IrOp op) const;
 
+    ConditionA64 emitTestConstTag(RegisterA64 srcW, uint8_t ctag);
+    void emitCondBranch(ConditionA64 cond, IrOp trueOp, IrOp falseOp, const IrBlock& next);
+
     struct InterruptHandler
     {
         Label self;
@@ -104,6 +108,9 @@ struct IrLoweringA64
 
     uint32_t exitSyncAllocToken = 0;
     uint32_t exitSyncInstIdx = kInvalidInstIdx;
+#if LUA_NANTAG_INLINE_VEC
+    uint32_t vectorClampMaskOffset = 0;
+#endif
 
     bool error = false;
 };
