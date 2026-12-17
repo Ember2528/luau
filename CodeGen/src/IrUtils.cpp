@@ -278,6 +278,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::JUMP:
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
     case IrCmd::JUMP_CMP_INT64:
@@ -2115,6 +2116,23 @@ IrBlock* tryGetNextBlockInChain(IrFunction& function, IrBlock& block)
 bool isEntryBlock(const IrBlock& block)
 {
     return block.useCount == 0 && block.kind != IrBlockKind::Dead;
+}
+
+bool isZeroOneBoolProducer(const IrFunction& function, IrOp op)
+{
+    if (op.kind != IrOpKind::Inst)
+        return false;
+
+    switch (function.instructions[op.index].cmd)
+    {
+    case IrCmd::NOT_ANY:
+    case IrCmd::CMP_ANY:
+    case IrCmd::CMP_TAG:
+    case IrCmd::CMP_SPLIT_TVALUE:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool isInlineVectorProducer(IrCmd cmd)

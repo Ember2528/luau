@@ -908,7 +908,7 @@ static bool tryReplaceValueWithFullStore(
         }
         else if (
             prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && luai_hasuniquenantag(regInfo.knownTag) &&
-            regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
+            regInfo.knownTag != LUA_TVECTOR && regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
         )
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
@@ -1310,6 +1310,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
     case IrCmd::JUMP_CMP_INT64:
@@ -1746,7 +1747,7 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
-            if (regStore.expectedTag != kUnknownTag && luai_hasuniquenantag(regStore.expectedTag))
+            if (regStore.expectedTag != kUnknownTag && luai_hasuniquenantag(regStore.expectedTag) && regStore.expectedTag != LUA_TVECTOR)
             {
                 for (auto& record : regStore.stores)
                 {

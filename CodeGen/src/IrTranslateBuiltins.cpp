@@ -447,8 +447,7 @@ static BuiltinImplResult translateBuiltinMathIsNan(IrBuilder& build, int nparams
     IrOp result =
         build.inst(IrCmd::CMP_SPLIT_TVALUE, build.constTag(LUA_TNUMBER), build.constTag(LUA_TNUMBER), varg, varg, build.cond(IrCondition::NotEqual));
 
-    build.inst(IrCmd::STORE_INT, build.vmReg(ra), result);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), result);
 
     return {BuiltinImplType::Full, 1};
 }
@@ -537,8 +536,7 @@ static BuiltinImplResult translateBuiltinBit32MultiargOp(
     if (btest)
     {
         IrOp value = build.inst(IrCmd::CMP_INT, res, build.constInt(0), build.cond(IrCondition::NotEqual));
-        build.inst(IrCmd::STORE_INT, build.vmReg(ra), value);
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
+        build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), value);
     }
     else
     {

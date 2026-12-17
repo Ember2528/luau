@@ -25,6 +25,30 @@ static_assert(luai_decodenantag(luai_encodenantag(LUA_TUPVAL)) == LUA_TUPVAL, "I
 static_assert(luai_encodenantag(LUA_TDEADKEY) == LUA_NANTAG_DEADKEY, "Dead-key NaNTag must be non-collectable");
 static_assert(LUA_NANTAG_DEADKEY < LUA_NANTAG_COLLECTABLE_MIN, "Dead-key NaNTag must sit below LUA_NANTAG_COLLECTABLE_MIN");
 static_assert(luai_decodenantag(LUA_NANTAG_DEADKEY) == LUA_TDEADKEY, "Dead-key NaNTag must round-trip");
+static_assert(
+    LUA_NANTAG_FALSE == luai_encodenantag(LUA_TBOOLEAN) && LUA_NANTAG_TRUE == (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT),
+    "Split boolean NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_FALSE < LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_TRUE < LUA_NANTAG_COLLECTABLE_MIN,
+    "Split boolean NaNTags must remain non-collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FALSE) == LUA_TBOOLEAN && luai_decodenantag(LUA_NANTAG_TRUE) == LUA_TBOOLEAN,
+    "Split boolean NaNTags must decode to LUA_TBOOLEAN"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE == luai_encodenantag(LUA_TFUNCTION) && LUA_NANTAG_CCLOSURE == (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT),
+    "Split closure NaNTag layout"
+);
+static_assert(
+    LUA_NANTAG_LCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_CCLOSURE >= LUA_NANTAG_COLLECTABLE_MIN,
+    "Split closure NaNTags must remain collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_LCLOSURE) == LUA_TFUNCTION && luai_decodenantag(LUA_NANTAG_CCLOSURE) == LUA_TFUNCTION,
+    "Split closure NaNTags must decode to LUA_TFUNCTION"
+);
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
@@ -70,13 +94,12 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         switch (ttype(t1))
         {
         case LUA_TNIL:
-            return 1;
+        case LUA_TBOOLEAN:
+            return 1; // FALSE and TRUE occupy distinct NaNTag slots
         case LUA_TNUMBER:
             return luai_numeq(nvalue(t1), nvalue(t2));
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
-        case LUA_TBOOLEAN:
-            return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
         case LUA_TLIGHTUSERDATA:
             return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
         default:

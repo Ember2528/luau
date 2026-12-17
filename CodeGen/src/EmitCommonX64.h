@@ -172,52 +172,39 @@ inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 }
 #endif
 
-inline void jumpIfTagIs(AssemblyBuilderX64& build, int ri, lua_Type tag, Label& label)
+// Sets Equal iff src represents LUA_TBOOLEAN (LUA_NANTAG_FALSE or LUA_NANTAG_TRUE).
+inline void emitTestBoolTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.and_(tmp, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp, int32_t(LUA_NANTAG_FALSE));
+}
+
+// Sets Equal iff src represents LUA_TFUNCTION (LUA_NANTAG_LCLOSURE or LUA_NANTAG_CCLOSURE).
+inline void emitTestFuncTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
+{
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.and_(tmp, ~int32_t(LUA_NANTAG_SUB_BIT));
+    build.cmp(tmp, int32_t(LUA_NANTAG_LCLOSURE));
+}
+
+// Sets BelowEqual iff src is falsy (LUA_TNIL = 0xffffff80 or LUA_NANTAG_FALSE = 0xffffff81).
+inline void emitTestFalsyTagX64(AssemblyBuilderX64& build, RegisterX64 tmp, OperandX64 src)
 {
 #if LUA_VECTOR_DOUBLE == 0
-    if (tag == LUA_TVECTOR)
-    {
-        emitTestVectorTagX64(build, luauRegTag(ri));
-        build.jcc(ConditionX64::Below, label);
-        return;
-    }
+    CODEGEN_ASSERT(tmp.size == SizeX64::dword);
+    if (src.cat != CategoryX64::reg || src.base != tmp)
+        build.mov(tmp, src);
+    build.sub(tmp, int32_t(LUA_NANTAG_BASE));
+    build.cmp(tmp, 1);
+#else
+    (void)tmp;
+    build.cmp(src, int32_t(LUA_NANTAG_FALSE));
 #endif
-    build.cmp(luauRegTag(ri), encodeTagImm(tag));
-    build.jcc(ConditionX64::Equal, label);
-}
-
-inline void jumpIfTagIsNot(AssemblyBuilderX64& build, int ri, lua_Type tag, Label& label)
-{
-#if LUA_VECTOR_DOUBLE == 0
-    if (tag == LUA_TVECTOR)
-    {
-        emitTestVectorTagX64(build, luauRegTag(ri));
-        build.jcc(ConditionX64::AboveEqual, label);
-        return;
-    }
-#endif
-    build.cmp(luauRegTag(ri), encodeTagImm(tag));
-    build.jcc(ConditionX64::NotEqual, label);
-}
-
-// Note: fallthrough label should be placed after this condition
-inline void jumpIfFalsy(AssemblyBuilderX64& build, int ri, Label& target, Label& fallthrough)
-{
-    jumpIfTagIs(build, ri, LUA_TNIL, target);             // false if nil
-    jumpIfTagIsNot(build, ri, LUA_TBOOLEAN, fallthrough); // true if not nil or boolean
-
-    build.cmp(luauRegValueInt(ri), 0);
-    build.jcc(ConditionX64::Equal, target); // true if boolean value is 'true'
-}
-
-// Note: fallthrough label should be placed after this condition
-inline void jumpIfTruthy(AssemblyBuilderX64& build, int ri, Label& target, Label& fallthrough)
-{
-    jumpIfTagIs(build, ri, LUA_TNIL, fallthrough);   // false if nil
-    jumpIfTagIsNot(build, ri, LUA_TBOOLEAN, target); // true if not nil or boolean
-
-    build.cmp(luauRegValueInt(ri), 0);
-    build.jcc(ConditionX64::NotEqual, target); // true if boolean value is 'true'
 }
 
 // Decodes an encoded NaN-tag word in dst in-place to a 0..15 base lua_Type value, clobbering tmp.

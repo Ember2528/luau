@@ -639,8 +639,8 @@ reentry:
                     }
 
                     // fast-path: user data with C __index TM
-                    const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    const TValue* fn;
+                    if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -669,7 +669,7 @@ reentry:
 
                         fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
 
-                        if (fn && ttisfunction(fn) && clvalue(fn)->isC)
+                        if (fn && iscfunction(fn))
                         {
                             // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                             LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -771,7 +771,7 @@ reentry:
                 {
                     // fast-path: user data with C __newindex TM
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 4 < L->stack + L->stacksize);
@@ -1390,8 +1390,12 @@ reentry:
                 VM_CASE_INSTRUCTION insn = *pc++;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-                pc += l_isfalse(ra) ? 0 : LUAU_INSN_D(insn);
-                VM_ASSERT_PC(pc);
+                if (!l_isfalse(ra))
+                {
+                    pc += LUAU_INSN_D(insn);
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 VM_NEXT();
             }
 
@@ -1400,8 +1404,12 @@ reentry:
                 VM_CASE_INSTRUCTION insn = *pc++;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-                pc += l_isfalse(ra) ? LUAU_INSN_D(insn) : 0;
-                VM_ASSERT_PC(pc);
+                if (l_isfalse(ra))
+                {
+                    pc += LUAU_INSN_D(insn);
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 VM_NEXT();
             }
 
@@ -1418,12 +1426,8 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-                        pc += LUAU_INSN_D(insn);
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
                     case LUA_TBOOLEAN:
-                        pc += bvalue(ra) == bvalue(rb) ? LUAU_INSN_D(insn) : 1;
+                        pc += LUAU_INSN_D(insn);
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
 
@@ -1478,7 +1482,7 @@ reentry:
                                 VM_ASSERT_PC(pc);
                                 VM_NEXT();
                             }
-                            else if (ttisfunction(fn) && clvalue(fn)->isC)
+                            else if (iscfunction(fn))
                             {
                                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                                 LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -1546,12 +1550,8 @@ reentry:
                     switch (ttype(ra))
                     {
                     case LUA_TNIL:
-                        pc += 1;
-                        VM_ASSERT_PC(pc);
-                        VM_NEXT();
-
                     case LUA_TBOOLEAN:
-                        pc += bvalue(ra) != bvalue(rb) ? LUAU_INSN_D(insn) : 1;
+                        pc += 1;
                         VM_ASSERT_PC(pc);
                         VM_NEXT();
 
@@ -1606,7 +1606,7 @@ reentry:
                                 VM_ASSERT_PC(pc);
                                 VM_NEXT();
                             }
-                            else if (ttisfunction(fn) && clvalue(fn)->isC)
+                            else if (iscfunction(fn))
                             {
                                 // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                                 LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -1817,7 +1817,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_ADD)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_ADD)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -1863,7 +1863,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_SUB)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_SUB)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -1924,7 +1924,7 @@ reentry:
                     // fast-path for userdata with C functions
                     StkId rbc = ttisnumber(rb) ? rc : rb;
                     const TValue* fn = 0;
-                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_MUL)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_MUL)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -1985,7 +1985,7 @@ reentry:
                     // fast-path for userdata with C functions
                     StkId rbc = ttisnumber(rb) ? rc : rb;
                     const TValue* fn = 0;
-                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_DIV)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_DIV)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -2032,7 +2032,7 @@ reentry:
                     // fast-path for userdata with C functions
                     StkId rbc = ttisnumber(rb) ? rc : rb;
                     const TValue* fn = 0;
-                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_IDIV)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rbc) && (fn = luaT_gettmbyobj(L, rbc, TM_IDIV)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -2164,7 +2164,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_MUL)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_MUL)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -2210,7 +2210,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_DIV)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_DIV)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -2256,7 +2256,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_IDIV)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_IDIV)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 3 < L->stack + L->stacksize);
@@ -2421,7 +2421,7 @@ reentry:
                 {
                     // fast-path for userdata with C functions
                     const TValue* fn = 0;
-                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_UNM)) && ttisfunction(fn) && clvalue(fn)->isC)
+                    if (ttisuserdata(rb) && (fn = luaT_gettmbyobj(L, rb, TM_UNM)) && iscfunction(fn))
                     {
                         // note: it's safe to push arguments past top for complicated reasons (see top of the file)
                         LUAU_ASSERT(L->top + 2 < L->stack + L->stacksize);
@@ -3434,7 +3434,8 @@ reentry:
                 uint32_t aux = *pc;
                 VM_CASE_STKID ra = VM_REG(LUAU_INSN_A(insn));
 
-                pc += int(ttisboolean(ra) && bvalue(ra) == int(LUAU_INSN_AUX_KB(aux))) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
+                uint32_t expected = LUA_NANTAG_FALSE | (LUAU_INSN_AUX_KB(aux) ? LUA_NANTAG_SUB_BIT : 0u);
+                pc += int(ra->tt.bits == expected) != LUAU_INSN_AUX_NOT(aux) ? LUAU_INSN_D(insn) : 1;
                 VM_ASSERT_PC(pc);
                 VM_NEXT();
             }
@@ -3737,7 +3738,7 @@ reentry:
                 uint32_t funid = *pc++;
                 StkId ra = VM_REG(LUAU_INSN_A(insn));
 
-                if (LUAU_UNLIKELY(!ttisfunction(ra)))
+                if (LUAU_UNLIKELY(!isLfunction(ra)))
                 {
                     pc += LUAU_INSN_D(insn) - 1;
                     VM_ASSERT_PC(pc);
@@ -3745,7 +3746,7 @@ reentry:
                 }
 
                 Closure* ccl = clvalue(ra);
-                if (ccl->isC || ccl->l.p->funid != funid)
+                if (ccl->l.p->funid != funid)
                     pc += LUAU_INSN_D(insn) - 1;
 
                 VM_ASSERT_PC(pc);
@@ -4062,17 +4063,20 @@ void luau_finishop(lua_State* L)
 
 int luau_precall(lua_State* L, StkId func, int nresults)
 {
-    if (!ttisfunction(func))
+    bool is_lua = isLfunction(func);
+    if (LUAU_UNLIKELY(!is_lua && !iscfunction(func)))
     {
         luaV_tryfuncTM(L, func);
         // L->top is incremented by tryfuncTM
+        is_lua = isLfunction(func);
     }
 
     Closure* ccl = clvalue(func);
+    LUAU_ASSERT(is_lua == !ccl->isC);
 
     CallInfo* ci = incr_ci(L);
     ci->func = func;
-    ci->p = getproto(ccl);
+    ci->p = is_lua ? ccl->l.p : NULL;
     ci->base = func + 1;
     ci->top = L->top + ccl->stacksize;
     ci->savedpc = NULL;
@@ -4085,7 +4089,7 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     luaD_checkstackfornewci(L, ccl->stacksize);
     LUAU_ASSERT(ci->top <= L->stack_last);
 
-    if (!ccl->isC)
+    if (is_lua)
     {
         Proto* p = ccl->l.p;
 

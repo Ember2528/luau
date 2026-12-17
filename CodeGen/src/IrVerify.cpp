@@ -18,6 +18,171 @@ namespace Luau
 namespace CodeGen
 {
 
+static bool canSkipAcrossBoolStore(const IrInst& mid, IrOp dst)
+{
+    if (isPseudo(mid.cmd))
+        return true;
+
+    for (const IrOp& op : mid.ops)
+    {
+        if (op == dst)
+            return false;
+    }
+
+    switch (mid.cmd)
+    {
+    case IrCmd::LOAD_TAG:
+    case IrCmd::LOAD_POINTER:
+    case IrCmd::LOAD_DOUBLE:
+    case IrCmd::LOAD_INT:
+    case IrCmd::LOAD_FLOAT:
+    case IrCmd::LOAD_TVALUE:
+    case IrCmd::GET_UPVALUE:
+        return dst.kind == IrOpKind::VmReg;
+    case IrCmd::ADD_INT:
+    case IrCmd::SUB_INT:
+    case IrCmd::ADD_NUM:
+    case IrCmd::SUB_NUM:
+    case IrCmd::MUL_NUM:
+    case IrCmd::DIV_NUM:
+    case IrCmd::IDIV_NUM:
+    case IrCmd::MOD_NUM:
+    case IrCmd::MIN_NUM:
+    case IrCmd::MAX_NUM:
+    case IrCmd::UNM_NUM:
+    case IrCmd::FLOOR_NUM:
+    case IrCmd::CEIL_NUM:
+    case IrCmd::ROUND_NUM:
+    case IrCmd::SQRT_NUM:
+    case IrCmd::ABS_NUM:
+    case IrCmd::NOT_ANY:
+    case IrCmd::CMP_ANY:
+    case IrCmd::CMP_TAG:
+    case IrCmd::CMP_SPLIT_TVALUE:
+    case IrCmd::INT_TO_NUM:
+    case IrCmd::UINT_TO_NUM:
+    case IrCmd::NUM_TO_INT:
+    case IrCmd::NUM_TO_UINT:
+    case IrCmd::NUM_TO_FLOAT:
+    case IrCmd::FLOAT_TO_NUM:
+    case IrCmd::BITAND_UINT:
+    case IrCmd::BITXOR_UINT:
+    case IrCmd::BITOR_UINT:
+    case IrCmd::BITNOT_UINT:
+    case IrCmd::BITLSHIFT_UINT:
+    case IrCmd::BITRSHIFT_UINT:
+    case IrCmd::BITARSHIFT_UINT:
+    case IrCmd::BITLROTATE_UINT:
+    case IrCmd::BITRROTATE_UINT:
+    case IrCmd::BITCOUNTLZ_UINT:
+    case IrCmd::BITCOUNTRZ_UINT:
+    case IrCmd::BYTESWAP_UINT:
+    case IrCmd::SELECT_NUM:
+    case IrCmd::SELECT_VEC:
+    case IrCmd::SELECT_IF_TRUTHY:
+    case IrCmd::GET_ARR_ADDR:
+    case IrCmd::GET_SLOT_NODE_ADDR:
+    case IrCmd::GET_HASH_NODE_ADDR:
+    case IrCmd::GET_CLOSURE_UPVAL_ADDR:
+    case IrCmd::GET_CACHED_IMPORT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Fuse adjacent STORE_INT(dst, val) + STORE_TAG(dst, LUA_TBOOLEAN) pairs (in either order, including those
+// emitted by host userdata hooks) into a single STORE_SPLIT_TVALUE(dst, LUA_TBOOLEAN, val) before constprop.
+void fuseBooleanTagStores(IrFunction& function)
+{
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if (inst.cmd != IrCmd::STORE_TAG || OP_B(inst).kind != IrOpKind::Constant)
+                continue;
+
+            const IrConst& tagConst = function.constOp(OP_B(inst));
+            if (tagConst.kind != IrConstKind::Tag || tagConst.valueTag != LUA_TBOOLEAN)
+                continue;
+
+            IrOp dst = OP_A(inst);
+            uint32_t storeIntIdx = kInvalidInstIdx;
+            bool fuseForward = false;
+
+            for (uint32_t j = index; j > block.start;)
+            {
+                --j;
+                IrInst& prev = function.instructions[j];
+                if (prev.cmd == IrCmd::STORE_INT && OP_A(prev) == dst)
+                {
+                    storeIntIdx = j;
+                    break;
+                }
+                if (!canSkipAcrossBoolStore(prev, dst))
+                    break;
+            }
+
+            if (storeIntIdx == kInvalidInstIdx)
+            {
+                for (uint32_t j = index + 1; j <= block.finish; ++j)
+                {
+                    IrInst& nextInst = function.instructions[j];
+                    if (nextInst.cmd == IrCmd::STORE_INT && OP_A(nextInst) == dst)
+                    {
+                        storeIntIdx = j;
+                        fuseForward = true;
+                        break;
+                    }
+                    if (!canSkipAcrossBoolStore(nextInst, dst))
+                        break;
+                }
+            }
+
+            if (storeIntIdx != kInvalidInstIdx)
+            {
+                IrOp tagOp = OP_B(inst);
+                IrOp valOp = OP_B(function.instructions[storeIntIdx]);
+                if (fuseForward)
+                {
+                    replace(function, block, storeIntIdx, IrInst{IrCmd::STORE_SPLIT_TVALUE, {dst, tagOp, valOp}});
+                    kill(function, inst);
+                }
+                else
+                {
+                    replace(function, block, index, IrInst{IrCmd::STORE_SPLIT_TVALUE, {dst, tagOp, valOp}});
+                    kill(function, function.instructions[storeIntIdx]);
+                }
+            }
+        }
+    }
+}
+
+// Under split FALSE/TRUE NaNTag encoding, CHECK_TRUTHY and NOT_ANY with a dynamic tag
+// inspect only OP_A (tt.bits) and never read OP_B (value.b). Drop OP_B so dead LOAD_INTs are removed.
+void optimizeTagTruthiness(IrFunction& function)
+{
+    for (IrBlock& block : function.blocks)
+    {
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if ((inst.cmd == IrCmd::CHECK_TRUTHY || inst.cmd == IrCmd::NOT_ANY) && OP_A(inst).kind != IrOpKind::Constant &&
+                OP_B(inst).kind != IrOpKind::Undef)
+            {
+                replace(function, OP_B(inst), IrOp{IrOpKind::Undef, 0});
+            }
+        }
+    }
+}
+
 namespace
 {
 
@@ -638,11 +803,21 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 if (!isSafeOp(OP_B(inst)))
                     return false;
                 break;
+            case IrCmd::CHECK_TRUTHY:
+            case IrCmd::NOT_ANY:
+            {
+                uint8_t tag = 0;
+                if (getConstTag(function, OP_A(inst), tag) && tag == LUA_TBOOLEAN && OP_B(inst).kind == IrOpKind::Undef)
+                    return false;
+                break;
+            }
             case IrCmd::STORE_TAG:
             case IrCmd::STORE_SPLIT_TVALUE:
             {
                 uint8_t tag = 0;
                 if (!getConstTag(function, OP_B(inst), tag))
+                    return false;
+                if (inst.cmd == IrCmd::STORE_TAG && tag == LUA_TBOOLEAN)
                     return false;
                 if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && (LUA_VECTOR_DOUBLE == 0) && tag == LUA_TVECTOR)
                     return false;

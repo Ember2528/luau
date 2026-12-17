@@ -1845,7 +1845,7 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
                 IrInst& prev = function.instructions[prevIdx];
 
                 // Unpack the STORE_TVALUE of a TAG_VECTOR value (under NaN-tagging, keep TAG_VECTOR on lane 3 so canonical NaN bits match VM)
-                if (prev.cmd == IrCmd::TAG_VECTOR && ((LUA_VECTOR_DOUBLE == 1) || component < 3))
+                if (prev.cmd == IrCmd::TAG_VECTOR && (LUA_VECTOR_DOUBLE == 1 || component < 3))
                 {
                     if (function.asInstOp(OP_A(prev)))
                         prevIdx = OP_A(prev).index;
@@ -2308,6 +2308,10 @@ static void constPropInInst(ConstPropState& state, IrBuilder& build, IrFunction&
             else if (tag != LUA_TBOOLEAN)
                 replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         }
+        break;
+    case IrCmd::JUMP_EQ_LCLOSURE:
+        if (uint8_t tag = state.tryGetTag(OP_A(inst)); tag != 0xff && tag != LUA_TFUNCTION)
+            replace(function, block, index, {IrCmd::JUMP, {OP_C(inst)}});
         break;
     case IrCmd::JUMP_EQ_TAG:
     {

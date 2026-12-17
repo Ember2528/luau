@@ -181,8 +181,7 @@ void translateInstLoadB(IrBuilder& build, const Instruction* pc, int pcpos)
 {
     int ra = LUAU_INSN_A(*pc);
 
-    build.inst(IrCmd::STORE_INT, build.vmReg(ra), build.constInt(LUAU_INSN_B(*pc)));
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), build.constInt(LUAU_INSN_B(*pc)));
 
     if (int target = LUAU_INSN_C(*pc))
         build.inst(IrCmd::JUMP, build.blockAtInst(pcpos + 1 + target));
@@ -207,8 +206,7 @@ static void translateInstLoadConstant(IrBuilder& build, int ra, int k)
     }
     else if (ttype(&protok) == LUA_TBOOLEAN)
     {
-        build.inst(IrCmd::STORE_INT, build.vmReg(ra), build.constInt(bvalue(&protok)));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
+        build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), build.constInt(bvalue(&protok)));
     }
     else if (ttype(&protok) == LUA_TNUMBER)
     {
@@ -353,8 +351,7 @@ void translateInstJumpIfEqShortcut(IrBuilder& build, const Instruction* pc, int 
             build.cond(not_ ? IrCondition::NotEqual : IrCondition::Equal)
         );
 
-        build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
-        build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
+        build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
         build.inst(IrCmd::JUMP, next);
 
         // If we don't need a fallback, we are done
@@ -374,8 +371,7 @@ void translateInstJumpIfEqShortcut(IrBuilder& build, const Instruction* pc, int 
     if (not_)
         result = build.inst(IrCmd::SUB_INT, build.constInt(1), result);
 
-    build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
     build.inst(IrCmd::JUMP, next);
 }
 
@@ -473,8 +469,7 @@ void translateInstJumpxEqNilShortcut(IrBuilder& build, const Instruction* pc, in
 
     IrOp result = build.inst(IrCmd::CMP_TAG, ta, build.constTag(LUA_TNIL), build.cond(not_ ? IrCondition::NotEqual : IrCondition::Equal));
 
-    build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
-    build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
     build.inst(IrCmd::JUMP, next);
 
     // Fallthrough in original bytecode is implicit, so we start next internal block here
@@ -525,8 +520,7 @@ void translateInstJumpxEqBShortcut(IrBuilder& build, const Instruction* pc, int 
     IrOp result =
         build.inst(IrCmd::CMP_SPLIT_TVALUE, ta, build.constTag(LUA_TBOOLEAN), va, vb, build.cond(not_ ? IrCondition::NotEqual : IrCondition::Equal));
 
-    build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
-    build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
     build.inst(IrCmd::JUMP, next);
 
     // Fallthrough in original bytecode is implicit, so we start next internal block here
@@ -586,8 +580,7 @@ void translateInstJumpxEqNShortcut(IrBuilder& build, const Instruction* pc, int 
     IrOp result =
         build.inst(IrCmd::CMP_SPLIT_TVALUE, ta, build.constTag(LUA_TNUMBER), va, vb, build.cond(not_ ? IrCondition::NotEqual : IrCondition::Equal));
 
-    build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
-    build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
     build.inst(IrCmd::JUMP, next);
 
     // Fallthrough in original bytecode is implicit, so we start next internal block here
@@ -636,8 +629,7 @@ void translateInstJumpxEqSShortcut(IrBuilder& build, const Instruction* pc, int 
     IrOp result =
         build.inst(IrCmd::CMP_SPLIT_TVALUE, ta, build.constTag(LUA_TSTRING), va, vb, build.cond(not_ ? IrCondition::NotEqual : IrCondition::Equal));
 
-    build.inst(IrCmd::STORE_TAG, build.vmReg(rr), build.constTag(LUA_TBOOLEAN));
-    build.inst(IrCmd::STORE_INT, build.vmReg(rr), result);
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(rr), build.constTag(LUA_TBOOLEAN), result);
     build.inst(IrCmd::JUMP, next);
 
     // Fallthrough in original bytecode is implicit, so we start next internal block here
@@ -1153,8 +1145,7 @@ void translateInstNot(IrBuilder& build, const Instruction* pc)
 
     IrOp va = build.inst(IrCmd::NOT_ANY, tb, vb);
 
-    build.inst(IrCmd::STORE_INT, build.vmReg(ra), va);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TBOOLEAN));
+    build.inst(IrCmd::STORE_SPLIT_TVALUE, build.vmReg(ra), build.constTag(LUA_TBOOLEAN), va);
 }
 
 void translateInstMinus(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -2671,8 +2662,7 @@ void translateInstCmpProto(IrBuilder& build, const Instruction* pc, int pcpos)
     IrOp next = build.blockAtInst(pcpos + 2);
     IrOp checkFunId = build.block(IrBlockKind::Internal);
 
-    IrOp ta = build.inst(IrCmd::LOAD_TAG, build.vmReg(ra));
-    build.inst(IrCmd::JUMP_EQ_TAG, ta, build.constTag(LUA_TFUNCTION), checkFunId, target);
+    build.inst(IrCmd::JUMP_EQ_LCLOSURE, build.vmReg(ra), checkFunId, target);
 
     build.beginBlock(checkFunId);
     IrOp ccl = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra));

@@ -397,6 +397,12 @@ enum class IrCmd : uint8_t
     // C: block (if false)
     JUMP_IF_FALSY,
 
+    // Jump if TValue is a Lua closure (excludes C closures)
+    // A: Rn
+    // B: block (if true)
+    // C: block (if false)
+    JUMP_EQ_LCLOSURE,
+
     // Jump if tags are equal
     // A, B: tag
     // C: block (if true)

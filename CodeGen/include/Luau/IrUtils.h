@@ -30,6 +30,7 @@ inline bool isBlockTerminator(IrCmd cmd)
     case IrCmd::JUMP:
     case IrCmd::JUMP_IF_TRUTHY:
     case IrCmd::JUMP_IF_FALSY:
+    case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
     case IrCmd::JUMP_CMP_INT64:
@@ -280,6 +281,7 @@ bool isEntryBlock(const IrBlock& block);
 
 // Returns true iff cmd produces a 128-bit inline float vector value in an SSA register
 bool isInlineVectorProducer(IrCmd cmd);
+bool isZeroOneBoolProducer(const IrFunction& function, IrOp op);
 
 // Returns true iff inst locally guarantees a valid inline vector TValue (safe w-lane without TAG_VECTOR)
 bool isLocallySafeInlineVector(IrFunction& function, const IrInst& inst);
