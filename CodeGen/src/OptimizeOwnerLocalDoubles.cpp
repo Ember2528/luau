@@ -79,6 +79,7 @@ bool isHeapMutatingCmd(IrCmd cmd, const IrInst& inst)
         return inst.ops.empty() || inst.ops[0].kind != IrOpKind::VmReg;
     case IrCmd::SET_UPVALUE:
     case IrCmd::TABLE_SETNUM:
+    case IrCmd::SET_DENSE_VEC:
         return true;
     default:
         return isCallOrRegClobber(cmd);
@@ -720,6 +721,10 @@ void optimizeOwnerLocalDoubles(IrFunction& function)
                     pushTargetEdge(OP_D(inst), (tag == LUA_TVECTOR) ? checkedReg : -1, kHintNonVec);
                     break;
                 }
+                case IrCmd::GET_DENSE_VEC:
+                    pushTargetEdge(OP_D(inst), -1, kHintUnknown);
+                    setRegHint(vmRegOp(OP_C(inst)), kHintVec);
+                    break;
                 default:
                 {
                     OwnerRegDefResetVisitor resetVisitor{regState.data(), regVersion.data(), regCount};
@@ -1203,6 +1208,11 @@ void annotateKnownVectorStores(IrFunction& function, const std::vector<uint32_t>
                     }
                     break;
                 }
+                case IrCmd::GET_DENSE_VEC:
+                    if (updateEdges && OP_D(inst).kind == IrOpKind::Block)
+                        changed |= mergeEdge(OP_D(inst).index, regVec.data());
+                    setVec(vmRegOp(OP_C(inst)), 1);
+                    break;
                 default:
                 {
                     struct ResetVecVisitor

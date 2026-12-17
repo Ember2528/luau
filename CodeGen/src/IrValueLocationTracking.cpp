@@ -192,6 +192,9 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::GET_CACHED_IMPORT:
         invalidateRestoreOp(OP_A(inst), /*skipValueInvalidation*/ false);
         break;
+    case IrCmd::GET_DENSE_VEC:
+        invalidateRestoreOp(OP_C(inst), /*skipValueInvalidation*/ false);
+        break;
     case IrCmd::CONCAT:
         invalidateRestoreVmRegs(vmRegOp(OP_A(inst)), function.uintOp(OP_B(inst)));
         break;
@@ -250,6 +253,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::JUMP_EQ_LCLOSURE:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::SET_TABLE:
+    case IrCmd::SET_DENSE_VEC:
     case IrCmd::SET_UPVALUE:
     case IrCmd::INTERRUPT:
     case IrCmd::BARRIER_OBJ:

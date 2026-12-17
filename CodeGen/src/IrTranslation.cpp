@@ -1753,7 +1753,13 @@ void translateInstForGLoopIpairs(IrBuilder& build, const Instruction* pc, int pc
 
     IrOp loopRepeat = build.blockAtInst(getJumpTarget(*pc, pcpos));
     IrOp loopExit = build.blockAtInst(pcpos + getOpLength(LuauOpcode(LUAU_INSN_OP(*pc))));
+#if LUA_VECTOR_DOUBLE == 1
+    IrOp arrayEnd = build.fallbackBlock(pcpos);
+    IrOp denseInext = build.fallbackBlock(pcpos);
     IrOp fallback = build.fallbackBlock(pcpos);
+#else
+    IrOp fallback = build.fallbackBlock(pcpos);
+#endif
 
     IrOp hasElem = build.block(IrBlockKind::Internal);
 
@@ -1769,8 +1775,12 @@ void translateInstForGLoopIpairs(IrBuilder& build, const Instruction* pc, int pc
 
     IrOp elemPtr = build.inst(IrCmd::GET_ARR_ADDR, table, index);
 
-    // Terminate if array has ended
+    // Terminate if array has ended (or dispatch to dense double-vector fast path when present)
+#if LUA_VECTOR_DOUBLE == 1
+    build.inst(IrCmd::CHECK_ARRAY_SIZE, table, index, arrayEnd);
+#else
     build.inst(IrCmd::CHECK_ARRAY_SIZE, table, index, loopExit);
+#endif
 
     // Terminate if element is nil
     IrOp elemTag = build.inst(IrCmd::LOAD_TAG, elemPtr);
@@ -1793,6 +1803,23 @@ void translateInstForGLoopIpairs(IrBuilder& build, const Instruction* pc, int pc
     build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra + 4), elemTV);
 
     build.inst(IrCmd::JUMP, loopRepeat);
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.beginBlock(arrayEnd);
+    IrOp endTable = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra + 1));
+    build.inst(IrCmd::JUMP_IF_DENSE_VEC, endTable, denseInext, loopExit);
+
+    build.beginBlock(denseInext);
+    IrOp denseTable = build.inst(IrCmd::LOAD_POINTER, build.vmReg(ra + 1));
+    IrOp denseIndex = build.inst(IrCmd::LOAD_INT, build.vmReg(ra + 2));
+    build.inst(IrCmd::GET_DENSE_VEC, denseTable, denseIndex, build.vmReg(ra + 4), loopExit);
+
+    IrOp denseNextIndex = build.inst(IrCmd::ADD_INT, denseIndex, build.constInt(1));
+    build.inst(IrCmd::STORE_INT, build.vmReg(ra + 2), denseNextIndex);
+    build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra + 3), build.inst(IrCmd::INT_TO_NUM, denseNextIndex));
+    build.inst(IrCmd::STORE_TAG, build.vmReg(ra + 3), build.constTag(LUA_TNUMBER));
+    build.inst(IrCmd::JUMP, loopRepeat);
+#endif
 
     build.beginBlock(fallback);
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(pcpos + 1));
@@ -1818,6 +1845,9 @@ void translateInstGetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+    IrOp denseFallback = build.fallbackBlock(pcpos);
+#endif
     IrOp fallback = build.fallbackBlock(pcpos);
 
     IrOp tb = build.inst(IrCmd::LOAD_TAG, build.vmReg(rb));
@@ -1825,7 +1855,11 @@ void translateInstGetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
 
     IrOp vb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
 
+#if LUA_VECTOR_DOUBLE == 1
+    build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, build.constInt(c), denseFallback);
+#else
     build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, build.constInt(c), fallback);
+#endif
     build.inst(IrCmd::CHECK_NO_METATABLE, vb, fallback);
 
     IrOp arrEl = build.inst(IrCmd::GET_ARR_ADDR, vb, build.constInt(0));
@@ -1839,6 +1873,13 @@ void translateInstGetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(pcpos + 1));
     build.inst(IrCmd::GET_TABLE, build.vmReg(ra), build.vmReg(rb), build.constUint(c + 1));
     build.inst(IrCmd::JUMP, next);
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.beginBlock(denseFallback);
+    IrOp denseVb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    build.inst(IrCmd::GET_DENSE_VEC, denseVb, build.constInt(c), build.vmReg(ra), fallback);
+    build.inst(IrCmd::JUMP, next);
+#endif
 }
 
 void translateInstSetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -1856,6 +1897,9 @@ void translateInstSetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+    IrOp denseFallback = build.fallbackBlock(pcpos);
+#endif
     IrOp fallback = build.fallbackBlock(pcpos);
 
     IrOp tb = build.inst(IrCmd::LOAD_TAG, build.vmReg(rb));
@@ -1863,7 +1907,11 @@ void translateInstSetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
 
     IrOp vb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
 
+#if LUA_VECTOR_DOUBLE == 1
+    build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, build.constInt(c), denseFallback);
+#else
     build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, build.constInt(c), fallback);
+#endif
     build.inst(IrCmd::CHECK_NO_METATABLE, vb, fallback);
     build.inst(IrCmd::CHECK_READONLY, vb, fallback);
 
@@ -1880,6 +1928,13 @@ void translateInstSetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(pcpos + 1));
     build.inst(IrCmd::SET_TABLE, build.vmReg(ra), build.vmReg(rb), build.constUint(c + 1));
     build.inst(IrCmd::JUMP, next);
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.beginBlock(denseFallback);
+    IrOp denseVb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    build.inst(IrCmd::SET_DENSE_VEC, denseVb, build.constInt(c), build.vmReg(ra), fallback);
+    build.inst(IrCmd::JUMP, next);
+#endif
 }
 
 void translateInstGetTable(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -1897,6 +1952,9 @@ void translateInstGetTable(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+    IrOp denseFallback = build.fallbackBlock(pcpos);
+#endif
     IrOp fallback = build.fallbackBlock(pcpos);
 
     IrOp tb = build.inst(IrCmd::LOAD_TAG, build.vmReg(rb));
@@ -1912,7 +1970,11 @@ void translateInstGetTable(IrBuilder& build, const Instruction* pc, int pcpos)
 
     index = build.inst(IrCmd::SUB_INT, index, build.constInt(1));
 
+#if LUA_VECTOR_DOUBLE == 1
+    build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, index, denseFallback);
+#else
     build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, index, fallback);
+#endif
     build.inst(IrCmd::CHECK_NO_METATABLE, vb, fallback);
 
     IrOp arrEl = build.inst(IrCmd::GET_ARR_ADDR, vb, index);
@@ -1926,6 +1988,16 @@ void translateInstGetTable(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(pcpos + 1));
     build.inst(IrCmd::GET_TABLE, build.vmReg(ra), build.vmReg(rb), build.vmReg(rc));
     build.inst(IrCmd::JUMP, next);
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.beginBlock(denseFallback);
+    IrOp denseVb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    IrOp denseVc = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(rc));
+    IrOp denseIdx = build.inst(IrCmd::NUM_TO_INT, denseVc);
+    denseIdx = build.inst(IrCmd::SUB_INT, denseIdx, build.constInt(1));
+    build.inst(IrCmd::GET_DENSE_VEC, denseVb, denseIdx, build.vmReg(ra), fallback);
+    build.inst(IrCmd::JUMP, next);
+#endif
 }
 
 void translateInstSetTable(IrBuilder& build, const Instruction* pc, int pcpos)
@@ -1943,6 +2015,9 @@ void translateInstSetTable(IrBuilder& build, const Instruction* pc, int pcpos)
         return;
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+    IrOp denseFallback = build.fallbackBlock(pcpos);
+#endif
     IrOp fallback = build.fallbackBlock(pcpos);
 
     IrOp tb = build.inst(IrCmd::LOAD_TAG, build.vmReg(rb));
@@ -1958,7 +2033,11 @@ void translateInstSetTable(IrBuilder& build, const Instruction* pc, int pcpos)
 
     index = build.inst(IrCmd::SUB_INT, index, build.constInt(1));
 
+#if LUA_VECTOR_DOUBLE == 1
+    build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, index, denseFallback);
+#else
     build.inst(IrCmd::CHECK_ARRAY_SIZE, vb, index, fallback);
+#endif
     build.inst(IrCmd::CHECK_NO_METATABLE, vb, fallback);
     build.inst(IrCmd::CHECK_READONLY, vb, fallback);
 
@@ -1975,6 +2054,16 @@ void translateInstSetTable(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::SET_SAVEDPC, build.constUint(pcpos + 1));
     build.inst(IrCmd::SET_TABLE, build.vmReg(ra), build.vmReg(rb), build.vmReg(rc));
     build.inst(IrCmd::JUMP, next);
+
+#if LUA_VECTOR_DOUBLE == 1
+    build.beginBlock(denseFallback);
+    IrOp denseVb = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+    IrOp denseVc = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(rc));
+    IrOp denseIdx = build.inst(IrCmd::NUM_TO_INT, denseVc);
+    denseIdx = build.inst(IrCmd::SUB_INT, denseIdx, build.constInt(1));
+    build.inst(IrCmd::SET_DENSE_VEC, denseVb, denseIdx, build.vmReg(ra), fallback);
+    build.inst(IrCmd::JUMP, next);
+#endif
 }
 
 void translateInstGetImport(IrBuilder& build, const Instruction* pc, int pcpos)
