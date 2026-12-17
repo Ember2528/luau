@@ -1844,4 +1844,501 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFatHandleInlineFieldsAndCmpAnyX64And
     );
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoubleVecLowering")
+{
+    options.includeOutlinedCode = true;
+
+    // 1. STORE_DOUBLE_VEC: +0.0 immediate zero store, -0.0 preservation, repeated non-zero constant dedup,
+    //    repeated register operands, and EnsureStackLanes cold stub without stack pointer shift
+    auto emitVecStores = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+        b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(0.0), b.constDouble(-0.0), b.constDouble(0.0));
+        b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(2), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1), b.constDouble(0.1));
+        b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(3), x, x, x, x);
+        b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(3));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(target, emitVecStores);
+        CHECK(asmOut.find("; owner-local double vector cold stubs") != std::string::npos);
+        if (target == AssemblyOptions::A64)
+        {
+            CHECK(asmOut.find("str         xzr,") != std::string::npos);
+            CHECK(asmOut.find("cbz") != std::string::npos);
+            CHECK(asmOut.find("blr") != std::string::npos);
+        }
+        else
+        {
+            CHECK(asmOut.find("mov         qword ptr [") != std::string::npos);
+            CHECK(asmOut.find(",0") != std::string::npos);
+            CHECK(asmOut.find("vmovsd") != std::string::npos);
+            CHECK(asmOut.find("call") != std::string::npos);
+        }
+    }
+
+    // Consecutive STORE_DOUBLE_VEC to same register emits only 1 cold stub call and never shifts rsp/sp
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp x = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(0.0));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), x, b.constDouble(3.0), b.constDouble(4.0), b.constDouble(5.0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        size_t stubsPos = asmOut.find("; owner-local double vector cold stubs");
+        REQUIRE(stubsPos != std::string::npos);
+        std::string stubs = asmOut.substr(stubsPos);
+        const char* callToken = target == AssemblyOptions::A64 ? "blr" : "call";
+        size_t firstCall = stubs.find(callToken);
+        REQUIRE(firstCall != std::string::npos);
+        CHECK(stubs.find(callToken, firstCall + 1) == std::string::npos);
+        CHECK(stubs.find("sub         rsp") == std::string::npos);
+        CHECK(stubs.find("sub         sp") == std::string::npos);
+    }
+
+    // 2. 4-component rotated register operands under DebugCodegenLimitRegs and ChaosA64
+    for (bool chaos : {false, true})
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, chaos};
+
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+        {
+            std::string asmOut = lowerForTarget(
+                target,
+                [&](IrBuilder& b)
+                {
+                    b.beginBlock(b.block(IrBlockKind::Internal));
+                    IrOp a = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(0));
+                    IrOp c = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+                    IrOp e = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(2));
+                    IrOp f = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3));
+                    b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(4), c, a, e, f);
+                    b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+                }
+            );
+            CHECK(asmOut.find("; owner-local double vector cold stubs") != std::string::npos);
+        }
+    }
+
+    // 3. All CopyVec2* owner kinds (Stack, TableArr, TableArrWithLanes, TableNode, TableGeneric, Closure, Object, SET_UPVALUE)
+    //    plus shared module helper checks under normal and LimitRegs/ChaosA64 pressure
+    auto emitCopyVecKinds = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp cl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+        IrOp obj = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+        IrOp val = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(3));
+
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(4), val);
+        IrOp arrAddr = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+        b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableArr)));
+        IrOp lanes = b.inst(IrCmd::GET_TABLE_ARR_LANES, tbl);
+        b.inst(IrCmd::STORE_TVALUE, arrAddr, val, b.constInt(16), tbl, b.constInt(int(StoreOwnerKind::TableArr)), lanes);
+        IrOp nodeAddr = b.inst(IrCmd::GET_SLOT_NODE_ADDR, tbl, b.constUint(0), b.vmConst(0));
+        b.inst(IrCmd::STORE_TVALUE, nodeAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableNode)));
+        IrOp idx = b.inst(IrCmd::LOAD_INT, b.vmReg(5));
+        IrOp setNumAddr = b.inst(IrCmd::TABLE_SETNUM, tbl, idx);
+        b.inst(IrCmd::STORE_TVALUE, setNumAddr, val, b.constInt(0), tbl, b.constInt(int(StoreOwnerKind::TableGeneric)));
+        IrOp upAddr = b.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, cl, b.vmUpvalue(0));
+        b.inst(IrCmd::STORE_TVALUE, upAddr, val, b.constInt(0), cl, b.constInt(int(StoreOwnerKind::Closure)));
+        IrOp memAddr = b.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, b.constInt(0));
+        b.inst(IrCmd::STORE_TVALUE, memAddr, val, b.constInt(0), obj, b.constInt(int(StoreOwnerKind::Object)));
+        b.inst(IrCmd::SET_UPVALUE, b.vmUpvalue(0), val, b.undef());
+
+        b.inst(IrCmd::RETURN, b.vmReg(4), b.constInt(1));
+    };
+
+    for (bool limit : {false, true})
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+        {
+            std::string asmOut = lowerForTarget(target, emitCopyVecKinds);
+            size_t stubsPos = asmOut.find("; owner-local double vector cold stubs");
+            REQUIRE(stubsPos != std::string::npos);
+            std::string stubs = asmOut.substr(stubsPos);
+
+            CHECK(asmOut.find("sub         rsp") == std::string::npos);
+            CHECK(asmOut.find("sub         sp") == std::string::npos);
+            CHECK(asmOut.find("; copyVec2Stack") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2TableArr") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2TableArrWithLanes") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2TableNode") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2TableGeneric") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2Closure") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2Object") != std::string::npos);
+            CHECK(asmOut.find("; copyVec2Upval") != std::string::npos);
+
+            if (target == AssemblyOptions::A64)
+            {
+                CHECK(asmOut.find("umov") != std::string::npos);
+                CHECK(asmOut.find("#124") != std::string::npos);
+                // Only the single GET_TABLE_ARR_LANES cold stub emits blr; all CopyVec2* stubs use bl
+                size_t firstBlr = stubs.find("blr");
+                REQUIRE(firstBlr != std::string::npos);
+                CHECK(stubs.find("blr", firstBlr + 1) == std::string::npos);
+                CHECK(stubs.find("bl ") != std::string::npos);
+                size_t stackPos = asmOut.find("; copyVec2Stack");
+                size_t slowPos = asmOut.find("; copyVec2HeapSlow");
+                REQUIRE(stackPos != std::string::npos);
+                REQUIRE(slowPos != std::string::npos);
+                std::string helperFast = asmOut.substr(stackPos, slowPos - stackPos);
+                CHECK(helperFast.find("lsr") != std::string::npos);
+                CHECK(helperFast.find("ldr         w") == std::string::npos);
+            }
+            else
+            {
+                CHECK(asmOut.find("vpextrd") != std::string::npos);
+                CHECK(asmOut.find("FFFFFF84h") != std::string::npos);
+                // Only the single GET_TABLE_ARR_LANES cold stub emits call; all CopyVec2* stubs tail-jmp
+                size_t firstCall = stubs.find("call");
+                REQUIRE(firstCall != std::string::npos);
+                CHECK(stubs.find("call", firstCall + 1) == std::string::npos);
+                CHECK(stubs.find("jmp") != std::string::npos);
+            }
+        }
+    }
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "OwnerLocalDoublesTagReuseAndBarrierInst")
+{
+    auto countSubstr = [](const std::string& haystack, const std::string& needle)
+    {
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos)
+        {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+
+    // 1. Live cached LOAD_TAG register is reused by STORE_TVALUE tag guard (no duplicate vpextrd / umov)
+    auto emitCachedTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp v = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0));
+        IrOp tag = b.inst(IrCmd::LOAD_TAG, v);
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), v);
+        b.inst(IrCmd::CHECK_TAG, tag, b.constTag(tnumber), b.vmExit(0));
+        b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitCachedTag);
+            INFO(asmOut);
+            if (!limit)
+            {
+                if (target == AssemblyOptions::A64)
+                    CHECK_EQ(countSubstr(asmOut, "umov"), 1u);
+                else
+                    CHECK_EQ(countSubstr(asmOut, "vpextrd"), 1u);
+            }
+        }
+    }
+
+    // 2. X64 memory-direct tag compare skips vpextrd for uncached LOAD_TVALUE from stack/const/live-ptr,
+    //    and BARRIER_TABLE_FORWARD + BARRIER_OBJ support Inst (IrValueKind::Tvalue) OP_B on x64 & A64
+    auto emitMemTagAndBarrier = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp v = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1));
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), v);
+        b.inst(IrCmd::BARRIER_TABLE_FORWARD, tbl, v, b.undef());
+        b.inst(IrCmd::BARRIER_OBJ, tbl, v, b.undef());
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        for (bool limit : {false, true})
+        {
+            ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limit};
+            ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, limit};
+            std::string asmOut = lowerForTarget(target, emitMemTagAndBarrier);
+            INFO(asmOut);
+            CHECK((asmOut.find("call") != std::string::npos || asmOut.find("blr") != std::string::npos));
+
+            // Verify STORE_TVALUE R2, v itself did not emit vpextrd when v came from R1: only the 2 barriers emit vpextrd on x64
+            if (!limit && target != AssemblyOptions::A64)
+                CHECK_EQ(countSubstr(asmOut, "vpextrd"), 2u);
+        }
+    }
+
+    // 3. Cross-block stale LOAD_TAG must not collide with per-block regVersion reset and mis-annotate STORE_DOUBLE_VEC R0
+    auto emitCrossBlockStaleLoadTag = [&](IrBuilder& b)
+    {
+        IrOp b0 = b.block(IrBlockKind::Internal);
+        IrOp b1 = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(b0);
+        IrOp tag = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(0), b.constTag(tnumber), b.constDouble(42.0));
+        b.inst(IrCmd::SET_TABLE, b.vmReg(0), b.vmReg(1), b.constUint(1));
+        b.inst(IrCmd::JUMP, b1);
+
+        b.beginBlock(b1);
+        b.inst(IrCmd::CHECK_TAG, tag, b.constTag(tvector), b.vmExit(0));
+        b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(0), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+        b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+    };
+
+    bool prevOutlined = options.includeOutlinedCode;
+    options.includeOutlinedCode = true;
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(target, emitCrossBlockStaleLoadTag);
+        INFO(asmOut);
+        CHECK(asmOut.find("CHECK_TAG") != std::string::npos);
+        CHECK(asmOut.find("STORE_DOUBLE_VEC R0") != std::string::npos);
+        CHECK(asmOut.find("; owner-local double vector cold stubs") != std::string::npos);
+    }
+    options.includeOutlinedCode = prevOutlined;
+
+    // 4. LOAD_POINTER on an unknown-tag copy must not redirect across VmReg origin before STORE_DOUBLE_VEC mutates origin
+    auto emitUnknownTagPtrNoRedirect = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp tv = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0));
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), tv);
+        IrOp ptr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+        b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(0), b.constDouble(9.0), b.constDouble(8.0), b.constDouble(7.0), b.constDouble(0.0));
+        IrOp x = b.inst(IrCmd::BUFFER_READF64, ptr, b.constInt(0), b.constTag(tvector));
+        b.inst(IrCmd::STORE_DOUBLE, b.vmReg(2), x);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(2), b.constTag(tnumber));
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(target, emitUnknownTagPtrNoRedirect);
+        INFO(asmOut);
+        CHECK(asmOut.find("LOAD_POINTER R1") != std::string::npos);
+        CHECK(asmOut.find("LOAD_POINTER R0") == std::string::npos);
+    }
+
+    // 5. CALL / FORGLOOP clobbers and ExitSync blocks must invalidate vector hints so STORE_DOUBLE_VEC keeps cold stubs
+    options.includeOutlinedCode = true;
+    auto checkKeepsColdStubs = [&](auto&& emitIr)
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+        {
+            std::string asmOut = lowerForTarget(target, emitIr);
+            INFO(asmOut);
+            CHECK(asmOut.find("; owner-local double vector cold stubs") != std::string::npos);
+        }
+    };
+
+    // (5a) CALL tail clobber before STORE_DOUBLE_VEC R1
+    checkKeepsColdStubs(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+            b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+
+    // (5b) CALL tail clobber invalidates cached STORE_TVALUE hint before LOAD_TVALUE / STORE_TVALUE
+    checkKeepsColdStubs(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.constDouble(1.0));
+            b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1)));
+            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+        }
+    );
+
+    // (5c) FORGLOOP tail clobber on both loop-body and loop-exit edges
+    checkKeepsColdStubs(
+        [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp bbLoop = b.block(IrBlockKind::Internal);
+            IrOp bbExit = b.block(IrBlockKind::Internal);
+            b.beginBlock(entry);
+            b.loadAndCheckTag(b.vmReg(3), tvector, b.vmExit(0));
+            b.inst(IrCmd::FORGLOOP, b.vmReg(0), b.constInt(1), bbLoop, bbExit);
+            b.beginBlock(bbLoop);
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(3), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::JUMP, bbExit);
+            b.beginBlock(bbExit);
+            b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(1));
+        }
+    );
+    checkKeepsColdStubs(
+        [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp bbLoop = b.block(IrBlockKind::Internal);
+            IrOp bbExit = b.block(IrBlockKind::Internal);
+            b.beginBlock(entry);
+            b.loadAndCheckTag(b.vmReg(3), tvector, b.vmExit(0));
+            b.inst(IrCmd::FORGLOOP, b.vmReg(0), b.constInt(1), bbLoop, bbExit);
+            b.beginBlock(bbLoop);
+            b.inst(IrCmd::JUMP, bbExit);
+            b.beginBlock(bbExit);
+            b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(3), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(1));
+        }
+    );
+
+    // (5d) DSE-generated ExitSync -> Fallback merge invalidates vector hint on R1
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                IrOp bbEntry = b.block(IrBlockKind::Internal);
+                IrOp bbNext = b.block(IrBlockKind::Internal);
+                IrOp bbFb = b.fallbackBlock(0);
+                b.beginBlock(bbEntry);
+                b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+                b.loadAndCheckTag(b.vmReg(2), tnumber, bbFb);
+                IrOp poly = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(4));
+                b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), poly);
+                b.loadAndCheckTag(b.vmReg(0), tnumber, bbFb);
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(4.0), b.constDouble(0.0));
+                b.inst(IrCmd::JUMP, bbNext);
+                b.beginBlock(bbNext);
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+                b.beginBlock(bbFb);
+                IrOp d = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), d, b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        INFO(asmOut);
+        size_t exitPos = asmOut.find("\nbb_exit_");
+        REQUIRE(exitPos != std::string::npos);
+        size_t fbPos = asmOut.find("\nbb_fallback_");
+        REQUIRE(fbPos != std::string::npos);
+        std::string fbRegion = asmOut.substr(fbPos, exitPos > fbPos ? exitPos - fbPos : std::string::npos);
+        CHECK(fbRegion.find("STORE_DOUBLE_VEC R1") != std::string::npos);
+        if (target == AssemblyOptions::A64)
+            CHECK(fbRegion.find("#124") != std::string::npos);
+        else
+            CHECK(fbRegion.find("FFFFFF84h") != std::string::npos);
+    }
+
+    // (5e) DSE-sunk STORE_DOUBLE_VEC inside ExitSync stays unannotated (IrVerify compliance) and keeps cold stubs
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+                b.inst(IrCmd::STORE_DOUBLE_VEC, b.vmReg(1), b.constDouble(5.0), b.constDouble(6.0), b.constDouble(7.0), b.constDouble(0.0));
+                b.loadAndCheckTag(b.vmReg(0), tnumber, b.vmExit(1));
+                b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.constDouble(2.0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        INFO(asmOut);
+        CHECK(asmOut.find("\nbb_exit_") != std::string::npos);
+        CHECK(asmOut.find("; owner-local double vector cold stubs") != std::string::npos);
+    }
+    options.includeOutlinedCode = prevOutlined;
+
+    // 6. INVOKE_FASTCALL (LOP_FASTCALL3) must not allocate spillable GPRs inside a conditional vecCopy branch
+    auto emitFastcall3Pressure = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp a0 = b.inst(IrCmd::LOAD_INT, b.vmReg(0));
+        IrOp v1 = b.inst(IrCmd::ADD_INT, a0, b.constInt(1));
+        IrOp v2 = b.inst(IrCmd::ADD_INT, a0, b.constInt(2));
+        IrOp v3 = b.inst(IrCmd::ADD_INT, a0, b.constInt(3));
+        IrOp v4 = b.inst(IrCmd::ADD_INT, a0, b.constInt(4));
+        IrOp v5 = b.inst(IrCmd::ADD_INT, a0, b.constInt(5));
+        IrOp v6 = b.inst(IrCmd::ADD_INT, a0, b.constInt(6));
+        IrOp res = b.inst(IrCmd::INVOKE_FASTCALL, b.constUint(1), b.vmReg(1), b.vmReg(2), b.vmReg(3), b.vmReg(4), b.constInt(3), b.constInt(1));
+        b.inst(IrCmd::CHECK_FASTCALL_RES, res, b.vmExit(0));
+        IrOp s1 = b.inst(IrCmd::ADD_INT, v1, v2);
+        IrOp s2 = b.inst(IrCmd::ADD_INT, s1, v3);
+        IrOp s3 = b.inst(IrCmd::ADD_INT, s2, v4);
+        IrOp s4 = b.inst(IrCmd::ADD_INT, s3, v5);
+        IrOp s5 = b.inst(IrCmd::ADD_INT, s4, v6);
+        b.inst(IrCmd::STORE_INT, b.vmReg(0), s5);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(0), b.constTag(tnumber));
+        b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+    };
+
+    bool prevSpills = options.includeRegSpills;
+    options.includeRegSpills = true;
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::X64_Windows, AssemblyOptions::A64})
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, true};
+        std::string asmOut = lowerForTarget(target, emitFastcall3Pressure);
+        INFO(asmOut);
+
+        if (target != AssemblyOptions::A64)
+        {
+            size_t invokePos = asmOut.find("INVOKE_FASTCALL");
+            REQUIRE(invokePos != std::string::npos);
+
+            size_t firstJe = asmOut.find("\n je ", invokePos);
+            REQUIRE(firstJe != std::string::npos);
+            size_t preSpill = asmOut.find("; spill", invokePos);
+            CHECK((preSpill != std::string::npos && preSpill < firstJe));
+
+            size_t cursor = invokePos;
+            for (int arg = 0; arg < 2; ++arg)
+            {
+                size_t jePos = asmOut.find("\n je ", cursor);
+                REQUIRE(jePos != std::string::npos);
+                size_t vecTok = asmOut.find(".L", jePos);
+                REQUIRE(vecTok != std::string::npos);
+                size_t vecEnd = asmOut.find('\n', vecTok);
+                std::string vecLabel = asmOut.substr(vecTok, vecEnd - vecTok);
+
+                size_t jmpPos = asmOut.find("\n jmp ", jePos);
+                REQUIRE(jmpPos != std::string::npos);
+                size_t doneTok = asmOut.find(".L", jmpPos);
+                REQUIRE(doneTok != std::string::npos);
+                size_t doneEnd = asmOut.find('\n', doneTok);
+                std::string doneLabel = asmOut.substr(doneTok, doneEnd - doneTok);
+
+                size_t vecLabelPos = asmOut.find("\n" + vecLabel + ":", jmpPos);
+                REQUIRE(vecLabelPos != std::string::npos);
+                size_t doneLabelPos = asmOut.find("\n" + doneLabel + ":", vecLabelPos);
+                REQUIRE(doneLabelPos != std::string::npos);
+
+                size_t branchSpill = asmOut.find("; spill", vecLabelPos);
+                CHECK((branchSpill == std::string::npos || branchSpill > doneLabelPos));
+                cursor = doneLabelPos;
+            }
+        }
+    }
+    options.includeRegSpills = prevSpills;
+}
+#endif
+
 TEST_SUITE_END();

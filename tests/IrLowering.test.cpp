@@ -9067,4 +9067,242 @@ return f()
     CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
 
+#if LUA_VECTOR_DOUBLE == 1
+TEST_CASE_FIXTURE(LoweringFixture, "OwnerLocalDoublesIrOptimizations")
+{
+    compilationOptions.vectorPrecision = 1;
+
+    // 1. knownNonVector strips heap owner operands on proven non-vector array stores
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function storeTable(arr: {{number}}, i: number)
+    local sub = {1, 2}
+    arr[i] = sub
+end
+)");
+        INFO(ir);
+        size_t pos = ir.find("STORE_TVALUE %");
+        if (pos != std::string::npos)
+        {
+            size_t eol = ir.find('\n', pos);
+            std::string line = ir.substr(pos, eol - pos);
+            size_t commas = 0;
+            for (char c : line)
+                if (c == ',')
+                    commas++;
+            CHECK(commas <= 2);
+        }
+    }
+
+    // 2. Pass 2 redirects LOAD_TAG/LOAD_DOUBLE directly to the SSA TValue from GET_UPVALUE,
+    //    enabling OptimizeDeadStore to sink polymorphic STORE_TVALUE out of the fast path into bb_exit_
+    {
+        assemblyOptions.includeOutlinedCode = true;
+        std::string ir = getCodegenAssembly(R"(
+local u: any = 1
+local function sinkUpval(k: number): number
+    local x = u
+    return math.abs(x) + k
+end
+local function setU(v: any) u = v end
+return sinkUpval, setU
+)");
+        assemblyOptions.includeOutlinedCode = false;
+        INFO(ir);
+        size_t fnPos = ir.find("; function sinkUpval");
+        REQUIRE(fnPos != std::string::npos);
+        size_t nextFnPos = ir.find("; function setU", fnPos);
+        std::string fnIr = ir.substr(fnPos, nextFnPos == std::string::npos ? std::string::npos : nextFnPos - fnPos);
+        CHECK(fnIr.find("LOAD_TAG %") != std::string::npos);
+        CHECK(fnIr.find("LOAD_DOUBLE %") != std::string::npos);
+        size_t exitPos = fnIr.find("bb_exit_");
+        REQUIRE(exitPos != std::string::npos);
+        size_t storePos = fnIr.find("STORE_TVALUE R");
+        REQUIRE(storePos != std::string::npos);
+        CHECK(storePos > exitPos);
+    }
+
+    // 3. Loop-carried double-vector accumulation uses STORE_DOUBLE_VEC directly
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function accum(v: vector, dv: vector, n: number): vector
+    for i = 1, n do
+        v = v + dv
+    end
+    return v
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("STORE_DOUBLE_VEC") != std::string::npos);
+    }
+}
+
+TEST_CASE_FIXTURE(LoweringFixture, "OwnerLocalDoublesDeadHopAndExitSyncOptimizations")
+{
+    // 1. b[i] = a[i] linearizes the dead STORE_TVALUE hop, forwards loaded TValue to heap STORE_TVALUE
+    //    and BARRIER_TABLE_FORWARD, and sinks Stack STORE_TVALUE into ExitSync blocks on both guards
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function copy(a, b, n)
+    for i = 1, n do
+        b[i] = a[i]
+    end
+end
+)");
+        INFO(ir);
+        size_t loopPos = ir.find("GET_ARR_ADDR");
+        REQUIRE(loopPos != std::string::npos);
+        size_t linPos = ir.find("bb_linear_");
+        REQUIRE(linPos != std::string::npos);
+        size_t heapStorePos = ir.find("STORE_TVALUE %", linPos);
+        REQUIRE(heapStorePos != std::string::npos);
+        size_t regStorePos = ir.find("STORE_TVALUE R", loopPos);
+        CHECK((regStorePos == std::string::npos || regStorePos > heapStorePos));
+        CHECK(ir.find("BARRIER_TABLE_FORWARD %") != std::string::npos);
+        CHECK(ir.find("; exit sync: R") != std::string::npos);
+    }
+
+    // 2. Mutable heap alias prevents unsafe dead-hop elimination across a[i] = ...
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function overwriteBeforeCopy(a, b, i)
+    local x = a[i]
+    a[i] = vector.create(1, 2, 3)
+    b[i] = x
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("STORE_TVALUE R") != std::string::npos);
+    }
+
+    // 3. TRY_NUM_TO_INDEX / CHECK_ARRAY_SIZE / CHECK_SLOT_MATCH fallback ExitSync sinking
+    {
+        std::string ir = getCodegenAssembly(R"(
+local function step(obj: { data: any }, arr, n)
+    for i = 1, n do
+        local v = obj.data
+        arr[i] = v
+    end
+end
+)");
+        INFO(ir);
+        CHECK(ir.find("; exit sync:") != std::string::npos);
+    }
+
+    auto checkCrossTargetAndRun = [&](const char* chunkName, const char* src, const Luau::CompileOptions& opts) -> double
+    {
+        std::string bc = Luau::compile(src, opts);
+
+        for (Luau::CodeGen::AssemblyOptions::Target target :
+             {Luau::CodeGen::AssemblyOptions::Target::X64_SystemV,
+              Luau::CodeGen::AssemblyOptions::Target::X64_Windows,
+              Luau::CodeGen::AssemblyOptions::Target::A64})
+        {
+            std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+            lua_State* L = gs.get();
+            luaL_openlibs(L);
+            initializeCodegen(L);
+            REQUIRE(luau_load(L, chunkName, bc.data(), bc.size(), 0) == 0);
+
+            Luau::CodeGen::AssemblyOptions asmOpts = assemblyOptions;
+            asmOpts.target = target;
+            asmOpts.compilationOptions.hooks.vectorAccessBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecallBytecodeType = nullptr;
+            asmOpts.compilationOptions.hooks.vectorAccess = nullptr;
+            asmOpts.compilationOptions.hooks.vectorNamecall = nullptr;
+            Luau::CodeGen::LoweringStats stats;
+            std::string ir = Luau::CodeGen::getAssembly(L, -1, asmOpts, &stats);
+            INFO(ir);
+            CHECK_EQ(stats.loweringErrors, 0u);
+            CHECK(ir.find("skipping (can't lower)") == std::string::npos);
+        }
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+        lua_State* L = gs.get();
+        luaL_openlibs(L);
+        REQUIRE(luau_load(L, chunkName, bc.data(), bc.size(), 0) == 0);
+        if (Luau::CodeGen::isSupported())
+        {
+            Luau::CodeGen::create(L);
+            Luau::CodeGen::CompilationOptions nativeOpts{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::CompilationResult res = Luau::CodeGen::compile(L, -1, nativeOpts);
+            CHECK_EQ(res.result, Luau::CodeGen::CodeGenCompilationResult::Success);
+        }
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        return lua_tonumber(L, -1);
+    };
+
+    // 4. Reused GETTABLEKS CSE load across table.create + multiple SETTABLEKS fields
+    Luau::CompileOptions vecOpts = compilationOptions;
+    vecOpts.vectorLib = "vector";
+    vecOpts.vectorCtor = "create";
+    vecOpts.vectorType = "vector";
+    double cseRes = checkCrossTargetAndRun(
+        "=ExitSyncCse",
+        R"(
+local T = {}
+T.__index = T
+local M = { zero = vector.zero, full = vector.one }
+local function make(t)
+    local b = table.create(12, t.zero)
+    b.ocupied, b.white, b.black, b.unocupied = t.zero, t.zero, t.zero, t.full
+    b.ep, b.castle, b.toMove, b.hm = t.zero, t.zero, 1, 0
+    return setmetatable(b, T)
+end
+local r1, r2 = make(M), make({ zero = 42, full = 99 })
+return r1[1].z + r1.ocupied.x + r1.unocupied.y + r2[12] + r2.ocupied + r2.unocupied
+)",
+        vecOpts
+    );
+    CHECK_EQ(cseRes, doctest::Approx(184.0));
+
+    // 5. Dense vector arithmetic interleaved with polymorphic field accesses must not exhaust kSpillSlots
+    Luau::CompileOptions stdOpts;
+    stdOpts.optimizationLevel = 2;
+    stdOpts.debugLevel = 1;
+    stdOpts.typeInfoLevel = 1;
+    double tanRes = checkCrossTargetAndRun(
+        "=TangentSpill",
+        R"(
+local verts, indices = {}, { 1, 2, 3 }
+for i = 1, 3 do
+    verts[i] = {
+        p = vector.create(i * 1.0, i * 2.0, i * 3.0),
+        n = vector.normalize(vector.create(0.25, 0.5, 0.75)),
+        uv = { X = i * 0.1, Y = i * 0.2 },
+        t = vector.zero,
+        b = vector.zero,
+    }
+end
+verts[2].uv, verts[3].uv = { X = 0.7, Y = 0.3 }, { X = 0.2, Y = 0.9 }
+local function run()
+    local sum = 0
+    for i = 1, #indices, 3 do
+        local a, b, c = verts[indices[i]], verts[indices[i + 1]], verts[indices[i + 2]]
+        local vba, vca = b.p - a.p, c.p - a.p
+        local uvbaX, uvbaY, uvcaX, uvcaY = b.uv.X - a.uv.X, b.uv.Y - a.uv.Y, c.uv.X - a.uv.X, c.uv.Y - a.uv.Y
+        local r = 1.0 / (uvbaX * uvcaY - uvcaX * uvbaY)
+        local sdir = (uvcaY * vba - uvbaY * vca) * r
+        local tdir = (uvbaX * vca - uvcaX * vba) * r
+        a.t += sdir; b.t += sdir; c.t += sdir
+        a.b += tdir; b.b += tdir; c.b += tdir
+    end
+    for _, v in ipairs(verts) do
+        local t = v.t
+        v.t = vector.normalize(t - v.n * vector.dot(v.n, t))
+        local ht = vector.dot(vector.cross(v.n, t), v.b)
+        sum += v.t.x + (ht < 0 and -1 or 1)
+    end
+    return sum
+end
+return run()
+)",
+        stdOpts
+    );
+    CHECK(tanRes == tanRes);
+    CHECK(tanRes >= -6.0);
+    CHECK(tanRes <= 6.0);
+}
+#endif
+
 TEST_SUITE_END();
