@@ -16,22 +16,15 @@ constexpr unsigned kTValueSizeLog2 = 4;
 constexpr unsigned kLuaNodeSizeLog2 = 5;
 static_assert(sizeof(TValue) == (1u << kTValueSizeLog2) && sizeof(LuaNode) == (1u << kLuaNodeSizeLog2), "Unexpected TValue or LuaNode size");
 
-#if LUA_NANTAG
 inline constexpr int32_t encodeTagImm(uint8_t tag)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     CODEGEN_ASSERT(tag != LUA_TVECTOR);
 #endif
     return int32_t(luai_encodenantag(tag));
 }
-#else
-inline constexpr int32_t encodeTagImm(uint8_t tag)
-{
-    return int32_t(tag);
-}
-#endif
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 inline uint32_t inlineVectorBits(float w)
 {
     uint32_t bits;
@@ -52,11 +45,6 @@ inline bool isSafeInlineVectorW(float w)
     return inlineVectorBits(w) < LUA_NANTAG_BASE;
 }
 #endif
-
-// TKey.tt and TKey.next are packed together in a bitfield
-constexpr unsigned kOffsetOfTKeyTagNext = 12; // offsetof cannot be used on a bit field
-constexpr unsigned kTKeyTagBits = 4;
-constexpr unsigned kTKeyTagMask = (1 << kTKeyTagBits) - 1;
 
 constexpr unsigned kOffsetOfInstructionC = 3;
 

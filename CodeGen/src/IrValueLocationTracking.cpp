@@ -150,11 +150,7 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     case IrCmd::STORE_TAG:
     {
         // Under NaNTag, x64 lowers STORE_TAG(dst, LUA_TNIL) as a 16-byte nil write that overwrites bytes [0..11].
-#if LUA_NANTAG
         bool skipValueInvalidation = !(OP_B(inst).kind == IrOpKind::Constant && function.tagOp(OP_B(inst)) == LUA_TNIL);
-#else
-        bool skipValueInvalidation = true;
-#endif
         invalidateRestoreOp(OP_A(inst), skipValueInvalidation);
         break;
     }

@@ -246,13 +246,8 @@ void checkObjectBarrierConditions(AssemblyBuilderX64& build, RegisterX64 tmp, Re
     if (ratag == -1 || !isGCO(ratag))
     {
         // iscollectable(ra)
-#if LUA_NANTAG
         constexpr int32_t kCollectableMin = int32_t(LUA_NANTAG_COLLECTABLE_MIN);
         constexpr ConditionX64 kSkipCond = ConditionX64::Below;
-#else
-        constexpr int32_t kCollectableMin = LUA_TSTRING;
-        constexpr ConditionX64 kSkipCond = ConditionX64::Less;
-#endif
         if (raOp.kind == IrOpKind::Inst)
         {
             build.vpextrd(dwordReg(tmp), ra, 3);

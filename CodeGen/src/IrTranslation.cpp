@@ -2541,11 +2541,7 @@ bool translateInstNamecall(IrBuilder& build, const Instruction* pc, int pcpos)
 
     build.beginBlock(secondFastPath);
 
-#if LUA_NANTAG
     build.inst(IrCmd::CHECK_NODE_NO_NEXT, table, build.constUint(tsvalue(&build.function.proto->k[aux])->hash), fallback);
-#else
-    build.inst(IrCmd::CHECK_NODE_NO_NEXT, addrNodeEl, fallback);
-#endif
 
     IrOp indexPtr = build.inst(IrCmd::TRY_CALL_FASTGETTM, table, build.constInt(TM_INDEX), fallback);
 

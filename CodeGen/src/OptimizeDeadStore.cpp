@@ -705,7 +705,6 @@ struct RemoveDeadStoreState
     std::vector<uint32_t> recordedVmExitSyncs;
 };
 
-#if LUA_NANTAG
 static bool hasOverlaidTValueStore(const IrFunction& function, const StoreRegInfo& regInfo)
 {
     if (regInfo.tvalueInstIdx == kInvalidInstIdx || regInfo.tagInstIdx != kInvalidInstIdx)
@@ -714,7 +713,6 @@ static bool hasOverlaidTValueStore(const IrFunction& function, const StoreRegInf
     IrCmd cmd = function.instructions[regInfo.tvalueInstIdx].cmd;
     return cmd == IrCmd::STORE_TVALUE || cmd == IrCmd::STORE_VECTOR;
 }
-#endif
 
 static bool tryReplaceTagWithFullStore(
     RemoveDeadStoreState& state,
@@ -811,7 +809,6 @@ static bool tryReplaceTagWithFullStore(
             state.hasGcoToClear |= regInfo.maybeGco;
             return true;
         }
-#if LUA_NANTAG
         else if (
             (prev.cmd == IrCmd::STORE_TVALUE || prev.cmd == IrCmd::STORE_VECTOR) && regInfo.knownTag != kUnknownTag &&
             regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx != kInvalidInstIdx
@@ -846,7 +843,6 @@ static bool tryReplaceTagWithFullStore(
             state.hasGcoToClear |= regInfo.maybeGco;
             return true;
         }
-#endif
     }
 
     return false;
@@ -870,10 +866,8 @@ static bool tryReplaceValueWithFullStore(
         uint8_t prevTag = function.tagOp(prevTagOp);
 
         CODEGEN_ASSERT(regInfo.knownTag == prevTag);
-#if LUA_NANTAG
         if (!luai_hasuniquenantag(prevTag))
             return false;
-#endif
         replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, prevTagOp, valueOp}});
 
         state.killTagAndValueStorePair(regInfo);
@@ -909,10 +903,8 @@ static bool tryReplaceValueWithFullStore(
             uint8_t prevTag = function.tagOp(prevTagOp);
 
             CODEGEN_ASSERT(regInfo.knownTag == prevTag);
-#if LUA_NANTAG
             if (!luai_hasuniquenantag(prevTag) || regInfo.tagInstIdx != kInvalidInstIdx || regInfo.valueInstIdx != kInvalidInstIdx)
                 return false;
-#endif
             replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, prevTagOp, valueOp}});
 
             CODEGEN_ASSERT(regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx);
@@ -921,14 +913,10 @@ static bool tryReplaceValueWithFullStore(
             regInfo.tvalueInstIdx = instIndex;
             return true;
         }
-#if LUA_NANTAG
         else if (
             prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && luai_hasuniquenantag(regInfo.knownTag) &&
             regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
         )
-#else
-        else if (prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.tagInstIdx == kInvalidInstIdx)
-#endif
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
             replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, prevTagOp, valueOp}});
@@ -1134,13 +1122,8 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
-#if LUA_NANTAG
             if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
-#else
-            if (state.tagValuePairEstablished(regInfo))
-                regInfo.tvalueInstIdx = kInvalidInstIdx;
-#endif
 
             // While pointer was stored, TValue can still be under a non-GCO tag
             regInfo.maybeGco = maybeGco;
@@ -1169,13 +1152,8 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
-#if LUA_NANTAG
             if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
-#else
-            if (state.tagValuePairEstablished(regInfo))
-                regInfo.tvalueInstIdx = kInvalidInstIdx;
-#endif
 
             regInfo.maybeGco = false;
         }
@@ -1201,13 +1179,8 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
-#if LUA_NANTAG
             if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
-#else
-            if (state.tagValuePairEstablished(regInfo))
-                regInfo.tvalueInstIdx = kInvalidInstIdx;
-#endif
 
             regInfo.maybeGco = false;
         }
@@ -1233,7 +1206,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
             regInfo.tvalueInstIdx = index;
 
             regInfo.knownTag = tryGetOperandTag(function, OP_B(inst)).value_or(kUnknownTag);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
             if (regInfo.knownTag == kUnknownTag)
             {
                 if (IrInst* val = function.asInstOp(OP_B(inst)); val && isInlineVectorProducer(val->cmd))
@@ -1324,11 +1297,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.checkLiveIns(OP_C(inst), index, true);
         break;
     case IrCmd::CHECK_NODE_NO_NEXT:
-#if LUA_NANTAG
         state.checkLiveIns(OP_C(inst), index, true);
-#else
-        state.checkLiveIns(OP_B(inst), index, true);
-#endif
         break;
     case IrCmd::CHECK_NODE_VALUE:
         state.checkLiveIns(OP_B(inst), index, true);
@@ -1784,11 +1753,7 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
-#if LUA_NANTAG
             if (regStore.expectedTag != kUnknownTag && luai_hasuniquenantag(regStore.expectedTag))
-#else
-            if (regStore.expectedTag != kUnknownTag)
-#endif
             {
                 for (auto& record : regStore.stores)
                 {

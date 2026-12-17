@@ -856,17 +856,11 @@ static BuiltinImplResult translateBuiltinBit32Replace(IrBuilder& build, int npar
 
 [[maybe_unused]] static void emitStoreVectorComponents(IrBuilder& build, int ra, IrOp x, IrOp y, IrOp z, IrOp w, bool tagW)
 {
-#if LUA_NANTAG_INLINE_VEC
+    CODEGEN_ASSERT(LUA_VECTOR_DOUBLE == 0);
     IrOp vec = build.inst(IrCmd::BUILD_VEC, x, y, z, w);
     if (tagW)
         vec = build.inst(IrCmd::TAG_VECTOR, vec);
     build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), vec);
-#else
-    (void)w;
-    (void)tagW;
-    build.inst(IrCmd::STORE_VECTOR, build.vmReg(ra), x, y, z);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
-#endif
 }
 
 static BuiltinImplResult translateBuiltinVector(IrBuilder& build, int nparams, int ra, int arg, IrOp args, IrOp arg3, int nresults, int pcpos)
@@ -1123,13 +1117,9 @@ static BuiltinImplResult translateBuiltinBufferReadVector(
     else
     {
         IrOp vec = build.inst(IrCmd::BUFFER_READVECTOR, buf, intIndex, build.constTag(LUA_TBUFFER), build.constInt(count));
-#if LUA_NANTAG_INLINE_VEC
         if (count == 4)
             vec = build.inst(IrCmd::TAG_VECTOR, vec);
         build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), vec);
-#else
-        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, vec));
-#endif
     }
 
     return {BuiltinImplType::Full, 1};
@@ -1457,13 +1447,9 @@ static BuiltinImplResult translateBuiltinVectorMap1x4(
         IrOp value = build.inst(IrCmd::LOAD_TVALUE, arg1);
         IrOp ret = build.inst(cmd, value);
 
-#if LUA_NANTAG_INLINE_VEC
         if (cmd != IrCmd::ABS_VEC)
             ret = build.inst(IrCmd::TAG_VECTOR, ret);
         build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), ret);
-#else
-        build.inst(IrCmd::STORE_TVALUE, build.vmReg(ra), build.inst(IrCmd::TAG_VECTOR, ret));
-#endif
     }
 
     return {BuiltinImplType::Full, 1};
