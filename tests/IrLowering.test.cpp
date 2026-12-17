@@ -9309,6 +9309,54 @@ return run()
     CHECK(tanRes >= -6.0);
     CHECK(tanRes <= 6.0);
 }
+
+TEST_CASE_FIXTURE(LoweringFixture, "DenseDoubleVectorArraysIr")
+{
+    const char* src = R"(
+local function copyDense(a, b, n)
+    for i = 1, n do
+        b[i] = a[i]
+    end
+    b[1] = a[1]
+    local sum = 0
+    for i, v in ipairs(b) do
+        sum += v.x
+    end
+    return sum
+end
+return copyDense
+)";
+    assemblyOptions.includeOutlinedCode = true;
+    std::string ir = getCodegenAssembly(src);
+    INFO(ir);
+    CHECK(ir.find("GET_DENSE_VEC") != std::string::npos);
+    CHECK(ir.find("SET_DENSE_VEC") != std::string::npos);
+    CHECK(ir.find("JUMP_IF_DENSE_VEC") != std::string::npos);
+
+    for (Luau::CodeGen::AssemblyOptions::Target target :
+         {Luau::CodeGen::AssemblyOptions::Target::X64_SystemV,
+          Luau::CodeGen::AssemblyOptions::Target::X64_Windows,
+          Luau::CodeGen::AssemblyOptions::Target::A64})
+    {
+        Luau::CompileOptions opts;
+        opts.optimizationLevel = 2;
+        std::string bc = Luau::compile(src, opts);
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> gs(luaL_newstate(), lua_close);
+        lua_State* L = gs.get();
+        luaL_openlibs(L);
+        initializeCodegen(L);
+        REQUIRE(luau_load(L, "=DenseIr", bc.data(), bc.size(), 0) == 0);
+
+        Luau::CodeGen::AssemblyOptions asmOpts = assemblyOptions;
+        asmOpts.target = target;
+        Luau::CodeGen::LoweringStats stats;
+        std::string out = Luau::CodeGen::getAssembly(L, -1, asmOpts, &stats);
+        INFO(out);
+        CHECK_EQ(stats.loweringErrors, 0u);
+        CHECK(out.find("skipping (can't lower)") == std::string::npos);
+    }
+}
 #endif
 
 TEST_SUITE_END();
