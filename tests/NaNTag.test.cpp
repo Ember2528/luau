@@ -22,7 +22,6 @@ extern bool codegen;
 
 TEST_SUITE_BEGIN("Conformance");
 
-#if LUA_NANTAG
 using LuauStatePtr = std::unique_ptr<lua_State, void (*)(lua_State*)>;
 
 static LuauStatePtr makeTestState(bool openLibs = true, lua_Alloc alloc = nullptr, void* ud = nullptr)
@@ -123,7 +122,7 @@ static void runNanTagScript(
     }
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 #if LUA_VECTOR_SIZE == 4
 TEST_CASE("NaNTagPayloadRoundTrip")
 {
@@ -580,9 +579,8 @@ return 1
 
     runNanTagScript(L, "=NaNTagTrailingNextWidths", source, codegen, 2, true, false);
 }
-#endif
 
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 3
+#if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 3
 TEST_CASE("NaNTagFloat3Lane3ZeroInvariant")
 {
     LuauStatePtr state = makeTestState();

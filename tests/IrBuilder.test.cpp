@@ -5565,7 +5565,7 @@ bb_1:
    STORE_TVALUE R2, %2
    STORE_VECTOR R0, 1, 2, 3
 )"
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
                                                                R"(   STORE_TAG R0, tvector
 )"
 #endif
