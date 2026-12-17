@@ -56,11 +56,11 @@ static void validatetable(global_State* g, LuaTable* h)
 
         if (!ttisnil(gval(n)))
         {
-            TValue k = {};
-            k.tt = gkey(n)->tt;
-            k.value = gkey(n)->value;
-
-            validateref(g, obj2gco(h), &k);
+            if (iscollectable(gkey(n)))
+            {
+                LUAU_ASSERT(ttype(gkey(n)) == gcvalue(gkey(n))->gch.tt);
+                validateobjref(g, obj2gco(h), gcvalue(gkey(n)));
+            }
             validateref(g, obj2gco(h), gval(n));
         }
     }
