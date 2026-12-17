@@ -18,6 +18,7 @@ LUAU_FASTFLAG(LuauCodegenVmRegEffects)
 
 using namespace Luau::CodeGen;
 
+LUAU_FASTFLAG(DebugCodegenChaosA64)
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
 
 static void stripLinesContaining(std::string& text, const char* needle)
@@ -1646,6 +1647,125 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
 #endif
 }
 
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
+{
+    auto emitClosureChecks = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp checkProto = b.block(IrBlockKind::Internal);
+        IrOp isFunc = b.block(IrBlockKind::Internal);
+        IrOp fallback = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        b.inst(IrCmd::CHECK_TAG, t0, b.constTag(tfunction), b.vmExit(0));
+        IrOp cmpFn = b.inst(IrCmd::CMP_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmpFn);
+        b.inst(IrCmd::JUMP_EQ_LCLOSURE, b.vmReg(0), checkProto, fallback);
+
+        b.beginBlock(checkProto);
+        IrOp ccl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::JUMP_CMP_PROTOID, ccl, b.constUint(42), isFunc, fallback);
+
+        b.beginBlock(isFunc);
+        b.inst(IrCmd::JUMP_EQ_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), fallback, fallback);
+
+        b.beginBlock(fallback);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+#if LUA_VECTOR_DOUBLE == 0
+    const char* lclosureHex = "FFFFFFC7h";
+    const char* a64LclosureNeg = "#57";
+    const char* a64CclosureNeg = "#41";
+#else
+    const char* lclosureHex = "FFFFFFC6h";
+    const char* a64LclosureNeg = "#58";
+    const char* a64CclosureNeg = "#42";
+#endif
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitClosureChecks);
+    CHECK(x64Asm.find(lclosureHex) != std::string::npos);
+    CHECK(x64Asm.find("FFFFFFEFh") != std::string::npos);
+    size_t protoPos = x64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(protoPos != std::string::npos);
+    size_t nextBlockPos = x64Asm.find("bb_2:", protoPos);
+    REQUIRE(nextBlockPos != std::string::npos);
+    CHECK(x64Asm.substr(protoPos, nextBlockPos - protoPos).find("byte ptr") == std::string::npos);
+
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitClosureChecks);
+    CHECK(a64Asm.find(a64LclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find(a64CclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find("orr") != std::string::npos);
+    size_t a64ProtoPos = a64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(a64ProtoPos != std::string::npos);
+    size_t a64NextBlockPos = a64Asm.find("bb_2:", a64ProtoPos);
+    REQUIRE(a64NextBlockPos != std::string::npos);
+    CHECK(a64Asm.substr(a64ProtoPos, a64NextBlockPos - a64ProtoPos).find("ldrb") == std::string::npos);
+
+    // Spilled partial stores in ExitSync must not emit STORE_TAG LUA_TFUNCTION (would overwrite CClosure tag as LClosure)
+    bool prevOutlined = options.includeOutlinedCode;
+    options.includeOutlinedCode = true;
+    auto emitExitSyncFuncTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        b.inst(IrCmd::CHECK_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), b.vmExit(0));
+        b.inst(IrCmd::CHECK_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(3)), b.constTag(tnumber), b.vmExit(0));
+        IrOp ptr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+        IrOp val = b.inst(IrCmd::ADD_NUM, b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3)), b.constDouble(1.0));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(1), ptr);
+        b.inst(IrCmd::STORE_DOUBLE, b.vmReg(3), val);
+        b.inst(IrCmd::CHECK_SAFE_ENV, b.vmExit(1));
+        b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+    };
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(target, emitExitSyncFuncTag);
+        INFO(asmOut);
+        CHECK(asmOut.find("STORE_TAG R1, tfunction") == std::string::npos);
+        CHECK(asmOut.find("STORE_TAG R3, tnumber") != std::string::npos);
+    }
+    options.includeOutlinedCode = prevOutlined;
+
+    auto emitNonConstCmpTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        IrOp t1 = b.inst(IrCmd::LOAD_TAG, b.vmReg(1));
+        IrOp cmp = b.inst(IrCmd::CMP_TAG, t0, t1, b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmp);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+    auto checkA64NonConstCmpTag = [&](bool limitRegsEnabled, bool chaosA64Enabled)
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limitRegsEnabled};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, chaosA64Enabled};
+        std::string asmOut = lowerForTarget(AssemblyOptions::A64, emitNonConstCmpTag);
+        INFO(asmOut);
+        size_t cmpPos = asmOut.find("CMP_TAG");
+        REQUIRE(cmpPos != std::string::npos);
+        size_t storePos = asmOut.find("STORE_SPLIT_TVALUE", cmpPos);
+        REQUIRE(storePos != std::string::npos);
+        std::string cmpSection = asmOut.substr(cmpPos, storePos - cmpPos);
+
+        size_t beqPos = cmpSection.find("b.eq");
+        size_t firstUbfx = cmpSection.find("ubfx");
+        REQUIRE(beqPos != std::string::npos);
+        REQUIRE(firstUbfx != std::string::npos);
+        size_t secondUbfx = cmpSection.find("ubfx", firstUbfx + 4);
+        REQUIRE(secondUbfx != std::string::npos);
+        size_t csetPos = cmpSection.find("cset");
+        REQUIRE(csetPos != std::string::npos);
+
+        CHECK(beqPos < firstUbfx);
+        CHECK(secondUbfx < csetPos);
+        CHECK(cmpSection.find("cset", csetPos + 4) == std::string::npos);
+    };
+    checkA64NonConstCmpTag(false, false);
+    checkA64NonConstCmpTag(true, false);
+    checkA64NonConstCmpTag(false, true);
+}
+
 TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagStoreTagNilInvalidatesTrackedValueAndAtomicVecClamp")
 {
     // 1. x64 lowers STORE_TAG(Rn, tnil) as a 16-byte zeroed nil write; any tracked value whose restore
@@ -1698,6 +1818,63 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagStoreTagNilInvalidatesTrackedValueAn
     CHECK(a64Vec.find("str         wzr,[x25,#28]") != std::string::npos);
 #endif
 #endif
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFuseBooleanTagStoresAndNormalization")
+{
+    // 1. Forward-order STORE_TAG(tboolean); STORE_INT fuses into STORE_SPLIT_TVALUE and normalizes arbitrary int results.
+    auto emitForwardBoolAtomic = [&](IrBuilder& build)
+    {
+        IrOp entry = build.block(IrBlockKind::Bytecode);
+        build.beginBlock(entry);
+        IrOp ud = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+        IrOp v = build.inst(IrCmd::CALL_ATOMIC_NOGC_INT, build.constInt64(0x1234), ud, build.undef(), build.constInt64(0));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+        build.inst(IrCmd::STORE_INT, build.vmReg(1), v);
+        build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(1));
+    };
+
+    std::string x64Fwd = lowerForTarget(AssemblyOptions::X64_SystemV, emitForwardBoolAtomic);
+    std::string a64Fwd = lowerForTarget(AssemblyOptions::A64, emitForwardBoolAtomic);
+    INFO(x64Fwd);
+    INFO(a64Fwd);
+    CHECK(x64Fwd.find("STORE_SPLIT_TVALUE") != std::string::npos);
+    CHECK(x64Fwd.find("setnz") != std::string::npos);
+    CHECK(a64Fwd.find("STORE_SPLIT_TVALUE") != std::string::npos);
+    CHECK(a64Fwd.find("cset") != std::string::npos);
+
+    // 2. Non-pure barrier (TRY_NUM_TO_INDEX) between STORE_INT and STORE_TAG(tboolean) must block fusion and fail verification.
+    auto emitUnsafeReorder = [&](IrBuilder& build)
+    {
+        IrOp entry = build.block(IrBlockKind::Bytecode);
+        build.beginBlock(entry);
+        IrOp n = build.inst(IrCmd::LOAD_DOUBLE, build.vmReg(0));
+        build.inst(IrCmd::STORE_INT, build.vmReg(1), build.constInt(1));
+        IrOp idx = build.inst(IrCmd::TRY_NUM_TO_INDEX, n, build.vmExit(0));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(1), build.constTag(tboolean));
+        build.inst(IrCmd::STORE_INT, build.vmReg(2), idx);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(2), build.constTag(tnumber));
+        build.inst(IrCmd::RETURN, build.vmReg(1), build.constInt(1));
+    };
+
+    auto expectRejectLocal = [&](auto&& emitIr)
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+            lowerForTarget(target, emitIr, true);
+    };
+
+    expectRejectLocal(emitUnsafeReorder);
+
+    // 3. verifyTValueSafety must reject CHECK_TRUTHY(constTag(tboolean), Undef).
+    expectRejectLocal(
+        [&](IrBuilder& build)
+        {
+            IrOp entry = build.block(IrBlockKind::Bytecode);
+            build.beginBlock(entry);
+            build.inst(IrCmd::CHECK_TRUTHY, build.constTag(tboolean), build.undef(), build.vmExit(0));
+            build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+        }
+    );
 }
 
 TEST_SUITE_END();
