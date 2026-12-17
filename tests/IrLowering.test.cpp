@@ -2298,6 +2298,8 @@ bb_bytecode_0:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2360,6 +2362,8 @@ bb_linear_17:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads2")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2439,6 +2443,8 @@ bb_linear_25:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads3")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity - only one array size check should be enough here
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2501,6 +2507,8 @@ bb_linear_23:
 // Our fast-path lowering checks that there is no metatable and all accesses are in bounds
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads4")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity 1 - if we can figure out that i+1 is exactly 1 integer slot away, we can reduce arithmetic
     // TODO: opportunity 2 - store at [i + 1] shouldn't invalidate value at [i]
     CHECK_EQ(
@@ -2625,6 +2633,8 @@ bb_linear_15:
 // This test checks that writing to constant index after an unknown one invalidates it
 TEST_CASE_FIXTURE(LoweringFixture, "DuplicateArrayLoads6")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2682,6 +2692,8 @@ bb_linear_11:
 // Note that CHECK_SLOT_MATCH ensures that key is in mainposition and not nil, so metatable is not triggered
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2753,6 +2765,8 @@ bb_linear_23:
 // Note that CHECK_SLOT_MATCH ensures that key is in mainposition and not nil, so metatable is not triggered
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp2")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -2813,6 +2827,8 @@ bb_linear_23:
 // In this test we write an unknown key and t.x can be affected and has to be reloaded
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp3")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3060,6 +3076,8 @@ bb_linear_15:
 // Invalidating CHECK_SLOT_MATCH of one key with nil does not cause CHECK_NODE_VALUE of the other
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp7")
 {
+    ensureVectorFloat();
+
     // TODO: opportunity - table barrier is not needed when values come from the same table
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3149,6 +3167,8 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckReadonlyEliminationOnSsaValues")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3202,6 +3222,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableEliminationOnSsaValues")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3255,6 +3277,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "CheckNoMetatableSsaElim")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3308,6 +3332,8 @@ bb_linear_15:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableStoreForwardUnknownTag")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -3354,6 +3380,8 @@ bb_linear_9:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableArrayStoreForwardUnknownTag")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -6363,7 +6391,7 @@ end
     CHECK_EQ(countVectorOperations(assembly, "BUFFER_READF64", "24i, tvector"), 1);
     CHECK_EQ(countVectorOperations(assembly, "BUFFER_WRITEF32", "tbuffer"), 4);
     CHECK_EQ(countVectorOperations(assembly, "BUFFER_READF32", "tbuffer"), 4);
-    CHECK_EQ(countVectorOperations(assembly, "NEW_VECTOR", "%"), 1);
+    CHECK_EQ(countVectorOperations(assembly, "STORE_DOUBLE_VEC", ""), 1);
 }
 #endif
 
@@ -6633,6 +6661,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "OptionalOr")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a, b)
@@ -7533,8 +7563,15 @@ bb_bytecode_2:
   CHECK_SLOT_MATCH %41, K4 ('x'), bb_fallback_5
   CHECK_READONLY %40, bb_fallback_5
   %44 = LOAD_TVALUE R9
-  STORE_TVALUE %41, %44, 0i
-  BARRIER_TABLE_FORWARD %40, R9, undef
+)"
+#if LUA_VECTOR_DOUBLE == 1
+        R"(  STORE_TVALUE %41, %44, 0i, %40, 2i
+)"
+#else
+        R"(  STORE_TVALUE %41, %44, 0i
+)"
+#endif
+        R"(  BARRIER_TABLE_FORWARD %40, R9, undef
   JUMP bb_6
 bb_6:
 ; in regs: R0, R1, R2, R3, R5, R6, R7, R8
@@ -7565,6 +7602,8 @@ bb_fallback_5:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local m = 1
@@ -7650,6 +7689,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore3")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local m = 1
@@ -7692,6 +7733,8 @@ bb_bytecode_0:
 
 TEST_CASE_FIXTURE(LoweringFixture, "UpvalueAccessLoadStore4")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local arr: {number}
@@ -8463,6 +8506,8 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "TableOperationTagSuggestion1")
 {
+    ensureVectorFloat();
+
     CHECK_EQ(
         "\n" + getCodegenAssembly(
                    R"(
@@ -9006,6 +9051,8 @@ bb_bytecode_0:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ClassFallbackPrivateFields")
 {
+    ensureVectorFloat();
+
     ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
     ScopedFastFlag debugLuauUserDefinedClassesRuntime{FFlag::DebugLuauUserDefinedClassesRuntime, true};
 
@@ -9254,8 +9301,8 @@ bb_bytecode_1:
   %6 = LOAD_POINTER R0
   %7 = BUFFER_READF64 %6, 24i, tvector
   %25 = BUFFER_READF64 %6, 0i, tvector
-  %64 = ADD_NUM %7, %25
-  STORE_SPLIT_TVALUE R2, tnumber, %64
+  %62 = ADD_NUM %7, %25
+  STORE_SPLIT_TVALUE R2, tnumber, %62
   INTERRUPT 17u
   RETURN R2, 1i
 )"
@@ -9400,4 +9447,5 @@ return f()
     CHECK(lenRegion.find("movn        x0,") == std::string::npos);
     CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
+
 TEST_SUITE_END();

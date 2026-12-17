@@ -859,6 +859,7 @@ void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTermin
 
             // Reconstruct the fresh clone
             inst(clone.cmd, clone.ops);
+            function.instructions.back().doubleVecHint = clone.doubleVecHint;
         }
     }
 }

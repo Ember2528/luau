@@ -4760,6 +4760,29 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "DuplicateBufferLengthChecks")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Under owner-local double vectors, untagged LOAD_POINTER is not redirected across VmReg origins.
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_TVALUE R0
+   STORE_TVALUE R2, %0
+   %2 = LOAD_POINTER R2
+   CHECK_BUFFER_LEN %2, 12i, -4i, 8i, undef, bb_fallback_1
+   BUFFER_WRITEI32 %2, 12i, 32i, tbuffer
+   BUFFER_WRITEI32 %2, 8i, 30i, tbuffer
+   BUFFER_WRITEI32 %2, 16i, 60i, tbuffer
+   BUFFER_WRITEI16 %2, 16i, 55i, tbuffer
+   %15 = LOAD_INT R1
+   CHECK_BUFFER_LEN %2, %15, 0i, 2i, undef, bb_fallback_1
+   BUFFER_WRITEI16 %2, %15, 1i, tbuffer
+   BUFFER_WRITEI16 %2, %15, 2i, tbuffer
+   RETURN R1, 1u
+
+bb_fallback_1:
+   RETURN R0, 1u
+
+)");
+#else
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
    %0 = LOAD_TVALUE R0
@@ -4780,6 +4803,7 @@ bb_fallback_1:
    RETURN R0, 1u
 
 )");
+#endif
 }
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksIndexUsedBeforeGuard")
@@ -5005,6 +5029,21 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksIntegerMatch")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Under owner-local double vectors, untagged LOAD_POINTER is not redirected across VmReg origins.
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+bb_0:
+   %0 = LOAD_TVALUE R0
+   STORE_TVALUE R2, %0
+   %2 = LOAD_POINTER R2
+   CHECK_BUFFER_LEN %2, 0i, 0i, 4i, undef, bb_fallback_1
+   JUMP bb_fallback_1
+
+bb_fallback_1:
+   RETURN R0, 1u
+
+)");
+#else
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
    %0 = LOAD_TVALUE R0
@@ -5017,6 +5056,7 @@ bb_fallback_1:
    RETURN R0, 1u
 
 )");
+#endif
 }
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "BufferLengthChecksIntegerMatch2")
@@ -5567,10 +5607,14 @@ bb_1:
 )"
 #if LUA_VECTOR_DOUBLE == 0
                                                                R"(   STORE_TAG R0, tvector
+   STORE_TVALUE R3, %2
+)"
+#else
+                                                               R"(   %9 = LOAD_TVALUE R2, 0i, tvector
+   STORE_TVALUE R3, %9
 )"
 #endif
-                                                               R"(   STORE_TVALUE R3, %2
-   %11 = LOAD_TAG R1
+                                                               R"(   %11 = LOAD_TAG R1
    CHECK_TAG %11, ttable, bb_fallback_2
    %13 = LOAD_POINTER R1
    CHECK_NO_METATABLE %13, bb_fallback_2
@@ -5628,7 +5672,9 @@ bb_5:
 bb_linear_6:
 ; predecessors: bb_1
 ; in regs: R2, R3
-   STORE_TVALUE R4, %2
+)"
+#if LUA_VECTOR_DOUBLE == 0
+                                                               R"(   STORE_TVALUE R4, %2
    %44 = EXTRACT_VEC %2, 0i
    %45 = FLOAT_TO_NUM %44
    STORE_DOUBLE R5, %45
@@ -5638,7 +5684,21 @@ bb_linear_6:
    STORE_DOUBLE R6, %49
    STORE_TAG R6, tnumber
    %52 = EXTRACT_VEC %2, 2i
-   %53 = FLOAT_TO_NUM %52
+)"
+#else
+                                                               R"(   STORE_TVALUE R4, %9
+   %44 = EXTRACT_VEC %9, 0i
+   %45 = FLOAT_TO_NUM %44
+   STORE_DOUBLE R5, %45
+   STORE_TAG R5, tnumber
+   %48 = EXTRACT_VEC %9, 1i
+   %49 = FLOAT_TO_NUM %48
+   STORE_DOUBLE R6, %49
+   STORE_TAG R6, tnumber
+   %52 = EXTRACT_VEC %9, 2i
+)"
+#endif
+                                                               R"(   %53 = FLOAT_TO_NUM %52
    STORE_DOUBLE R7, %53
    STORE_TAG R7, tnumber
    RETURN R4, 4i
@@ -9150,6 +9210,27 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "LoadOriginNoRedirectAfterCapturedMutation")
     computeCfgInfo(build.function);
     constPropInBlockChains(build);
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Under owner-local double vectors, polymorphic LOAD_TVALUE from R1 is not forwarded across R1's mutation.
+    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+; captured regs: R1
+
+bb_0:
+; in regs: R1
+   CAPTURE R1, 1u
+   %1 = LOAD_TVALUE R1
+   STORE_TVALUE R7, %1
+   STORE_DOUBLE R1, 4
+   STORE_TAG R1, tnumber
+   %5 = LOAD_TVALUE R7
+   STORE_TVALUE R6, %5
+   %7 = LOAD_DOUBLE R7
+   STORE_DOUBLE R8, %7
+   STORE_TAG R8, tnumber
+   RETURN R8, 1i
+
+)");
+#else
     CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
 ; captured regs: R1
 
@@ -9167,6 +9248,7 @@ bb_0:
    RETURN R8, 1i
 
 )");
+#endif
 }
 
 TEST_SUITE_END();

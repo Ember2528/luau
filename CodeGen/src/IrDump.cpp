@@ -142,6 +142,8 @@ const char* getCmdName(IrCmd cmd)
         return "STORE_INT";
     case IrCmd::STORE_VECTOR:
         return "STORE_VECTOR";
+    case IrCmd::STORE_DOUBLE_VEC:
+        return "STORE_DOUBLE_VEC";
     case IrCmd::STORE_TVALUE:
         return "STORE_TVALUE";
     case IrCmd::STORE_SPLIT_TVALUE:
@@ -320,8 +322,6 @@ const char* getCmdName(IrCmd cmd)
         return "TRY_CALL_FASTGETTM";
     case IrCmd::NEW_USERDATA:
         return "NEW_USERDATA";
-    case IrCmd::NEW_VECTOR:
-        return "NEW_VECTOR";
     case IrCmd::INT64_TO_NUM:
         return "INT64_TO_NUM";
     case IrCmd::INT_TO_NUM:

@@ -4,6 +4,9 @@
 #include "lcommon.h"
 #include "lnumutils.h"
 #include "lobject.h"
+#if LUA_VECTOR_DOUBLE == 1
+#include "lstate.h"
+#endif
 
 #include <math.h>
 
@@ -317,6 +320,10 @@ static void createmetatable(lua_State* L)
 {
     lua_createtable(L, 0, 1); // create metatable for vectors
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Assign the vector metatable without touching the thread stack so scalar threads stay stacklanes-free.
+    luaV_setvectormetatable(L, hvalue(L->top - 1));
+#else
     // push dummy vector
 #if LUA_VECTOR_SIZE == 4
     lua_pushvector(L, 0.0, 0.0, 0.0, 0.0);
@@ -327,6 +334,7 @@ static void createmetatable(lua_State* L)
     lua_pushvalue(L, -2);
     lua_setmetatable(L, -2); // set vector metatable
     lua_pop(L, 1);           // pop dummy vector
+#endif
 
     lua_pushcfunction(L, vector_index, nullptr);
     lua_setfield(L, -2, "__index");
@@ -339,7 +347,17 @@ int luaopen_vector(lua_State* L)
 {
     luaL_register(L, LUA_VECLIBNAME, vectorlib);
 
+#if LUA_VECTOR_DOUBLE == 1
+    // Install vector.zero and vector.one directly into the vector library table without allocating L->stacklanes.
+    LuaTable* t = hvalue(L->top - 1);
 #if LUA_VECTOR_SIZE == 4
+    luaV_settabledoublevec(L, t, "zero", 0.0, 0.0, 0.0, 0.0);
+    luaV_settabledoublevec(L, t, "one", 1.0, 1.0, 1.0, 1.0);
+#else
+    luaV_settabledoublevec(L, t, "zero", 0.0, 0.0, 0.0, 0.0);
+    luaV_settabledoublevec(L, t, "one", 1.0, 1.0, 1.0, 0.0);
+#endif
+#elif LUA_VECTOR_SIZE == 4
     lua_pushvector(L, 0.0, 0.0, 0.0, 0.0);
     lua_setfield(L, -2, "zero");
     lua_pushvector(L, 1.0, 1.0, 1.0, 1.0);

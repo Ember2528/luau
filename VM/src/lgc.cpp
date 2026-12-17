@@ -295,11 +295,6 @@ static void reallymarkobject(global_State* g, GCObject* o)
         g->gray = o;
         break;
     }
-    case LUA_TVECTOR:
-    {
-        gray2black(o); // vectors are never gray
-        return;
-    }
     case LUA_TBUFFER:
     {
         gray2black(o); // buffers are never gray
@@ -607,7 +602,11 @@ static size_t propagatemark(global_State* g)
         if (g->gcstate == GCSpropagate)
             shrinkstackprotected(th);
 
+#if LUA_VECTOR_DOUBLE == 1
+        return sizeof(lua_State) + sizeof(TValue) * (th->stacksize + 1) + sizeof(CallInfo) * th->size_ci;
+#else
         return sizeof(lua_State) + sizeof(TValue) * th->stacksize + sizeof(CallInfo) * th->size_ci;
+#endif
     }
     case LUA_TPROTO:
     {
@@ -733,11 +732,19 @@ static size_t cleartable(lua_State* L, GCObject* l)
         work += sizeof(LuaTable) + sizeof(TValue) * h->sizearray + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h)));
 
         int i = h->sizearray;
+#if LUA_VECTOR_DOUBLE == 1
+        bool cleared = false;
+#endif
         while (i--)
         {
             TValue* o = &h->array[i];
-            if (iscleared(o))   // value was collected?
+            if (iscleared(o)) // value was collected?
+            {
                 setnilvalue(o); // remove value
+#if LUA_VECTOR_DOUBLE == 1
+                cleared = true;
+#endif
+            }
         }
         i = sizenode(h);
         int activevalues = 0;
@@ -753,6 +760,9 @@ static size_t cleartable(lua_State* L, GCObject* l)
                 {
                     setnilvalue(gval(n)); // remove value ...
                     removeentry(n);       // remove entry from table
+#if LUA_VECTOR_DOUBLE == 1
+                    cleared = true;
+#endif
                 }
                 else
                 {
@@ -777,6 +787,11 @@ static size_t cleartable(lua_State* L, GCObject* l)
                 }
             }
         }
+
+#if LUA_VECTOR_DOUBLE == 1
+        if (cleared && (h->marked & MARK_VEC_TABLE_LANES) != 0)
+            luaV_sweeptablelanes(L, h);
+#endif
 
         l = h->gclist;
     }
@@ -808,9 +823,6 @@ static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
         break;
     case LUA_TUSERDATA:
         luaU_freeudata(L, gco2u(o), page);
-        break;
-    case LUA_TVECTOR:
-        luaM_freevector(L, gco2vec(o), page);
         break;
     case LUA_TBUFFER:
         luaB_freebuffer(L, gco2buf(o), page);
@@ -1226,9 +1238,6 @@ static size_t sweeppageset(lua_State* L, lua_Page*& pageset, size_t cost, size_t
             break;
         case LUA_TBUFFER:
             steps = sweepgcopage<LUA_TBUFFER>(L, pageset);
-            break;
-        case LUA_TVECTOR:
-            steps = luaM_sweepvectorpage(L, pageset, otherwhite(L->global), luaC_white(L->global));
             break;
         default:
             LUAU_ASSERT(!"unexpected sweep pageset type");

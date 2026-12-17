@@ -34,7 +34,14 @@ static void stack_init(lua_State* L1, lua_State* L)
     L1->size_ci = BASIC_CI_SIZE;
     L1->end_ci = L1->base_ci + L1->size_ci - 1;
     // initialize stack array
+#if LUA_VECTOR_DOUBLE == 1
+    // Reserve 1 leading TValue slot storing L1 for O(1) cross-coroutine open-upvalue owner lookup.
+    TValue* rawstack = luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK + 1, TValue, L1->memcat);
+    L1->stack = rawstack + 1;
+    luaV_setstackowner(L1->stack, L1);
+#else
     L1->stack = luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK, TValue, L1->memcat);
+#endif
     L1->stacksize = BASIC_STACK_SIZE + EXTRA_STACK;
     TValue* stack = L1->stack;
     for (int i = 0; i < BASIC_STACK_SIZE + EXTRA_STACK; i++)
@@ -51,8 +58,17 @@ static void stack_init(lua_State* L1, lua_State* L)
 
 static void freestack(lua_State* L, lua_State* L1)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY(L1->stacklanes != nullptr))
+        luaV_freestacklanes(L, L1);
+#endif
     luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo, L1->memcat);
+#if LUA_VECTOR_DOUBLE == 1
+    if (L1->stack != nullptr)
+        luaM_freearray(L, L1->stack - 1, L1->stacksize + 1, TValue, L1->memcat);
+#else
     luaM_freearray(L, L1->stack, L1->stacksize, TValue, L1->memcat);
+#endif
 }
 
 static LuaTable* weakenvalues(lua_State* L, LuaTable* wt)
@@ -94,6 +110,9 @@ static void close_state(lua_State* L)
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
     freestack(L, L);
+#if LUA_VECTOR_DOUBLE == 1
+    luaV_freelanemap(L);
+#endif
     if (g->ext)
     {
         luaM_free_(L, g->ext, sizeof(LuauExtState), 0);
@@ -188,10 +207,16 @@ void lua_resetthread(lua_State* L)
     L->top = L->ci->base;
     L->nCcalls = L->baseCcalls = 0;
     // clear thread stack
-    if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
-        luaD_reallocstack(L, BASIC_STACK_SIZE, 0);
+    // Nil-clear stack slots before freeing owner-local lanes or reallocating stack so an OOM throw cannot leave dangling vector pointers.
     for (int i = 0; i < L->stacksize; i++)
         setnilvalue(L->stack + i);
+#if LUA_VECTOR_DOUBLE == 1
+    // Free owner-local stack lanes before shrinking/resetting stack so reset threads return to zero-overhead scalar state.
+    if (LUAU_UNLIKELY(L->stacklanes != nullptr))
+        luaV_freestacklanes(L, L);
+#endif
+    if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
+        luaD_reallocstack(L, BASIC_STACK_SIZE, 0);
     L->finalizers = nullptr;
 }
 

@@ -23,6 +23,7 @@
 #include "lstate.h"
 
 #include <algorithm>
+#include <bitset>
 #include <utility>
 #include <vector>
 
@@ -160,8 +161,37 @@ inline void invalidateCallClobberedVmRegs(Visitor& visitor, const IrInst& inst)
     }
 }
 
+inline bool getConstTag(IrFunction& function, IrOp op, uint8_t& tag)
+{
+    if (op.kind != IrOpKind::Constant)
+        return false;
+    const IrConst& c = function.constOp(op);
+    if (c.kind != IrConstKind::Tag)
+        return false;
+    tag = c.valueTag;
+    return true;
+}
+
 #if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function);
+#else
+struct PendingVecSrc
+{
+    int reg1 = -1;
+    int reg2 = -1;
+    bool anyReg = false;
+    bool heap = false;
+
+    bool hasDependency() const
+    {
+        return reg1 >= 0 || reg2 >= 0 || anyReg || heap;
+    }
+};
+
+PendingVecSrc classifyPendingVecSrc(const IrFunction& function, IrOp op);
+bool isPendingVecSrcWritten(IrFunction& function, IrInst& inst, const PendingVecSrc& src, const std::bitset<256>& capturedRegs);
+void optimizeOwnerLocalDoubles(IrFunction& function);
+void annotateKnownVectorStores(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 #endif
 void fuseBooleanTagStores(IrFunction& function);
 void optimizeTagTruthiness(IrFunction& function);
@@ -328,6 +358,10 @@ inline bool lowerImpl(
     CODEGEN_ASSERT(sortedBlocks[0] == 0);
     CODEGEN_ASSERT(function.entryBlock == 0);
 
+#if LUA_VECTOR_DOUBLE == 1
+    std::vector<uint32_t> blockEndBcPos(function.blocks.size(), kBlockNoStartPc);
+#endif
+
     for (size_t i = 0; i < sortedBlocks.size(); ++i)
     {
         uint32_t blockIndex = sortedBlocks[i];
@@ -360,6 +394,37 @@ inline bool lowerImpl(
         function.validRestoreOpBlocks.push_back(blockIndex);
 
         build.setLabel(block.label);
+
+#if LUA_VECTOR_DOUBLE == 1
+        uint32_t currBcPos = block.startpc;
+        if (currBcPos == kBlockNoStartPc)
+        {
+            if (block.kind == IrBlockKind::ExitSync && block.finish >= block.start)
+            {
+                IrInst& term = function.instructions[block.finish];
+                if (HAS_OP_A(term) && OP_A(term).kind == IrOpKind::VmExit && vmExitOp(OP_A(term)) != kVmExitEntryGuardPc)
+                    currBcPos = vmExitOp(OP_A(term));
+                else if (term.cmd == IrCmd::JUMP && HAS_OP_A(term) && OP_A(term).kind == IrOpKind::Block)
+                {
+                    uint32_t targetPc = function.blockOp(OP_A(term)).startpc;
+                    if (targetPc != kBlockNoStartPc)
+                        currBcPos = targetPc;
+                }
+            }
+            if (currBcPos == kBlockNoStartPc)
+            {
+                for (uint32_t predIdx : predecessors(function.cfg, blockIndex))
+                {
+                    if (predIdx < blockEndBcPos.size() && blockEndBcPos[predIdx] != kBlockNoStartPc)
+                    {
+                        currBcPos = blockEndBcPos[predIdx];
+                        break;
+                    }
+                }
+            }
+        }
+        lowering.currBcPos = currBcPos;
+#endif
 
         if (blockIndex == function.entryBlock)
         {
@@ -415,6 +480,9 @@ inline bool lowerImpl(
             // If bytecode needs the location of this instruction for jumps, record it
             if (bcLocation != ~0u)
             {
+#if LUA_VECTOR_DOUBLE == 1
+                lowering.currBcPos = bcLocation;
+#endif
                 Label label = (index == block.start) ? block.label : build.setLabel();
                 function.bcMapping[bcLocation].asmLocation = build.getLabelOffset(label);
             }
@@ -468,6 +536,10 @@ inline bool lowerImpl(
         }
 
         lowering.finishBlock(block, nextBlock);
+
+#if LUA_VECTOR_DOUBLE == 1
+        blockEndBcPos[blockIndex] = lowering.currBcPos;
+#endif
 
         if (function.jitRngState)
         {
@@ -633,6 +705,8 @@ inline bool lowerFunction(
 
 #if LUA_VECTOR_DOUBLE == 0
     optimizeInlineVectorTags(ir.function);
+#else
+    optimizeOwnerLocalDoubles(ir.function);
 #endif
     optimizeTagTruthiness(ir.function);
 
@@ -642,6 +716,10 @@ inline bool lowerFunction(
     computeCfgBlockEdges(ir.function);
 
     std::vector<uint32_t> sortedBlocks = getSortedBlockOrder(ir.function);
+
+#if LUA_VECTOR_DOUBLE == 1
+    annotateKnownVectorStores(ir.function, sortedBlocks);
+#endif
 
     // In order to allocate registers during lowering, we need to know where instruction results are last used
     updateLastUseLocations(ir.function, sortedBlocks);

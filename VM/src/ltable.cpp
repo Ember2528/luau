@@ -47,7 +47,6 @@ LUAU_FASTFLAG(LuauNoOverflows)
 LUAU_FASTFLAGVARIABLE(LuauFastTableClear)
 
 static_assert(offsetof(LuaNode, val) == 0, "Unexpected Node memory layout, pointer cast in gval2slot is incorrect");
-
 static_assert(offsetof(LuaDummyNodeBlock, node) == 0 && offsetof(LuaDummyNodeBlock, next) == sizeof(LuaNode), "DummyNodeBlock layout mismatch");
 
 // empty hash data points to dummynode so that we can always dereference it (with trailing next[0] == 0)
@@ -79,18 +78,20 @@ static LUAU_FORCEINLINE LuaNode* chainfindloop(LuaNode* nodes, const NextT* next
 }
 
 template<typename MatchFn>
-static LUAU_FORCEINLINE LuaNode* chainfind(const LuaTable* t, LuaNode* mp, MatchFn&& match)
+static LUAU_FORCEINLINE LuaNode* chainfind(const LuaTable* t, uint32_t h, MatchFn&& match)
 {
-    if (LUAU_LIKELY(match(mp)))
-        return mp;
-    if (ttisnil(gkey(mp)))
-        return nullptr;
-
     int ls = t->lsizenode;
     int nsize = 1 << ls;
     int mask = nsize - 1;
+    int idx = int(h) & mask;
     LuaNode* nodes = t->node;
-    int idx = int(mp - nodes);
+    LuaNode* n = &nodes[idx];
+
+    if (LUAU_LIKELY(match(n)))
+        return n;
+    if (ttisnil(gkey(n)))
+        return nullptr;
+
     const void* nextp = nodes + nsize;
     if (LUAU_LIKELY(ls <= 8))
         return chainfindloop(nodes, static_cast<const uint8_t*>(nextp), mask, idx, match);
@@ -99,18 +100,30 @@ static LUAU_FORCEINLINE LuaNode* chainfind(const LuaTable* t, LuaNode* mp, Match
     return chainfindloop(nodes, static_cast<const uint32_t*>(nextp), mask, idx, match);
 }
 
-// hash is always reduced mod 2^k
-#define hashpow2(t, n) (gnode(t, lmod((n), sizenode(t))))
-
-#define hashstr(t, str) hashpow2(t, (ALT_HASH_FUNCTION ? 0x87654321 : 0) ^ (str)->hash)
-#define hashboolean(t, p) hashpow2(t, (ALT_HASH_FUNCTION ? 0x87654321 : 0) ^ p)
-
-static LuaNode* hashpointer(const LuaTable* t, const void* p)
+static LuaNode* getfreepos(LuaTable* t)
 {
-    // we discard the high 32-bit portion of the pointer on 64-bit platforms as it doesn't carry much entropy anyway
-    unsigned int h = unsigned(uintptr_t(p));
+    while (t->lastfree > 0)
+    {
+        t->lastfree--;
+        if (ttisnil(gkey(&t->node[t->lastfree])))
+            return &t->node[t->lastfree];
+    }
+    return nullptr; // could not find a free place
+}
 
-    // MurmurHash3 32-bit finalizer
+static LUAU_FORCEINLINE uint32_t hashstrbits(const TString* str)
+{
+    return (ALT_HASH_FUNCTION ? 0x87654321u : 0u) ^ str->hash;
+}
+
+static LUAU_FORCEINLINE uint32_t hashbooleanbits(int b)
+{
+    return (ALT_HASH_FUNCTION ? 0x87654321u : 0u) ^ uint32_t(b);
+}
+
+static LUAU_FORCEINLINE uint32_t hashpointerbits(const void* p)
+{
+    unsigned int h = unsigned(uintptr_t(p));
     if (!ALT_HASH_FUNCTION)
     {
         h ^= h >> 16;
@@ -119,8 +132,7 @@ static LuaNode* hashpointer(const LuaTable* t, const void* p)
         h *= 0xc2b2ae35u;
         h ^= h >> 16;
     }
-
-    return hashpow2(t, h);
+    return h;
 }
 
 static LUAU_FORCEINLINE uint32_t hashpointer96bits(uint64_t lo, uint32_t hi)
@@ -137,12 +149,7 @@ static LUAU_FORCEINLINE uint32_t hashpointer96bits(uint64_t lo, uint32_t hi)
     return h;
 }
 
-static LUAU_FORCEINLINE LuaNode* hashpointer96(const LuaTable* t, uint64_t lo, uint32_t hi)
-{
-    return hashpow2(t, hashpointer96bits(lo, hi));
-}
-
-static LuaNode* hashnum(const LuaTable* t, double n)
+static LUAU_FORCEINLINE uint32_t hashnumbits(double n)
 {
     static_assert(sizeof(double) == sizeof(unsigned int) * 2, "expected a 8-byte double");
     unsigned int i[2];
@@ -167,135 +174,141 @@ static LuaNode* hashnum(const LuaTable* t, double n)
         h2 *= m;
     }
 
-    // ... truncated to 32-bit output (normally hash is equal to (uint64_t(h1) << 32) | h2, but we only really need the lower 32-bit half)
-    return hashpow2(t, h2);
+    return h2;
 }
 
-LUAU_MAYBE_UNUSED static LuaNode* hashvec(const LuaTable* t, const float* v)
+LUAU_MAYBE_UNUSED static unsigned int vectorhashfloat(const float* v)
 {
-    unsigned int i[LUA_VECTOR_SIZE];
-    memcpy(i, v, sizeof(i));
+    uint32_t i0, i1, i2;
+    memcpy(&i0, v + 0, sizeof(i0));
+    memcpy(&i1, v + 1, sizeof(i1));
+    memcpy(&i2, v + 2, sizeof(i2));
 
     // convert -0 to 0 to make sure they hash to the same value
-    i[0] = (i[0] == 0x80000000) ? 0 : i[0];
-    i[1] = (i[1] == 0x80000000) ? 0 : i[1];
-    i[2] = (i[2] == 0x80000000) ? 0 : i[2];
+    i0 = (i0 == 0x80000000) ? 0 : i0;
+    i1 = (i1 == 0x80000000) ? 0 : i1;
+    i2 = (i2 == 0x80000000) ? 0 : i2;
 
     // scramble bits to make sure that integer coordinates have entropy in lower bits
     if (!ALT_HASH_FUNCTION)
     {
-        i[0] ^= i[0] >> 17;
-        i[1] ^= i[1] >> 17;
-        i[2] ^= i[2] >> 17;
+        i0 ^= i0 >> 17;
+        i1 ^= i1 >> 17;
+        i2 ^= i2 >> 17;
     }
 
     // Optimized Spatial Hashing for Collision Detection of Deformable Objects
-    unsigned int h = (i[0] * 73856093) ^ (i[1] * 19349663) ^ (i[2] * 83492791);
+    unsigned int h = (i0 * 73856093) ^ (i1 * 19349663) ^ (i2 * 83492791);
 
 #if LUA_VECTOR_SIZE == 4
-    i[3] = (i[3] == 0x80000000) ? 0 : i[3];
-    i[3] ^= i[3] >> 17;
-    h ^= i[3] * 39916801;
+    uint32_t i3;
+    memcpy(&i3, v + 3, sizeof(i3));
+    i3 = (i3 == 0x80000000) ? 0 : i3;
+    i3 ^= i3 >> 17;
+    h ^= i3 * 39916801;
 #endif
 
-    return hashpow2(t, h);
+    return h;
 }
 
-static LUAU_MAYBE_UNUSED LuaNode* hashvec(const LuaTable* t, const double* v)
+LUAU_MAYBE_UNUSED static unsigned int vectorhashdouble(const double* v)
 {
-    uint64_t i[LUA_VECTOR_SIZE];
-    memcpy(i, v, sizeof(i));
+    uint64_t i0, i1, i2;
+    memcpy(&i0, v + 0, sizeof(i0));
+    memcpy(&i1, v + 1, sizeof(i1));
+    memcpy(&i2, v + 2, sizeof(i2));
 
     // convert -0 to 0 to make sure they hash to the same value
-    i[0] = (i[0] == 0x8000000000000000ull) ? 0 : i[0];
-    i[1] = (i[1] == 0x8000000000000000ull) ? 0 : i[1];
-    i[2] = (i[2] == 0x8000000000000000ull) ? 0 : i[2];
+    i0 = (i0 == 0x8000000000000000ull) ? 0 : i0;
+    i1 = (i1 == 0x8000000000000000ull) ? 0 : i1;
+    i2 = (i2 == 0x8000000000000000ull) ? 0 : i2;
 
     // scramble bits to make sure that integer coordinates have entropy in lower bits
     if (!ALT_HASH_FUNCTION)
     {
-        i[0] ^= i[0] >> 32;
-        i[1] ^= i[1] >> 32;
-        i[2] ^= i[2] >> 32;
+        i0 ^= i0 >> 32;
+        i1 ^= i1 >> 32;
+        i2 ^= i2 >> 32;
     }
 
     // Optimized Spatial Hashing for Collision Detection of Deformable Objects
-    unsigned int h = uint32_t(i[0] * 73856093) ^ uint32_t(i[1] * 19349663) ^ uint32_t(i[2] * 83492791);
+    unsigned int h = uint32_t(i0 * 73856093) ^ uint32_t(i1 * 19349663) ^ uint32_t(i2 * 83492791);
 
 #if LUA_VECTOR_SIZE == 4
-    i[3] = (i[3] == 0x8000000000000000ull) ? 0 : i[3];
-    i[3] ^= i[3] >> 32;
-    h ^= uint32_t(i[3] * 39916801);
+    uint64_t i3;
+    memcpy(&i3, v + 3, sizeof(i3));
+    i3 = (i3 == 0x8000000000000000ull) ? 0 : i3;
+    i3 ^= i3 >> 32;
+    h ^= uint32_t(i3 * 39916801);
 #endif
 
-    return hashpow2(t, h);
+    return h;
 }
 
-/*
-** returns the `main' position of an element in a table (that is, the index
-** of its hash value)
-*/
-static LuaNode* mainposition(const LuaTable* t, const TValue* key)
+static LUAU_FORCEINLINE unsigned int vectorhash(const LUA_VECTOR_TYPE* v)
+{
+#if LUA_VECTOR_DOUBLE == 0
+    return vectorhashfloat(v);
+#else
+    return vectorhashdouble(v);
+#endif
+}
+
+static LUAU_FORCEINLINE uint32_t hashvalbits(const TValue* key)
 {
     switch (ttype(key))
     {
     case LUA_TNUMBER:
-        return hashnum(t, nvalue(key));
+        return hashnumbits(nvalue(key));
     case LUA_TVECTOR:
-        return hashvec(t, vvalue(key));
+        return vectorhash(vvalue(key));
     case LUA_TSTRING:
-        return hashstr(t, tsvalue(key));
+        return hashstrbits(tsvalue(key));
     case LUA_TBOOLEAN:
-        return hashboolean(t, bvalue(key));
+        return hashbooleanbits(bvalue(key));
     case LUA_TLIGHTUSERDATA:
-        return ttisfastlud(key) ? hashpointer96(t, luai_ludlo64(key), uint32_t(key->extra)) : hashpointer(t, pvalue(key));
+        return ttisfastlud(key) ? hashpointer96bits(luai_ludlo64(key), uint32_t(key->extra)) : hashpointerbits(pvalue(key));
     default:
         if (LUAU_UNLIKELY(ttisfathandle(key)))
-            return hashpointer96(t, uint64_t(uintptr_t(gcvalue(key))), uint32_t(key->extra));
-        return hashpointer(t, gcvalue(key));
+            return hashpointer96bits(uint64_t(uintptr_t(gcvalue(key))), uint32_t(key->extra));
+        return hashpointerbits(gcvalue(key));
     }
 }
 
 static const int LUA_TGCO = -1; // Marker for template dispatch into a generic GCObject* version of a function (not for LUA_TSTRING!)
 
-// For static mainposition dispatch on a known tag (or GCO)
+// For static hash dispatch on a known tag (or GCO)
 template<int Tag, typename T>
-static LUAU_FORCEINLINE LuaNode* mainpositiontagged(const LuaTable* t, T key) = delete;
+static LUAU_FORCEINLINE uint32_t hashbitstagged(T key) = delete;
 
 template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TBOOLEAN>(const LuaTable* t, int key)
+LUAU_FORCEINLINE uint32_t hashbitstagged<LUA_TBOOLEAN>(int key)
 {
-    return hashboolean(t, key);
+    return hashbooleanbits(key);
 }
 
 template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TLIGHTUSERDATA>(const LuaTable* t, void* key)
+LUAU_FORCEINLINE uint32_t hashbitstagged<LUA_TLIGHTUSERDATA>(void* key)
 {
-    return hashpointer(t, key);
+    return hashpointerbits(key);
 }
 
 template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TNUMBER>(const LuaTable* t, double key)
+LUAU_FORCEINLINE uint32_t hashbitstagged<LUA_TNUMBER>(double key)
 {
-    return hashnum(t, key);
+    return hashnumbits(key);
 }
 
 template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TVECTOR>(const LuaTable* t, const LUA_VECTOR_TYPE* key)
+LUAU_FORCEINLINE uint32_t hashbitstagged<LUA_TSTRING>(TString* key)
 {
-    return hashvec(t, key);
+    return hashstrbits(key);
 }
 
 template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TSTRING>(const LuaTable* t, TString* key)
+LUAU_FORCEINLINE uint32_t hashbitstagged<LUA_TGCO>(GCObject* key)
 {
-    return hashstr(t, key);
-}
-
-template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TGCO>(const LuaTable* t, GCObject* key)
-{
-    return hashpointer(t, key);
+    return hashpointerbits(key);
 }
 
 // For static raw equality dispatch on a known tag
@@ -346,27 +359,24 @@ LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, const LUA_VECTOR_TYPE* rhs)
     return luai_veceq(vvalue(lhs), rhs);
 }
 
-template<typename Obj>
-LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, GCObject* rhs)
+LUAU_FORCEINLINE int rawequalvalue(const TValue* lhs, GCObject* rhs)
 {
     return !ttisfathandle(lhs) && gcvalue(lhs) == rhs;
 }
 
-// Lookup a node in the main position of the key or look through the node chain
+// Lookup a node via coalesced chaining
 template<int Tag, typename T>
 static LUAU_FORCEINLINE const TValue* chainsearchtagged(const LuaTable* t, T key, int keytag)
 {
-    LuaNode* n = mainpositiontagged<Tag>(t, key);
-
-    LuaNode* found = chainfind(
+    LuaNode* n = chainfind(
         t,
-        n,
+        hashbitstagged<Tag>(key),
         [&](const LuaNode* cand)
         {
             return ttype(gkey(cand)) == keytag && rawequalvalue(gkey(cand), key);
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
 
 template<typename T>
@@ -448,10 +458,10 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
         return i - 1;               // yes; that's the index (corrected to C)
     else
     {
-        LuaNode* n = mainposition(t, key);
-        LuaNode* found = chainfind(
+        uint32_t h = hashvalbits(key);
+        LuaNode* n = chainfind(
             t,
-            n,
+            h,
             [&](const LuaNode* cand) -> bool
             {
                 const TKey* nk = gkey(cand);
@@ -464,12 +474,14 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
                     uint32_t deadkind = nk->tt.bits - LUA_NANTAG_DEADFATHANDLE_BASE;
                     return deadkind == uint32_t(fathandlekind(key)) && nk->value.gc == key->value.gc && nk->extra == key->extra;
                 }
-                return nk->tt.bits == LUA_NANTAG_DEADKEY && iscollectable(key) && !ttisfathandle(key) && nk->value.gc == gcvalue(key);
+                if (nk->tt.bits == LUA_NANTAG_DEADKEY && iscollectable(key) && !ttisfathandle(key))
+                    return nk->value.gc == gcvalue(key);
+                return false;
             }
         );
-        if (found != nullptr)
+        if (n != nullptr)
         {
-            i = cast_int(found - gnode(t, 0)); // key index in hash table
+            i = cast_int(n - gnode(t, 0)); // key index in hash table
             // hash elements are numbered after array ones
             return i + t->sizearray;
         }
@@ -676,14 +688,13 @@ static void setnodevector(lua_State* L, LuaTable* t, int size)
     }
     else
     {
-        int i;
         lsize = ceillog2(size);
         if (lsize > MAXBITS)
             luaG_runerror(L, "table overflow");
         size = twoto(lsize);
         size_t nodebytes = nodestoragebytes_checked(L, size_t(size));
         t->node = static_cast<LuaNode*>(luaM_new_(L, nodebytes, t->memcat));
-        for (i = 0; i < size; i++)
+        for (int i = 0; i < size; i++)
         {
             LuaNode* n = gnode(t, i);
             setnilvalue(gkey(n));
@@ -696,7 +707,8 @@ static void setnodevector(lua_State* L, LuaTable* t, int size)
     t->lastfree = size; // all positions are free
 }
 
-static TValue* reinsertkey(lua_State* L, LuaTable* t, const TValue* key, bool checkarraypart);
+static TValue* reinsertnumkey(lua_State* L, LuaTable* t, double n);
+static TValue* reinsertoldkey(lua_State* L, LuaTable* t, const LuaNode* old);
 
 static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
 {
@@ -714,7 +726,6 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
         lsizenode = ceillog2(nhsize);
         if (lsizenode > MAXBITS)
             luaG_runerror(L, "table overflow");
-
         nhsize = twoto(lsizenode);
     }
 
@@ -754,7 +765,7 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
 
     if (nhsize != 0)
     {
-        // if we allocated a new array part, we have to be careful to with hash part allocation failure
+        // if we allocated a new array part, we have to be careful with hash part allocation failure
         if (oldarray != newarray)
         {
             newnode = static_cast<LuaNode*>(luaM_trynew_(L, nodebytes, t->memcat));
@@ -779,7 +790,7 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
         memset(luai_nodenextptr(newnode, size_t(nhsize)), 0, luai_nodenextbytes(size_t(nhsize)));
     }
 
-    // update table structure now that both allocations succeeded
+    // update table structure now that all allocations succeeded
     t->array = newarray;
     t->sizearray = nasize;
 
@@ -793,10 +804,8 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
     {
         if (!ttisnil(&oldarray[i]))
         {
-            TValue ok;
-            setnvalue(&ok, cast_num(i + 1));
             // integer number keys from a shrinking slice cannot get into the new array part
-            setobjt2t(L, reinsertkey(L, t, &ok, false), &oldarray[i]);
+            setobj_sametable(L, reinsertnumkey(L, t, cast_num(i + 1)), &oldarray[i]);
         }
     }
 
@@ -805,11 +814,7 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
     {
         LuaNode* old = oldnode + i;
         if (!ttisnil(gval(old)))
-        {
-            TValue ok;
-            getnodekey(L, &ok, old);
-            setobjt2t(L, reinsertkey(L, t, &ok, true), gval(old));
-        }
+            setobj_sametable(L, reinsertoldkey(L, t, old), gval(old));
     }
 
     // make sure we haven't recursively rehashed during element migration
@@ -840,8 +845,10 @@ void luaH_resizearray(lua_State* L, LuaTable* t, int nasize)
     if (nasize > MAXSIZE)
         luaG_runerror(L, "table overflow");
 
-    int nsize = (t->node == dummynode) ? 0 : sizenode(t);
+    int nsize = (t->node == dummynode) ? 0 : hashslotsused(t);
     int asize = adjustasize(t, nasize, -1);
+    for (int i = asize; i < t->sizearray; ++i)
+        nsize += !ttisnil(&t->array[i]);
     resize(L, t, asize, nsize);
 }
 
@@ -942,6 +949,10 @@ LuaTable* luaH_new(lua_State* L, int narray, int nhash)
 
 void luaH_free(lua_State* L, LuaTable* t, lua_Page* page)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    if (t->marked & MARK_VEC_TABLE_LANES)
+        luaV_freetablelanes(L, t);
+#endif
     if (t->node != dummynode)
         luaM_free_(L, t->node, luai_nodestoragebytes(sizenode(t)), t->memcat);
 
@@ -956,28 +967,14 @@ void luaH_free(lua_State* L, LuaTable* t, lua_Page* page)
     luaM_freegco(L, t, sizeof(LuaTable), t->memcat, page);
 }
 
-static LuaNode* getfreepos(LuaTable* t)
-{
-    while (t->lastfree > 0)
-    {
-        t->lastfree--;
-
-        LuaNode* n = gnode(t, t->lastfree);
-        if (ttisnil(gkey(n)))
-            return n;
-    }
-    return NULL; // could not find a free place
-}
-
-static LuaNode* newcollidingkey(lua_State* L, LuaTable* t, LuaNode* mp, LuaNode* n)
+static LuaNode* newcollidingkey(LuaTable* t, LuaNode* mp, LuaNode* n)
 {
     LUAU_ASSERT(n != dummynode);
 
-    (void)L;
     int mask = sizenode(t) - 1;
     int mpIdx = int(mp - t->node);
     int nIdx = int(n - t->node);
-    int otherIdx = int(mainposition(t, gkey(mp)) - t->node);
+    int otherIdx = int(hashvalbits(gkey(mp))) & mask;
 
     // is colliding node out of its main position?
     if (otherIdx != mpIdx)
@@ -1014,8 +1011,7 @@ static LuaNode* newcollidingkey(lua_State* L, LuaTable* t, LuaNode* mp, LuaNode*
     }
     else
     {
-        // colliding node is in its own main position
-        // new node will go into free position
+        // colliding node is in its own main position; new node goes into free position
         uint32_t mpNext = luai_getnodenext(t, mpIdx);
         if (mpNext != 0)
         {
@@ -1031,100 +1027,60 @@ static LuaNode* newcollidingkey(lua_State* L, LuaTable* t, LuaNode* mp, LuaNode*
     }
 }
 
-/*
-** inserts a new key into a hash table; first, check whether key's main
-** position is free. If not, check whether colliding node is in its main
-** position or not: if it is not, move colliding node to an empty place and
-** put new key in its main position; otherwise (colliding node is in its main
-** position), new key goes to an empty position.
-*/
-template<int Tag, bool IsIntKey, typename Key>
-static LUAU_NOINLINE TValue* newkeytagged(lua_State* L, LuaTable* t, const TValue* key, Key hashkey, int newintkey)
-{
-    // enforce boundary invariant
-    if (IsIntKey && newintkey == t->sizearray + 1)
-    {
-        rehash<IsIntKey>(L, t, newintkey); // grow table
-
-        if (unsigned(newintkey) - 1 < unsigned(t->sizearray))
-            return &t->array[newintkey - 1];
-
-        // after rehash, numeric keys might be located in the new array part, but won't be found in the node part
-        return newkeytagged<Tag, IsIntKey>(L, t, key, hashkey, newintkey);
-    }
-
-    LuaNode* mp = mainpositiontagged<Tag>(t, hashkey);
-
-    if (!ttisnil(gval(mp)) || mp == dummynode)
-    {
-        LuaNode* n = getfreepos(t); // get a free place
-
-        // cannot find a free place?
-        if (n == nullptr)
-        {
-            rehash<IsIntKey>(L, t, newintkey); // grow table
-
-            if (IsIntKey && unsigned(newintkey) - 1 < unsigned(t->sizearray))
-                return &t->array[newintkey - 1];
-
-            // after rehash, numeric keys might be located in the new array part, but won't be found in the node part
-            return newkeytagged<Tag, IsIntKey>(L, t, key, hashkey, newintkey);
-        }
-
-        mp = newcollidingkey(L, t, mp, n);
-    }
-
-    setnodekey(L, mp, key);
-
-    if (Tag >= LUA_TSTRING || Tag == LUA_TGCO)
-        luaC_barriert(L, t, key);
-
-    LUAU_ASSERT(ttisnil(gval(mp)));
-    return gval(mp);
-}
-
-// for the table rehash path, we cannot trigger nested reshashing
-static TValue* reinsertkey(lua_State* L, LuaTable* t, const TValue* key, bool checkarraypart)
-{
-    if (checkarraypart && ttisnumber(key))
-    {
-        int k;
-        double n = nvalue(key);
-        luai_num2int(k, n);
-        if (luai_numeq(cast_num(k), n) && unsigned(k) - 1 < unsigned(t->sizearray))
-            return &t->array[k - 1];
-    }
-
-    LuaNode* mp = mainposition(t, key);
-
-    if (!ttisnil(gval(mp)) || mp == dummynode)
-        mp = newcollidingkey(L, t, mp, getfreepos(t));
-
-    setnodekey(L, mp, key);
-    luaC_barriert(L, t, key);
-    LUAU_ASSERT(ttisnil(gval(mp)));
-    return gval(mp);
-}
-
 static LUAU_NOINLINE LuaNode* allocchainslot(lua_State* L, LuaTable* t, uint32_t h)
 {
-    LuaNode* mp = hashpow2(t, h);
+    LuaNode* mp = &t->node[int(h) & (sizenode(t) - 1)];
     if (!ttisnil(gval(mp)) || mp == dummynode)
     {
         LuaNode* n = getfreepos(t);
         if (n == nullptr)
         {
             resize(L, t, t->sizearray, hashslotsused(t) + 1);
-            mp = hashpow2(t, h);
+            mp = &t->node[int(h) & (sizenode(t) - 1)];
             if (!ttisnil(gval(mp)))
-                mp = newcollidingkey(L, t, mp, getfreepos(t));
+                mp = newcollidingkey(t, mp, getfreepos(t));
         }
         else
         {
-            mp = newcollidingkey(L, t, mp, n);
+            mp = newcollidingkey(t, mp, n);
         }
     }
     return mp;
+}
+
+static LUAU_FORCEINLINE LuaNode* allocreinsertslot(LuaTable* t, uint32_t h)
+{
+    LuaNode* mp = &t->node[int(h) & (sizenode(t) - 1)];
+    if (!ttisnil(gval(mp)))
+    {
+        LuaNode* n = getfreepos(t);
+        LUAU_ASSERT(n != nullptr);
+        mp = newcollidingkey(t, mp, n);
+    }
+    return mp;
+}
+
+static LUAU_NOINLINE TValue* newvectorkey(lua_State* L, LuaTable* t, const TValue* key)
+{
+    LUAU_ASSERT(ttisvector(key));
+#if LUA_VECTOR_DOUBLE == 0
+    LUAU_ASSERT(key->tt.bits < LUA_NANTAG_BASE);
+    TValue kcopy = *key;
+    uint32_t h = vectorhashfloat(vvalue(&kcopy));
+    LuaNode* mp = allocchainslot(L, t, h);
+    mp->key = kcopy;
+#else
+    DoubleVectorLanes vcopy;
+    memcpy(vcopy.v, vvalue(key), sizeof(DoubleVectorLanes));
+    uint32_t h = vectorhashdouble(vcopy.v);
+    double* lane = luaV_alloctablekeylane(L, t, vcopy.v);
+    LuaNode* mp = allocchainslot(L, t, h);
+    mp->key.value.vptr = lane;
+    mp->key.extra = 0;
+    mp->key.tt.bits = LUA_NANTAG_DOUBLE_VEC;
+#endif
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
 }
 
 static LUAU_NOINLINE TValue* newfastludkey(lua_State* L, LuaTable* t, const TValue* key)
@@ -1151,6 +1107,83 @@ static LUAU_NOINLINE TValue* newfathandlekey(lua_State* L, LuaTable* t, const TV
     return gval(mp);
 }
 
+template<int Tag, bool IsIntKey, typename Key>
+static LUAU_NOINLINE TValue* newkeytagged(lua_State* L, LuaTable* t, const TValue* key, Key hashkey, int newintkey)
+{
+    // enforce boundary invariant
+    if (IsIntKey && newintkey == t->sizearray + 1)
+    {
+        rehash<IsIntKey>(L, t, newintkey); // grow table
+
+        if (unsigned(newintkey) - 1 < unsigned(t->sizearray))
+            return &t->array[newintkey - 1];
+
+        // after rehash, numeric keys might be located in the new array part, but won't be found in the node part
+        return newkeytagged<Tag, IsIntKey>(L, t, key, hashkey, newintkey);
+    }
+
+    uint32_t h = hashbitstagged<Tag>(hashkey);
+    LuaNode* mp = &t->node[int(h) & (sizenode(t) - 1)];
+
+    if (!ttisnil(gval(mp)) || mp == dummynode)
+    {
+        LuaNode* n = getfreepos(t); // get a free place
+
+        // cannot find a free place?
+        if (n == nullptr)
+        {
+            rehash<IsIntKey>(L, t, newintkey); // grow table
+
+            if (IsIntKey && unsigned(newintkey) - 1 < unsigned(t->sizearray))
+                return &t->array[newintkey - 1];
+
+            // after rehash, numeric keys might be located in the new array part, but won't be found in the node part
+            return newkeytagged<Tag, IsIntKey>(L, t, key, hashkey, newintkey);
+        }
+
+        mp = newcollidingkey(t, mp, n);
+    }
+
+    mp->key = *key;
+    checkliveness(L->global, key);
+    if (Tag >= LUA_TSTRING || Tag == LUA_TGCO)
+        luaC_barriert(L, t, key);
+
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
+// for the table rehash path, we cannot trigger nested rehashing
+static TValue* reinsertnumkey(lua_State* L, LuaTable* t, double n)
+{
+    (void)L;
+    LuaNode* mp = allocreinsertslot(t, hashnumbits(n));
+    setnvalue(&mp->key, n);
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
+static LUAU_FORCEINLINE TValue* reinsertoldkey(lua_State* L, LuaTable* t, const LuaNode* old)
+{
+    const TKey* k = &old->key;
+    if (ttisnumber(k))
+    {
+        int ik;
+        double n = nvalue(k);
+        luai_num2int(ik, n);
+        if (luai_numeq(cast_num(ik), n) && unsigned(ik) - 1 < unsigned(t->sizearray))
+            return &t->array[ik - 1];
+    }
+
+    LuaNode* mp = allocreinsertslot(t, hashvalbits(k));
+    mp->key = *k;
+    checkliveness(L->global, k);
+    if (iscollectable(k) && isblack(obj2gco(t)) && iswhite(gcvalue(k)))
+        luaC_barriertable(L, t, gcvalue(k));
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
 /*
 ** search function for integers
 */
@@ -1162,16 +1195,15 @@ const TValue* luaH_getnum(LuaTable* t, int key)
     else if (t->node != dummynode)
     {
         double nk = cast_num(key);
-        LuaNode* n = hashnum(t, nk);
-        LuaNode* found = chainfind(
+        LuaNode* n = chainfind(
             t,
-            n,
+            hashnumbits(nk),
             [&](const LuaNode* cand)
             {
                 return ttisnumber(gkey(cand)) && luai_numeq(nvalue(gkey(cand)), nk);
             }
         );
-        return found ? gval(found) : luaO_nilobject;
+        return n ? gval(n) : luaO_nilobject;
     }
     else
         return luaO_nilobject;
@@ -1182,16 +1214,15 @@ const TValue* luaH_getnum(LuaTable* t, int key)
 */
 const TValue* luaH_getstr(LuaTable* t, TString* key)
 {
-    LuaNode* n = hashstr(t, key);
-    LuaNode* found = chainfind(
+    LuaNode* n = chainfind(
         t,
-        n,
+        hashstrbits(key),
         [&](const LuaNode* cand)
         {
             return ttisstring(gkey(cand)) && tsvalue(gkey(cand)) == key;
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
 
 /*
@@ -1203,28 +1234,28 @@ const TValue* luaH_getp(LuaTable* t, void* key, int tag)
     {
         uint64_t lo = uint64_t(uintptr_t(key));
         uint32_t expectedTt = LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag);
-        LuaNode* found = chainfind(
+        LuaNode* n = chainfind(
             t,
-            hashpointer96(t, lo, 0),
+            hashpointer96bits(lo, 0),
             [&](const LuaNode* cand)
             {
                 const TKey* nk = gkey(cand);
                 return nk->tt.bits == expectedTt && luai_ludlo64(nk) == lo && nk->extra == 0;
             }
         );
-        return found ? gval(found) : luaO_nilobject;
+        return n ? gval(n) : luaO_nilobject;
     }
 
-    LuaNode* found = chainfind(
+    LuaNode* n = chainfind(
         t,
-        hashpointer(t, key),
+        hashpointerbits(key),
         [&](const LuaNode* cand)
         {
             const TKey* nk = gkey(cand);
             return nk->tt.bits == LUA_NANTAG_LUD && nk->value.p == key && nk->extra == tag;
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
 
 static LUAU_FORCEINLINE const TValue* luaH_getfastlud(LuaTable* t, const TValue* key)
@@ -1232,16 +1263,16 @@ static LUAU_FORCEINLINE const TValue* luaH_getfastlud(LuaTable* t, const TValue*
     uint64_t lo = luai_ludlo64(key);
     int extra = key->extra;
     uint32_t expectedTt = key->tt.bits;
-    LuaNode* found = chainfind(
+    LuaNode* n = chainfind(
         t,
-        hashpointer96(t, lo, uint32_t(extra)),
+        hashpointer96bits(lo, uint32_t(extra)),
         [&](const LuaNode* cand)
         {
             const TKey* nk = gkey(cand);
             return nk->tt.bits == expectedTt && luai_ludlo64(nk) == lo && nk->extra == extra;
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
 
 static LUAU_FORCEINLINE const TValue* luaH_getfathandle(LuaTable* t, const TValue* key)
@@ -1249,38 +1280,56 @@ static LUAU_FORCEINLINE const TValue* luaH_getfathandle(LuaTable* t, const TValu
     GCObject* owner = gcvalue(key);
     int extra = key->extra;
     uint32_t expectedTt = key->tt.bits;
-    LuaNode* found = chainfind(
+    LuaNode* n = chainfind(
         t,
-        hashpointer96(t, uint64_t(uintptr_t(owner)), uint32_t(extra)),
+        hashpointer96bits(uint64_t(uintptr_t(owner)), uint32_t(extra)),
         [&](const LuaNode* cand)
         {
             const TKey* nk = gkey(cand);
             return nk->tt.bits == expectedTt && nk->value.gc == owner && nk->extra == extra;
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
 
-#if LUA_VECTOR_DOUBLE == 0
-const TValue* luaH_getvectorinline(const LuaTable* t, const float* v)
+const TValue* luaH_getvectorinline(const LuaTable* t, const LUA_VECTOR_TYPE* v)
 {
-    LuaNode* found = chainfind(
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((t->marked & MARK_VEC_TABLE_LANES) == 0))
+        return luaO_nilobject;
+#endif
+    LuaNode* n = chainfind(
         t,
-        hashvec(t, v),
+        vectorhash(v),
         [&](const LuaNode* cand)
         {
             return ttisvector(gkey(cand)) && luai_veceq(vvalue(gkey(cand)), v);
         }
     );
-    return found ? gval(found) : luaO_nilobject;
+    return n ? gval(n) : luaO_nilobject;
 }
-#endif
 
 /*
 ** main search function
 */
-const TValue* luaH_get(LuaTable* t, const TValue* key)
+static LUAU_FORCEINLINE const TValue* getimpl(LuaTable* t, const TValue* key)
 {
+    if (ttisvector(key))
+        return luaH_getvectorinline(t, vvalue(key));
+    if (ttisstring(key))
+        return luaH_getstr(t, tsvalue(key));
+
+    if (ttisnumber(key))
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), n)) // index is int?
+            return luaH_getnum(t, k);   // use specialized version
+
+        return chainsearchtagged<LUA_TNUMBER>(t, n, LUA_TNUMBER);
+    }
+
     switch (ttype(key))
     {
     case LUA_TNIL:
@@ -1291,20 +1340,6 @@ const TValue* luaH_get(LuaTable* t, const TValue* key)
         if (LUAU_LIKELY(ttisfastlud(key)))
             return luaH_getfastlud(t, key);
         return luaH_getp(t, pvalue(key), key->extra);
-    case LUA_TNUMBER:
-    {
-        int k;
-        double n = nvalue(key);
-        luai_num2int(k, n);
-        if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
-            return luaH_getnum(t, k);             // use specialized version
-
-        return chainsearchtagged<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
-    }
-    case LUA_TVECTOR:
-        return chainsearchtagged<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
-    case LUA_TSTRING:
-        return luaH_getstr(t, tsvalue(key));
     default:
         if (LUAU_UNLIKELY(ttisfathandle(key)))
             return luaH_getfathandle(t, key);
@@ -1312,17 +1347,12 @@ const TValue* luaH_get(LuaTable* t, const TValue* key)
     }
 }
 
-TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key)
+const TValue* luaH_get(LuaTable* t, const TValue* key)
 {
-    const TValue* p = luaH_get(t, key);
-    invalidateTMcache(t);
-    if (p != luaO_nilobject)
-        return cast_to(TValue*, p);
-    else
-        return luaH_newkey(L, t, key);
+    return getimpl(t, key);
 }
 
-TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
+static LUAU_FORCEINLINE TValue* newkeyimpl(lua_State* L, LuaTable* t, const TValue* key)
 {
     switch (ttype(key))
     {
@@ -1345,7 +1375,10 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
         int k;
         luai_num2int(k, n);
         if (luai_numeq(cast_num(k), n))
-            return newkeytagged<LUA_TNUMBER, true>(L, t, key, n, k);
+        {
+            if (k > 0)
+                return newkeytagged<LUA_TNUMBER, true>(L, t, key, n, k);
+        }
 
         return newkeytagged<LUA_TNUMBER, false>(L, t, key, n, -1);
     }
@@ -1353,7 +1386,7 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
         if (luai_vecisnan(vvalue(key)))
             luaG_runerror(L, "table index contains NaN");
 
-        return newkeytagged<LUA_TVECTOR, false>(L, t, key, (const LUA_VECTOR_TYPE*)vvalue(key), -1);
+        return newvectorkey(L, t, key);
     case LUA_TSTRING:
         return newkeytagged<LUA_TSTRING, false>(L, t, key, tsvalue(key), -1);
     default:
@@ -1361,6 +1394,21 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
             return newfathandlekey(L, t, key);
         return newkeytagged<LUA_TGCO, false>(L, t, key, gcvalue(key), -1);
     }
+}
+
+TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key)
+{
+    const TValue* p = getimpl(t, key);
+    invalidateTMcache(t);
+    if (p != luaO_nilobject)
+        return cast_to(TValue*, p);
+    else
+        return newkeyimpl(L, t, key);
+}
+
+TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
+{
+    return newkeyimpl(L, t, key);
 }
 
 TValue* luaH_setnum(lua_State* L, LuaTable* t, int key)
@@ -1378,7 +1426,9 @@ TValue* luaH_setnum(lua_State* L, LuaTable* t, int key)
 
         TValue k;
         setnvalue(&k, n);
-        return newkeytagged<LUA_TNUMBER, true>(L, t, &k, n, key);
+        if (key > 0)
+            return newkeytagged<LUA_TNUMBER, true>(L, t, &k, n, key);
+        return newkeytagged<LUA_TNUMBER, false>(L, t, &k, n, -1);
     }
 }
 
@@ -1406,7 +1456,7 @@ TValue* luaH_setp(lua_State* L, LuaTable* t, void* key, int tag)
     {
         TValue k;
         setpvalue(&k, key, tag);
-        if (unsigned(tag) < LUA_NANTAG_FAST_LUD_COUNT)
+        if (LUAU_LIKELY(ttisfastlud(&k)))
             return newfastludkey(L, t, &k);
         return newkeytagged<LUA_TLIGHTUSERDATA, false>(L, t, &k, key, -1);
     }
@@ -1504,17 +1554,50 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
     {
         size_t size = size_t(1) << (tt->lsizenode & 31);
         size_t nodebytes = nodestoragebytes_checked(L, size);
-        t->node = static_cast<LuaNode*>(luaM_new_(L, nodebytes, t->memcat));
+        LuaNode* newnode = static_cast<LuaNode*>(luaM_new_(L, nodebytes, t->memcat));
+        memcpy(newnode, tt->node, nodebytes);
+        t->node = newnode;
         t->lsizenode = tt->lsizenode;
         t->nodemask8 = tt->nodemask8;
-        memcpy(t->node, tt->node, nodebytes);
         t->lastfree = tt->lastfree;
     }
+
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((tt->marked & MARK_VEC_TABLE_LANES) != 0))
+        luaV_clonetablelanes(L, t, tt);
+#endif
 
     return t;
 }
 
-void luaH_clear(LuaTable* tt)
+static void clearhashpart(LuaTable* tt)
+{
+    size_t usize = size_t(1) << (tt->lsizenode & 31);
+    int size = int(usize);
+    tt->lastfree = size;
+
+    if (FFlag::LuauFastTableClear)
+    {
+        for (int i = 0; i < size; ++i)
+        {
+            tt->node[i].val = luaH_dummynode.val;
+            tt->node[i].key = luaH_dummynode.key;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < size; ++i)
+        {
+            LuaNode* n = gnode(tt, i);
+            setnilvalue(gkey(n));
+            setnilvalue(gval(n));
+        }
+    }
+
+    memset(luai_nodenextptr(tt->node, usize), 0, luai_nodenextbytes(usize));
+}
+
+void luaH_clear(lua_State* L, LuaTable* tt)
 {
     // clear array part
     if (FFlag::LuauFastTableClear)
@@ -1536,33 +1619,17 @@ void luaH_clear(LuaTable* tt)
 
     // clear hash part
     if (tt->node != dummynode)
-    {
-        size_t usize = size_t(1) << (tt->lsizenode & 31);
-        int size = int(usize);
-        tt->lastfree = size;
-
-        if (FFlag::LuauFastTableClear)
-        {
-            for (int i = 0; i < size; ++i)
-            {
-                tt->node[i].val = luaH_dummynode.val;
-                tt->node[i].key = luaH_dummynode.key;
-            }
-        }
-        else
-        {
-            for (int i = 0; i < size; ++i)
-            {
-                LuaNode* n = gnode(tt, i);
-                setnilvalue(gkey(n));
-                setnilvalue(gval(n));
-            }
-        }
-        memset(luai_nodenextptr(tt->node, usize), 0, luai_nodenextbytes(usize));
-    }
+        clearhashpart(tt);
 
     // back to empty -> no tag methods present
     tt->tmcache = cast_byte(~0);
+
+#if LUA_VECTOR_DOUBLE == 1
+    if (LUAU_UNLIKELY((tt->marked & MARK_VEC_TABLE_LANES) != 0))
+        luaV_freetablelanes(L, tt);
+#else
+    (void)L;
+#endif
 }
 
 void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly)
@@ -1586,6 +1653,19 @@ void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly)
         for (int i = 0; i < TM_N; i++)
         {
             const TValue* val = luaH_getstr(t, L->global->tmname[i]);
+#if LUA_VECTOR_DOUBLE == 1
+            if (LUAU_UNLIKELY(ttisvector(val)))
+            {
+                // Skip array-prefix metamethod cache when any metamethod is an owner-local double vector.
+                found = false;
+                for (int j = i; j < TM_N; j++)
+                {
+                    if (j <= TM_EQ && ttisnil(luaH_getstr(t, L->global->tmname[j])))
+                        tmcache |= cast_byte(1u << j);
+                }
+                break;
+            }
+#endif
             setobj(L, &metamethods[TM_N - (i + 1)], val); // metamethods will be stored in reverse
             bool hasValue = !ttisnil(val);
             found |= hasValue;

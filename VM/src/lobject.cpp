@@ -104,10 +104,13 @@ static_assert(
 );
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
-    luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
-    "Double vector NaNTag must use LUA_NANTAG_GC_BASE | LUA_TVECTOR"
+    LUA_NANTAG_DOUBLE_VEC == 0xffffff84u && luai_encodenantag(LUA_TVECTOR) == LUA_NANTAG_DOUBLE_VEC,
+    "Owner-local double vector NaNTag must occupy 0xffffff84 (LUA_NANTAG_BASE | LUA_TVECTOR)"
 );
-static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Double vector NaNTag must satisfy iscollectable");
+static_assert(
+    LUA_NANTAG_DOUBLE_VEC < LUA_NANTAG_COLLECTABLE_MIN && luai_decodenantag(LUA_NANTAG_DOUBLE_VEC) == LUA_TVECTOR,
+    "Owner-local double vector NaNTag must be non-collectable and decode to LUA_TVECTOR"
+);
 #endif
 const TValue luaO_nilobject_ = {};
 

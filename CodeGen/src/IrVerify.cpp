@@ -145,17 +145,6 @@ void optimizeTagTruthiness(IrFunction& function)
 namespace
 {
 
-bool getConstTag(IrFunction& function, IrOp op, uint8_t& tag)
-{
-    if (op.kind != IrOpKind::Constant)
-        return false;
-    const IrConst& c = function.constOp(op);
-    if (c.kind != IrConstKind::Tag)
-        return false;
-    tag = c.valueTag;
-    return true;
-}
-
 #if LUA_VECTOR_DOUBLE == 0
 // A valid TValue can have any tag. Only a known vector can bypass TAG_VECTOR.
 // A clean lane additionally excludes every NaN payload that can enter the tag
@@ -571,6 +560,7 @@ std::vector<uint8_t> analyzeInlineVectorSafety(IrFunction& function, const std::
 
 } // namespace
 
+
 #if LUA_VECTOR_DOUBLE == 0
 void optimizeInlineVectorTags(IrFunction& function)
 {
@@ -655,28 +645,7 @@ void optimizeInlineVectorTags(IrFunction& function)
     }
 
     if (substituted)
-    {
-        for (uint32_t blockIndex : sortedBlocks)
-        {
-            const IrBlock& block = function.blocks[blockIndex];
-            if (block.kind == IrBlockKind::Dead)
-                continue;
-            for (uint32_t index = block.start; index <= block.finish; ++index)
-                applySubstitutions(function, function.instructions[index]);
-        }
-        for (uint32_t blockIndex : sortedBlocks)
-        {
-            const IrBlock& block = function.blocks[blockIndex];
-            if (block.kind == IrBlockKind::Dead)
-                continue;
-            for (uint32_t index = block.start; index <= block.finish; ++index)
-            {
-                IrInst& inst = function.instructions[index];
-                if (inst.cmd == IrCmd::SUBSTITUTE && inst.useCount == 0)
-                    kill(function, inst);
-            }
-        }
-    }
+        finalizeSubstitutions(function, sortedBlocks);
 
     if (cfgChanged)
     {
@@ -911,6 +880,19 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
         return op.kind == IrOpKind::Inst && op.index < numInsts && (facts[op.index] & kValidTValue) != 0;
     };
 #else
+    std::bitset<256> capturedRegs = function.cfg.captured.regs;
+    for (uint32_t blockIndex : sortedBlocks)
+    {
+        const IrBlock& block = function.blocks[blockIndex];
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& ci = function.instructions[index];
+            if (ci.cmd == IrCmd::CAPTURE && OP_A(ci).kind == IrOpKind::VmReg && function.uintOp(OP_B(ci)) == 1)
+                capturedRegs.set(vmRegOp(OP_A(ci)));
+        }
+    }
     std::vector<uint8_t> safeTValue(numInsts, 0);
     auto isSafeOp = [&](IrOp op) -> bool
     {
@@ -954,9 +936,162 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
 #endif
                 break;
             case IrCmd::STORE_TVALUE:
+                if (!isSafeOp(OP_B(inst)))
+                    return false;
+#if LUA_VECTOR_DOUBLE == 1
+                if (inst.doubleVecHint == DoubleVecHint::NonVector)
+                {
+                    IrInst& src = function.instOp(OP_B(inst));
+                    if (src.cmd == IrCmd::LOAD_TVALUE)
+                    {
+                        if (OP_A(src).kind == IrOpKind::VmConst && function.proto && ttisvector(&function.proto->k[vmConstOp(OP_A(src))]))
+                            return false;
+                        uint8_t ctag = 0;
+                        if (HAS_OP_C(src) && getConstTag(function, OP_C(src), ctag) && ctag == LUA_TVECTOR)
+                            return false;
+                    }
+                }
+                if (OP_A(inst).kind == IrOpKind::Inst)
+                {
+                    if (inst.doubleVecHint != DoubleVecHint::NonVector)
+                    {
+                        if (!HAS_OP_D(inst) || OP_D(inst).kind != IrOpKind::Inst || OP_D(inst).index >= numInsts)
+                            return false;
+                        if (getCmdValueKind(function.instructions[OP_D(inst).index].cmd) != IrValueKind::Pointer)
+                            return false;
+                        if (!HAS_OP_E(inst) || OP_E(inst).kind != IrOpKind::Constant)
+                            return false;
+                        const IrConst& kc = function.constOp(OP_E(inst));
+                        if (kc.kind != IrConstKind::Int || kc.valueInt < int(StoreOwnerKind::Table) || kc.valueInt > int(StoreOwnerKind::Object))
+                            return false;
+                        if (HAS_OP_F(inst))
+                            return false;
+                    }
+                }
+                if (block.kind == IrBlockKind::ExitSync && inst.doubleVecHint != DoubleVecHint::NonVector)
+                {
+                    if (const uint32_t* guardIdxPtr = function.blockToVmExitMap.find(blockIndex))
+                    {
+                        uint32_t guardIdx = *guardIdxPtr;
+                        uint32_t srcIdx = OP_B(inst).index;
+                        PendingVecSrc src = classifyPendingVecSrc(function, OP_B(inst));
+                        if (src.hasDependency())
+                        {
+                            if (srcIdx >= guardIdx || guardIdx >= numInsts)
+                                return false;
+                        }
+                        if (srcIdx < guardIdx && guardIdx < numInsts && src.hasDependency())
+                        {
+                            {
+                                uint32_t startIdx = srcIdx;
+                                if (OP_A(inst).kind == IrOpKind::VmReg)
+                                {
+                                    if (const VmExitSyncInfo* syncInfo = function.vmExitInfo.find(guardIdx))
+                                    {
+                                        uint8_t dstReg = vmRegOp(OP_A(inst));
+                                        for (const VmExitStoreInfo& regStore : syncInfo->regStores)
+                                        {
+                                            if (regStore.reg != dstReg)
+                                                continue;
+                                            for (const VmExitStoreRecord& record : regStore.stores)
+                                            {
+                                                if (record.backup.cmd == IrCmd::STORE_TVALUE && record.backup.ops.size() >= 2 &&
+                                                    record.backup.ops[0] == OP_A(inst) && record.backup.ops[1] == OP_B(inst) &&
+                                                    record.instIdx > srcIdx && record.instIdx < guardIdx)
+                                                {
+                                                    startIdx = record.instIdx;
+                                                    break;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                // Locate the block containing guardIdx so we do not scan across unrelated outlined fallback blocks
+                                uint32_t guardBlockIdx = kInvalidInstIdx;
+                                uint32_t startBlockIdx = kInvalidInstIdx;
+                                for (uint32_t bIdx : sortedBlocks)
+                                {
+                                    const IrBlock& b = function.blocks[bIdx];
+                                    if (b.kind != IrBlockKind::Dead && guardIdx >= b.start && guardIdx <= b.finish)
+                                        guardBlockIdx = bIdx;
+                                    if (b.kind != IrBlockKind::Dead && startIdx >= b.start && startIdx <= b.finish)
+                                        startBlockIdx = bIdx;
+                                }
+                                if (guardBlockIdx == kInvalidInstIdx || startBlockIdx == kInvalidInstIdx)
+                                    return false;
+
+                                std::vector<uint32_t> chain;
+                                chain.push_back(guardBlockIdx);
+                                uint32_t cur = guardBlockIdx;
+                                while (cur != startBlockIdx)
+                                {
+                                    if (function.blocks[cur].useCount != 1 || chain.size() >= function.blocks.size())
+                                        return false;
+                                    uint32_t predIdx = kInvalidInstIdx;
+                                    for (uint32_t candIdx : sortedBlocks)
+                                    {
+                                        const IrBlock& cb = function.blocks[candIdx];
+                                        if (cb.kind != IrBlockKind::Dead && cb.kind != IrBlockKind::ExitSync && cb.expectedNextBlock == cur)
+                                        {
+                                            const IrInst& term = function.instructions[cb.finish];
+                                            if (term.cmd == IrCmd::JUMP && !term.ops.empty() && term.ops[0].kind == IrOpKind::Block &&
+                                                term.ops[0].index == cur)
+                                            {
+                                                predIdx = candIdx;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (predIdx == kInvalidInstIdx)
+                                        return false;
+                                    chain.push_back(predIdx);
+                                    cur = predIdx;
+                                }
+
+                                // Scan instructions strictly between startIdx and guardIdx across the unique chain for aliasing mutations
+                                for (size_t ci = chain.size(); ci > 0; --ci)
+                                {
+                                    uint32_t bIdx = chain[ci - 1];
+                                    const IrBlock& cb = function.blocks[bIdx];
+                                    uint32_t scanStart = (bIdx == startBlockIdx) ? (startIdx + 1) : cb.start;
+                                    uint32_t scanEnd = (bIdx == guardBlockIdx) ? guardIdx : (cb.finish + 1);
+
+                                    for (uint32_t mid = scanStart; mid < scanEnd; ++mid)
+                                    {
+                                        IrInst& m = function.instructions[mid];
+                                        if (isPseudo(m.cmd))
+                                            continue;
+                                        if ((src.heap && isHeapMutatingCmd(m)) || isCallOrRegClobber(m.cmd))
+                                            return false;
+                                        if (isPendingVecSrcWritten(function, m, src, capturedRegs))
+                                            return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                break;
             case IrCmd::SET_UPVALUE:
                 if (!isSafeOp(OP_B(inst)))
                     return false;
+#if LUA_VECTOR_DOUBLE == 1
+                if (inst.doubleVecHint == DoubleVecHint::NonVector)
+                {
+                    IrInst& src = function.instOp(OP_B(inst));
+                    if (src.cmd == IrCmd::LOAD_TVALUE)
+                    {
+                        if (OP_A(src).kind == IrOpKind::VmConst && function.proto && ttisvector(&function.proto->k[vmConstOp(OP_A(src))]))
+                            return false;
+                        uint8_t ctag = 0;
+                        if (HAS_OP_C(src) && getConstTag(function, OP_C(src), ctag) && ctag == LUA_TVECTOR)
+                            return false;
+                    }
+                }
+#endif
                 break;
             case IrCmd::CHECK_TRUTHY:
             case IrCmd::NOT_ANY:
@@ -966,6 +1101,32 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                     return false;
                 break;
             }
+#if LUA_VECTOR_DOUBLE == 1
+            case IrCmd::BARRIER_OBJ:
+            case IrCmd::BARRIER_TABLE_FORWARD:
+                if (OP_B(inst).kind == IrOpKind::Inst && !isSafeOp(OP_B(inst)))
+                    return false;
+                break;
+#endif
+#if LUA_VECTOR_DOUBLE == 1
+            case IrCmd::LOAD_DOUBLE:
+            case IrCmd::LOAD_INT:
+                if (OP_A(inst).kind == IrOpKind::Inst &&
+                    (OP_A(inst).index >= numInsts || getCmdValueKind(function.instructions[OP_A(inst).index].cmd) != IrValueKind::Tvalue))
+                    return false;
+                break;
+            case IrCmd::LOAD_TAG:
+            case IrCmd::LOAD_POINTER:
+                if (OP_A(inst).kind == IrOpKind::Inst)
+                {
+                    if (OP_A(inst).index >= numInsts)
+                        return false;
+                    IrValueKind vk = getCmdValueKind(function.instructions[OP_A(inst).index].cmd);
+                    if (vk != IrValueKind::Pointer && vk != IrValueKind::Tvalue)
+                        return false;
+                }
+                break;
+#endif
             case IrCmd::STORE_TAG:
             case IrCmd::STORE_SPLIT_TVALUE:
             {
@@ -978,6 +1139,8 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                     return false;
                 // Under immutable userdata tags, every userdata write must be fused into STORE_SPLIT_TVALUE by optimizeFastUdataOps.
                 if (inst.cmd == IrCmd::STORE_TAG && function.envInfo.hasImmutableUdata && tag == LUA_TUSERDATA)
+                    return false;
+                if (LUA_VECTOR_DOUBLE == 1 && tag == LUA_TVECTOR)
                     return false;
                 if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && LUA_VECTOR_DOUBLE == 0 && tag == LUA_TVECTOR)
                     return false;
@@ -997,7 +1160,43 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 break;
             }
 #else
-                // Inline float STORE_VECTOR is invalid when LUA_TVECTOR is a heap GC LuauVector*
+                // Inline float STORE_VECTOR is invalid when LUA_TVECTOR is owner-local double
+                return false;
+#endif
+            case IrCmd::CALL_ATOMIC_NOGC_VEC:
+#if LUA_VECTOR_DOUBLE == 1
+                return false;
+#else
+                break;
+#endif
+            case IrCmd::STORE_DOUBLE_VEC:
+#if LUA_VECTOR_DOUBLE == 1
+            {
+                if (inst.ops.size() < 5 || OP_A(inst).kind != IrOpKind::VmReg)
+                    return false;
+                for (int k = 1; k <= 4; ++k)
+                {
+                    IrOp op = getOp(inst, k);
+                    if (op.kind == IrOpKind::Constant)
+                    {
+                        if (function.constOp(op).kind != IrConstKind::Double)
+                            return false;
+                    }
+                    else if (op.kind == IrOpKind::Inst)
+                    {
+                        if (op.index >= numInsts || getCmdValueKind(function.instructions[op.index].cmd) != IrValueKind::Double)
+                            return false;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                if (block.kind == IrBlockKind::ExitSync && inst.doubleVecHint == DoubleVecHint::Vector)
+                    return false;
+                break;
+            }
+#else
                 return false;
 #endif
             case IrCmd::NEW_USERDATA:

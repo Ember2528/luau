@@ -188,6 +188,7 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_VECTOR:
+    case IrCmd::STORE_DOUBLE_VEC:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
     case IrCmd::CHECK_DIV_INT64:
@@ -305,7 +306,6 @@ IrValueKind getCmdValueKind(IrCmd cmd)
         return IrValueKind::Int;
     case IrCmd::TRY_CALL_FASTGETTM:
     case IrCmd::NEW_USERDATA:
-    case IrCmd::NEW_VECTOR:
         return IrValueKind::Pointer;
     case IrCmd::INT64_TO_NUM:
     case IrCmd::INT_TO_NUM:
@@ -2356,6 +2356,7 @@ IrCmdEffect classifyIrCmdEffect(IrCmd cmd)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_VECTOR:
+    case IrCmd::STORE_DOUBLE_VEC:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
     case IrCmd::SET_UPVALUE:
@@ -2371,7 +2372,6 @@ IrCmdEffect classifyIrCmdEffect(IrCmd cmd)
     case IrCmd::TRY_NUM_TO_INDEX:
     case IrCmd::TRY_CALL_FASTGETTM:
     case IrCmd::NEW_USERDATA:
-    case IrCmd::NEW_VECTOR:
     case IrCmd::NEWCLOSURE:
     case IrCmd::FINDUPVAL:
     case IrCmd::GET_TYPEOF:

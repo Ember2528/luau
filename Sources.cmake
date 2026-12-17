@@ -180,6 +180,7 @@ target_sources(Luau.CodeGen PRIVATE
     CodeGen/src/NativeState.cpp
     CodeGen/src/OptimizeConstProp.cpp
     CodeGen/src/OptimizeDeadStore.cpp
+    CodeGen/src/OptimizeOwnerLocalDoubles.cpp
     CodeGen/src/OptimizeFinalX64.cpp
     CodeGen/src/UnwindBuilderDwarf2.cpp
     CodeGen/src/UnwindBuilderWin.cpp
@@ -407,6 +408,7 @@ target_sources(Luau.VM PRIVATE
     VM/src/lnumprint.cpp
     VM/src/lobject.cpp
     VM/src/loslib.cpp
+    VM/src/lowner.cpp
     VM/src/lperf.cpp
     VM/src/lstate.cpp
     VM/src/lstring.cpp
@@ -436,6 +438,7 @@ target_sources(Luau.VM PRIVATE
     VM/src/lmem.h
     VM/src/lnumutils.h
     VM/src/lobject.h
+    VM/src/lowner.h
     VM/src/lstate.h
     VM/src/lstring.h
     VM/src/ltable.h

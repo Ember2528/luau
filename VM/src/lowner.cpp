@@ -422,7 +422,7 @@ static LUAU_FORCEINLINE void mruinvalidatetable(global_State* g, const LuaTable*
 
 static LUAU_FORCEINLINE void mruputtable(global_State* g, const LuaTable* t, TableLanes* tl)
 {
-    // Never populate MRU table lanes while hasdoublevectors == 0, so native copyVec2Table* cannot bypass the latch.
+    // Never populate MRU table lanes while hasdoublevectors == 0, so native copyVec2Table cannot bypass the latch.
     if (!g->hasdoublevectors)
         return;
 

@@ -154,10 +154,22 @@ enum class IrCmd : uint8_t
     // E: tag (optional)
     STORE_VECTOR,
 
+    // Store an owner-local float64 vector directly into VM register R[A]'s stacklanes slot
+    // A: Rn
+    // B: double (x)
+    // C: double (y)
+    // D: double (z)
+    // E: double (w; 0.0 when LUA_VECTOR_SIZE == 3)
+    // F: optional int (1 when R[A] is statically guaranteed to already hold a live LUA_TVECTOR)
+    STORE_DOUBLE_VEC,
+
     // Store a TValue into memory
     // A: Rn or pointer (TValue)
     // B: TValue
     // C: int (optional 'A' pointer offset)
+    // Under LUA_VECTOR_DOUBLE == 1, polymorphic heap stores ('A' is a pointer) also carry:
+    // D: owner pointer (LuaTable/Closure/LuauObject)
+    // E: int (StoreOwnerKind)
     STORE_TVALUE,
 
     // Store a pair of tag and value into memory
@@ -517,13 +529,6 @@ enum class IrCmd : uint8_t
     // A: int (size)
     // B: int (tag)
     NEW_USERDATA,
-
-    // Create new heap-allocated vector
-    // A: double (x)
-    // B: double (y)
-    // C: double (z)
-    // D: double (w, optional; used when LUA_VECTOR_SIZE == 4, defaults to 0.0 when omitted)
-    NEW_VECTOR,
 
     // Convert integer into a double number
     // A: int
@@ -1410,6 +1415,21 @@ enum class IrValueKind : uint8_t
 
 using IrOps = SmallVector<IrOp, 6>;
 
+enum class DoubleVecHint : uint8_t
+{
+    Unknown = 0,
+    NonVector = 1,
+    Vector = 2,
+};
+
+enum class StoreOwnerKind : uint8_t
+{
+    None = 0,
+    Table = 1,
+    Closure = 2,
+    Object = 3,
+};
+
 struct IrInst
 {
     IrCmd cmd;
@@ -1427,6 +1447,7 @@ struct IrInst
     bool reusedReg = false;
     bool spilled = false;
     bool needsReload = false;
+    DoubleVecHint doubleVecHint = DoubleVecHint::Unknown;
 };
 
 inline IrOp& getOp(IrInst& inst, uint32_t idx)

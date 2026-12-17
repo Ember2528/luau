@@ -32,6 +32,7 @@ void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
     case IrCmd::STORE_DOUBLE:
     case IrCmd::STORE_INT:
     case IrCmd::STORE_VECTOR:
+    case IrCmd::STORE_DOUBLE_VEC:
     case IrCmd::STORE_TVALUE:
     case IrCmd::STORE_SPLIT_TVALUE:
         visitor.maybeDef(OP_A(inst)); // Argument can also be a pointer value

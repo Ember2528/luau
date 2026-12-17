@@ -65,8 +65,7 @@ inline void storeVecResult3(Luau::CodeGen::IrBuilder& build, int reg, Luau::Code
 
     if constexpr (LUA_VECTOR_DOUBLE == 1)
     {
-        build.inst(IrCmd::STORE_POINTER, build.vmReg(reg), build.inst(IrCmd::NEW_VECTOR, x, y, z));
-        build.inst(IrCmd::STORE_TAG, build.vmReg(reg), build.constTag(LUA_TVECTOR));
+        build.inst(IrCmd::STORE_DOUBLE_VEC, build.vmReg(reg), x, y, z, build.constDouble(0.0));
     }
     else
     {
@@ -87,8 +86,7 @@ inline void storeVecResult4(
 {
     using namespace Luau::CodeGen;
 
-    build.inst(IrCmd::STORE_POINTER, build.vmReg(reg), build.inst(IrCmd::NEW_VECTOR, x, y, z, w));
-    build.inst(IrCmd::STORE_TAG, build.vmReg(reg), build.constTag(LUA_TVECTOR));
+    build.inst(IrCmd::STORE_DOUBLE_VEC, build.vmReg(reg), x, y, z, w);
 }
 #endif
 

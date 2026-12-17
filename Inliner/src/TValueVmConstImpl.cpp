@@ -29,10 +29,6 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
     if (lhsOp.kind != BcOpKind::VmConst || rhsOp.kind != BcOpKind::VmConst)
         return std::nullopt;
 
-    if(LUA_VECTOR_DOUBLE)
-        // Vector doubles are heap-allocated and there is no collector root for scratch constants during inlining.
-        return std::nullopt;
-
     TValue* lhs = func.constOp(lhsOp);
     TValue* rhs = func.constOp(rhsOp);
 
@@ -46,7 +42,7 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
         {
             const LUA_VECTOR_TYPE* lv = vvalue(lhs);
             const LUA_VECTOR_TYPE* rv = vvalue(rhs);
-            setvvalue(backing.L, tv, lv[0] + rv[0], lv[1] + rv[1], lv[2] + rv[2], lv[3] + rv[3]);
+            backing.setVector(tv, lv[0] + rv[0], lv[1] + rv[1], lv[2] + rv[2], condvector4(lv[3] + rv[3], LUA_VECTOR_TYPE(0)));
         }
         else
         {
@@ -59,7 +55,7 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
         {
             const LUA_VECTOR_TYPE* lv = vvalue(lhs);
             const LUA_VECTOR_TYPE* rv = vvalue(rhs);
-            setvvalue(backing.L, tv, lv[0] - rv[0], lv[1] - rv[1], lv[2] - rv[2], lv[3] - rv[3]);
+            backing.setVector(tv, lv[0] - rv[0], lv[1] - rv[1], lv[2] - rv[2], condvector4(lv[3] - rv[3], LUA_VECTOR_TYPE(0)));
         }
         else
         {
@@ -72,19 +68,19 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
         {
             const LUA_VECTOR_TYPE* vb = vvalue(lhs);
             LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rhs));
-            setvvalue(backing.L, tv, vb[0] * vc, vb[1] * vc, vb[2] * vc, vb[3] * vc);
+            backing.setVector(tv, vb[0] * vc, vb[1] * vc, vb[2] * vc, condvector4(vb[3] * vc, LUA_VECTOR_TYPE(0)));
         }
         else if (ttisvector(lhs) && ttisvector(rhs))
         {
             const LUA_VECTOR_TYPE* vb = vvalue(lhs);
             const LUA_VECTOR_TYPE* vc = vvalue(rhs);
-            setvvalue(backing.L, tv, vb[0] * vc[0], vb[1] * vc[1], vb[2] * vc[2], vb[3] * vc[3]);
+            backing.setVector(tv, vb[0] * vc[0], vb[1] * vc[1], vb[2] * vc[2], condvector4(vb[3] * vc[3], LUA_VECTOR_TYPE(0)));
         }
         else if (ttisnumber(lhs) && ttisvector(rhs))
         {
             LUA_VECTOR_TYPE vb = cast_to(LUA_VECTOR_TYPE, nvalue(lhs));
             const LUA_VECTOR_TYPE* vc = vvalue(rhs);
-            setvvalue(backing.L, tv, vb * vc[0], vb * vc[1], vb * vc[2], vb * vc[3]);
+            backing.setVector(tv, vb * vc[0], vb * vc[1], vb * vc[2], condvector4(vb * vc[3], LUA_VECTOR_TYPE(0)));
         }
         else
         {
@@ -97,19 +93,19 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
         {
             const LUA_VECTOR_TYPE* vb = vvalue(lhs);
             LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rhs));
-            setvvalue(backing.L, tv, vb[0] / vc, vb[1] / vc, vb[2] / vc, vb[3] / vc);
+            backing.setVector(tv, vb[0] / vc, vb[1] / vc, vb[2] / vc, condvector4(vb[3] / vc, LUA_VECTOR_TYPE(0)));
         }
         else if (ttisvector(lhs) && ttisvector(rhs))
         {
             const LUA_VECTOR_TYPE* vb = vvalue(lhs);
             const LUA_VECTOR_TYPE* vc = vvalue(rhs);
-            setvvalue(backing.L, tv, vb[0] / vc[0], vb[1] / vc[1], vb[2] / vc[2], vb[3] / vc[3]);
+            backing.setVector(tv, vb[0] / vc[0], vb[1] / vc[1], vb[2] / vc[2], condvector4(vb[3] / vc[3], LUA_VECTOR_TYPE(0)));
         }
         else if (ttisnumber(lhs) && ttisvector(rhs))
         {
             LUA_VECTOR_TYPE vb = cast_to(LUA_VECTOR_TYPE, nvalue(lhs));
             const LUA_VECTOR_TYPE* vc = vvalue(rhs);
-            setvvalue(backing.L, tv, vb / vc[0], vb / vc[1], vb / vc[2], vb / vc[3]);
+            backing.setVector(tv, vb / vc[0], vb / vc[1], vb / vc[2], condvector4(vb / vc[3], LUA_VECTOR_TYPE(0)));
         }
         else
         {
@@ -122,13 +118,12 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
         {
             const LUA_VECTOR_TYPE* vb = vvalue(lhs);
             LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rhs));
-            setvvalue(
-                backing.L,
+            backing.setVector(
                 tv,
                 LUA_VECTOR_TYPE(luai_numidiv(vb[0], vc)),
                 LUA_VECTOR_TYPE(luai_numidiv(vb[1], vc)),
                 LUA_VECTOR_TYPE(luai_numidiv(vb[2], vc)),
-                LUA_VECTOR_TYPE(luai_numidiv(vb[3], vc))
+                condvector4(LUA_VECTOR_TYPE(luai_numidiv(vb[3], vc)), LUA_VECTOR_TYPE(0))
             );
         }
         else

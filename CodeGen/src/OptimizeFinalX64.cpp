@@ -151,7 +151,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
             {
                 IrInst& value = function.instOp(OP_B(inst));
 
-                if (value.useCount == 1 && value.cmd == IrCmd::LOAD_INT)
+                if (value.useCount == 1 && value.cmd == IrCmd::LOAD_INT && OP_A(value).kind == IrOpKind::VmReg)
                     replaceIfNoConflicts(function, value, block, index, OP_B(inst), OP_A(value));
             }
             break;
@@ -211,7 +211,7 @@ static void optimizeMemoryOperandsX64(IrFunction& function, IrBlock& block)
             {
                 IrInst& num = function.instOp(OP_A(inst));
 
-                if (num.useCount == 1 && num.cmd == IrCmd::LOAD_DOUBLE)
+                if (num.useCount == 1 && num.cmd == IrCmd::LOAD_DOUBLE && (OP_A(num).kind == IrOpKind::VmReg || OP_A(num).kind == IrOpKind::VmConst))
                     replaceIfNoConflicts(function, num, block, index, OP_A(inst), OP_A(num));
             }
             break;

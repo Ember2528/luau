@@ -623,7 +623,7 @@ assert(typeof(uExtra) == "ImmTag_125" and uExtra.Val == 99 and getmetatable(uExt
 assert(typeof(uNoMt1) == "userdata" and getmetatable(uNoMt1) == nil)
 assert(uNoMt1 == uNoMt1 and uNoMt1 ~= uNoMt2)
 
--- Table key round-trip restores full NaNTag + extra descriptor via luaO_getspecialnodekey
+-- Table key round-trip preserves full 16-byte NaNTag + extra descriptor
 local tbl = {}
 tbl[uFast] = "fast"
 tbl[uExtra] = "extra"
@@ -4118,11 +4118,12 @@ for i = 1, 64 do
     wv[i] = vector.create(4, 5, big + 2000 + i, big + 2000 + i)
     wkv[vector.create(7, 8, big + 3000 + i, big + 3000 + i)] = vector.create(10, 11, big + 4000 + i, big + 4000 + i)
 end
+wk[{}] = vector.create(1, 2, big + 9001, big + 9001)
+wv[vector.create(1, 2, big + 9002, big + 9002)] = {}
 collectgarbage()
 assert(wk[liveK] == "keepK" and wv["keepV"] == liveV and wkv[liveK] == liveV)
-local count = 0
-for _ in pairs(wk) do count += 1 end
-assert(count == 1)
+local function countKeys(tbl) local n = 0; for _ in pairs(tbl) do n += 1 end; return n end
+assert(countKeys(wk) == 65 and countKeys(wv) == 65 and countKeys(wkv) == 65)
 
 local function checkLazySpillLen()
     local keep = {}

@@ -60,6 +60,16 @@ static void validatetable(global_State* g, LuaTable* h)
             LUAU_ASSERT(nextdelta == 0);
         }
 
+#if LUA_VECTOR_DOUBLE == 1
+        if (ttisvector(gkey(n)))
+        {
+            LUAU_ASSERT((h->marked & MARK_VEC_TABLE_LANES) != 0);
+#ifdef LUAU_ASSERTENABLED
+            LUAU_ASSERT(luaV_tablelanesowns(g, h, gkey(n)->value.vptr));
+#endif
+        }
+#endif
+
         if (!ttisnil(gval(n)))
         {
             if (iscollectable(gkey(n)))
@@ -95,6 +105,10 @@ static void validateclosure(global_State* g, Closure* cl)
 static void validatestack(global_State* g, lua_State* l)
 {
     validateobjref(g, obj2gco(l), obj2gco(l->gt));
+#if LUA_VECTOR_DOUBLE == 1
+    if (l->stack)
+        LUAU_ASSERT(luaV_getstackowner(l->stack) == l);
+#endif
 
     for (CallInfo* ci = l->base_ci; ci <= l->ci; ++ci)
     {
@@ -119,6 +133,10 @@ static void validatestack(global_State* g, lua_State* l)
         LUAU_ASSERT(upisopen(uv));
         LUAU_ASSERT(uv->u.open.next->u.open.prev == uv && uv->u.open.prev->u.open.next == uv);
         LUAU_ASSERT(!isblack(obj2gco(uv))); // open upvalues are never black
+#if LUA_VECTOR_DOUBLE == 1
+        LUAU_ASSERT(uv->v >= l->stack && uv->v < l->stack + l->stacksize);
+        LUAU_ASSERT(uv->v - uv->stackidx == l->stack);
+#endif
     }
 }
 
@@ -218,9 +236,6 @@ static void validateobj(global_State* g, GCObject* o)
         validatestack(g, gco2th(o));
         break;
 
-    case LUA_TVECTOR:
-        break;
-
     case LUA_TBUFFER:
         break;
 
@@ -229,8 +244,19 @@ static void validateobj(global_State* g, GCObject* o)
         break;
 
     case LUA_TUPVAL:
-        validateref(g, o, gco2uv(o)->v);
+    {
+        UpVal* uv = gco2uv(o);
+        validateref(g, o, uv->v);
+#if LUA_VECTOR_DOUBLE == 1
+        if (!upisopen(uv))
+        {
+            LUAU_ASSERT((uv->marked & MARK_UV_RESERVED) == 0);
+            if (ttisvector(&uv->u.closed.value))
+                LUAU_ASSERT(uv->u.closed.lanes != nullptr && uv->u.closed.value.value.vptr == uv->u.closed.lanes->v);
+        }
+#endif
         break;
+    }
 
     case LUA_TCLASS:
         validateclass(g, gco2class(o));
@@ -400,12 +426,17 @@ static void dumpstring(FILE* f, TString* ts)
     fprintf(f, "\"}");
 }
 
-static void dumptable(FILE* f, LuaTable* h)
+static void dumptable(FILE* f, const global_State* g, LuaTable* h)
 {
     size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + h->sizearray * sizeof(TValue);
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);
+#if LUA_VECTOR_DOUBLE == 1
+    size += luaV_tablelanebytes(g, h);
+#else
+    (void)g;
+#endif
 
     fprintf(f, "{\"type\":\"table\",\"cat\":%d,\"size\":%d", h->memcat, int(size));
 
@@ -457,9 +488,12 @@ static void dumptable(FILE* f, LuaTable* h)
 
 static void dumpclosure(FILE* f, Closure* cl)
 {
-    fprintf(
-        f, "{\"type\":\"function\",\"cat\":%d,\"size\":%d", cl->memcat, cl->isC ? int(sizeCclosure(cl->nupvalues)) : int(sizeLclosure(cl->nupvalues))
-    );
+    size_t size = cl->isC ? sizeCclosure(cl->nupvalues) : sizeLclosure(cl->nupvalues);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((cl->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * cl->nupvalues;
+#endif
+    fprintf(f, "{\"type\":\"function\",\"cat\":%d,\"size\":%d", cl->memcat, int(size));
 
     fprintf(f, ",\"env\":");
     dumpref(f, obj2gco(cl->env));
@@ -507,7 +541,13 @@ static void dumpudata(FILE* f, Udata* u)
 
 static void dumpthread(FILE* f, lua_State* th)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    size_t size = sizeof(lua_State) + sizeof(TValue) * (th->stacksize + 1) + sizeof(CallInfo) * th->size_ci;
+    if (th->stacklanes != nullptr)
+        size += sizeof(DoubleVectorLanes) * th->stacksize;
+#else
     size_t size = sizeof(lua_State) + sizeof(TValue) * th->stacksize + sizeof(CallInfo) * th->size_ci;
+#endif
 
     fprintf(f, "{\"type\":\"thread\",\"cat\":%d,\"size\":%d", th->memcat, int(size));
 
@@ -604,6 +644,10 @@ static void dumpproto(FILE* f, Proto* p)
 {
     size_t size = sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
                   sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues;
+#if LUA_VECTOR_DOUBLE == 1
+    if (p->klanes != nullptr)
+        size += sizeof(DoubleVectorLanes) * p->sizek;
+#endif
 
     fprintf(f, "{\"type\":\"proto\",\"cat\":%d,\"size\":%d", p->memcat, int(size));
 
@@ -638,7 +682,12 @@ static void dumpproto(FILE* f, Proto* p)
 
 static void dumpupval(FILE* f, UpVal* uv)
 {
-    fprintf(f, "{\"type\":\"upvalue\",\"cat\":%d,\"size\":%d,\"open\":%s", uv->memcat, int(sizeof(UpVal)), upisopen(uv) ? "true" : "false");
+    size_t size = sizeof(UpVal);
+#if LUA_VECTOR_DOUBLE == 1
+    if (!upisopen(uv) && uv->u.closed.lanes != nullptr)
+        size += sizeof(DoubleVectorLanes);
+#endif
+    fprintf(f, "{\"type\":\"upvalue\",\"cat\":%d,\"size\":%d,\"open\":%s", uv->memcat, int(size), upisopen(uv) ? "true" : "false");
 
     if (iscollectable(uv->v))
     {
@@ -651,7 +700,12 @@ static void dumpupval(FILE* f, UpVal* uv)
 
 static void dumpclass(FILE* f, LuauClass* lco)
 {
-    fprintf(f, R"({"type":"class","cat":%d,"size":%d)", lco->memcat, int(sizeof(LuauClass)));
+    size_t size = sizeof(LuauClass);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((lco->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * luaR_numstaticmembers(lco);
+#endif
+    fprintf(f, R"({"type":"class","cat":%d,"size":%d)", lco->memcat, int(size));
     fprintf(f, R"(,"name":)");
     dumpstringdata(f, lco->name->data, lco->name->len);
     fprintf(f, R"(,"super":)");
@@ -691,7 +745,12 @@ static void dumpclass(FILE* f, LuauClass* lco)
 
 static void dumpobject(FILE* f, LuauObject* inst)
 {
-    fprintf(f, R"({"type":"object","cat":%d,"size":%d)", inst->memcat, int(sizeof(LuauObject)));
+    size_t size = sizeof(LuauObject);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((inst->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * inst->numberofmembers;
+#endif
+    fprintf(f, R"({"type":"object","cat":%d,"size":%d)", inst->memcat, int(size));
     fprintf(f, R"(,"class":)");
     dumpref(f, obj2gco(inst->lclass));
     fprintf(f, R"(,"members":[)");
@@ -699,7 +758,7 @@ static void dumpobject(FILE* f, LuauObject* inst)
     fprintf(f, "]}");
 }
 
-static void dumpobj(FILE* f, GCObject* o)
+static void dumpobj(FILE* f, const global_State* g, GCObject* o)
 {
     switch (o->gch.tt)
     {
@@ -707,7 +766,7 @@ static void dumpobj(FILE* f, GCObject* o)
         return dumpstring(f, gco2ts(o));
 
     case LUA_TTABLE:
-        return dumptable(f, gco2h(o));
+        return dumptable(f, g, gco2h(o));
 
     case LUA_TFUNCTION:
         return dumpclosure(f, gco2cl(o));
@@ -717,9 +776,6 @@ static void dumpobj(FILE* f, GCObject* o)
 
     case LUA_TTHREAD:
         return dumpthread(f, gco2th(o));
-
-    case LUA_TVECTOR:
-        return; // vector data is outlined, but is a constant cost of a vector
 
     case LUA_TBUFFER:
         return dumpbuffer(f, gco2buf(o));
@@ -741,13 +797,20 @@ static void dumpobj(FILE* f, GCObject* o)
     }
 }
 
+struct DumpContext
+{
+    FILE* f;
+    const global_State* g;
+};
+
 static bool dumpgco(void* context, lua_Page* page, GCObject* gco)
 {
-    FILE* f = (FILE*)context;
+    DumpContext* ctx = static_cast<DumpContext*>(context);
+    FILE* f = ctx->f;
 
     dumpref(f, gco);
     fputc(':', f);
-    dumpobj(f, gco);
+    dumpobj(f, ctx->g, gco);
     fputc(',', f);
     fputc('\n', f);
 
@@ -758,12 +821,13 @@ void luaC_dump(lua_State* L, void* file, const char* (*categoryName)(lua_State* 
 {
     global_State* g = L->global;
     FILE* f = static_cast<FILE*>(file);
+    DumpContext ctx = {f, g};
 
     fprintf(f, "{\"objects\":{\n");
 
-    dumpgco(f, NULL, obj2gco(g->mainthread));
+    dumpgco(&ctx, NULL, obj2gco(g->mainthread));
 
-    luaM_visitgco(L, f, dumpgco);
+    luaM_visitgco(L, &ctx, dumpgco);
 
     fprintf(f, "\"0\":{\"type\":\"userdata\",\"cat\":0,\"size\":0}\n"); // to avoid issues with trailing ,
     fprintf(f, "},\"roots\":{\n");
@@ -836,6 +900,9 @@ static void enumtable(EnumContext* ctx, LuaTable* h)
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);
+#if LUA_VECTOR_DOUBLE == 1
+    size += luaV_tablelanebytes(ctx->L->global, h);
+#endif
 
     // Provide a name for a special registry table
     enumnode(ctx, obj2gco(h), size, h == hvalue(registry(ctx->L)) ? "registry" : NULL);
@@ -895,9 +962,14 @@ static void enumtable(EnumContext* ctx, LuaTable* h)
 
 static void enumclosure(EnumContext* ctx, Closure* cl)
 {
+    size_t size = cl->isC ? sizeCclosure(cl->nupvalues) : sizeLclosure(cl->nupvalues);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((cl->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * cl->nupvalues;
+#endif
     if (cl->isC)
     {
-        enumnode(ctx, obj2gco(cl), sizeCclosure(cl->nupvalues), cl->c.debugname ? getstr(cl->c.debugname) : nullptr);
+        enumnode(ctx, obj2gco(cl), size, cl->c.debugname ? getstr(cl->c.debugname) : nullptr);
 
         if (cl->c.debugname)
             enumedge(ctx, obj2gco(cl), obj2gco(cl->c.debugname), "name");
@@ -913,7 +985,7 @@ static void enumclosure(EnumContext* ctx, Closure* cl)
         else
             snprintf(buf, sizeof(buf), "%s:%d", p->debugname ? getstr(p->debugname) : "unnamed", p->linedefined);
 
-        enumnode(ctx, obj2gco(cl), sizeLclosure(cl->nupvalues), buf);
+        enumnode(ctx, obj2gco(cl), size, buf);
     }
 
     enumedge(ctx, obj2gco(cl), obj2gco(cl->env), "env");
@@ -961,7 +1033,13 @@ static void enumudata(EnumContext* ctx, Udata* u)
 
 static void enumthread(EnumContext* ctx, lua_State* th)
 {
+#if LUA_VECTOR_DOUBLE == 1
+    size_t size = sizeof(lua_State) + sizeof(TValue) * (th->stacksize + 1) + sizeof(CallInfo) * th->size_ci;
+    if (th->stacklanes != nullptr)
+        size += sizeof(DoubleVectorLanes) * th->stacksize;
+#else
     size_t size = sizeof(lua_State) + sizeof(TValue) * th->stacksize + sizeof(CallInfo) * th->size_ci;
+#endif
 
     Proto* cip = NULL;
     for (CallInfo* ci = th->base_ci; ci <= th->ci; ++ci)
@@ -1009,6 +1087,10 @@ static void enumproto(EnumContext* ctx, Proto* p)
 {
     size_t size = sizeof(Proto) + sizeof(Instruction) * p->sizecode + sizeof(Proto*) * p->sizep + sizeof(TValue) * p->sizek + p->sizelineinfo +
                   sizeof(LocVar) * p->sizelocvars + sizeof(TString*) * p->sizeupvalues;
+#if LUA_VECTOR_DOUBLE == 1
+    if (p->klanes != nullptr)
+        size += sizeof(DoubleVectorLanes) * p->sizek;
+#endif
 
     if (p->execdata && ctx->L->global->ecb.getmemorysize)
     {
@@ -1060,7 +1142,12 @@ static void enumproto(EnumContext* ctx, Proto* p)
 
 static void enumupval(EnumContext* ctx, UpVal* uv)
 {
-    enumnode(ctx, obj2gco(uv), sizeof(UpVal), NULL);
+    size_t size = sizeof(UpVal);
+#if LUA_VECTOR_DOUBLE == 1
+    if (!upisopen(uv) && uv->u.closed.lanes != nullptr)
+        size += sizeof(DoubleVectorLanes);
+#endif
+    enumnode(ctx, obj2gco(uv), size, NULL);
 
     if (iscollectable(uv->v))
         enumedge(ctx, obj2gco(uv), gcvalue(uv->v), "value");
@@ -1070,9 +1157,14 @@ static void enumclass(EnumContext* ctx, LuauClass* lco)
 {
     GCObject* obj = obj2gco(lco);
 
+    size_t size = sizeof(LuauClass);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((lco->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * luaR_numstaticmembers(lco);
+#endif
     char buf[LUA_IDSIZE];
     snprintf(buf, sizeof(buf), "class %s", getstr(lco->name));
-    enumnode(ctx, obj, sizeof(LuauClass), buf);
+    enumnode(ctx, obj, size, buf);
     enumedge(ctx, obj, obj2gco(lco->name), "classname");
 
     if (lco->super)
@@ -1112,9 +1204,14 @@ static void enumobject(EnumContext* ctx, LuauObject* inst)
 {
     GCObject* obj = obj2gco(inst);
 
+    size_t size = sizeof(LuauObject);
+#if LUA_VECTOR_DOUBLE == 1
+    if ((inst->marked & MARK_OBJ_LANES) != 0)
+        size += sizeof(DoubleVectorLanes) * inst->numberofmembers;
+#endif
     char buf[LUA_IDSIZE];
     snprintf(buf, sizeof(buf), "object %s", getstr(inst->lclass->name));
-    enumnode(ctx, obj, sizeof(LuauObject), buf);
+    enumnode(ctx, obj, size, buf);
 
     if (inst->lclass)
         enumedge(ctx, obj, obj2gco(inst->lclass), "class");
@@ -1153,9 +1250,6 @@ static void enumobj(EnumContext* ctx, GCObject* o)
 
     case LUA_TTHREAD:
         return enumthread(ctx, gco2th(o));
-
-    case LUA_TVECTOR:
-        return enumnode(ctx, o, sizeof(LuauVector), NULL);
 
     case LUA_TBUFFER:
         return enumbuffer(ctx, gco2buf(o));
