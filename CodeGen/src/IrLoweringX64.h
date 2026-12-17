@@ -7,6 +7,7 @@
 #include "Luau/IrRegAllocX64.h"
 
 #include "IrValueLocationTracking.h"
+#include "luaconf.h"
 
 #include <vector>
 
@@ -74,6 +75,9 @@ struct IrLoweringX64
 
     IrBlock& blockOp(IrOp op) const;
     Label& labelOp(IrOp op) const;
+
+    ConditionX64 emitTestConstTag(OperandX64 src, uint8_t ctag, bool allowZeroTest = false);
+    void emitCondBranch(ConditionX64 cond, IrOp trueOp, IrOp falseOp, const IrBlock& next);
 
     OperandX64 vectorAndMaskOp();
 
