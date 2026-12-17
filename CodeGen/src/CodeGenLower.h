@@ -84,6 +84,37 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
 }
 
 #if LUA_NANTAG
+template<typename Visitor>
+inline void invalidateCallClobberedVmRegs(Visitor& visitor, const IrInst& inst)
+{
+    switch (inst.cmd)
+    {
+    case IrCmd::CALL:
+    case IrCmd::INVOKE_FASTPCALL:
+        if (HAS_OP_A(inst) && inst.ops[0].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[0]), -1);
+        break;
+    case IrCmd::INVOKE_NAMECALL:
+    case IrCmd::FASTCALL:
+    case IrCmd::INVOKE_FASTCALL:
+        if (HAS_OP_B(inst) && inst.ops[1].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[1]), -1);
+        break;
+    case IrCmd::FORGLOOP:
+    case IrCmd::FORGLOOP_FALLBACK:
+        if (HAS_OP_A(inst) && inst.ops[0].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[0]) + 2, -1);
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+void optimizeInlineVectorTags(IrFunction& function);
+#endif
+#if LUA_NANTAG
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 #endif
 
@@ -442,6 +473,10 @@ inline bool lowerFunction(
             stats->blockLinearizationStats.constPropInstructionCount += constPropInstructionCount;
         }
     }
+
+#if LUA_NANTAG_INLINE_VEC
+    optimizeInlineVectorTags(ir.function);
+#endif
 
     markDeadStoresInBlockChains(ir);
 
