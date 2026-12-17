@@ -72,6 +72,7 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::CALL_ATOMIC_NOGC_INT:
 
     // Branch operand targets a fallback block: can't appear in an exit sync sequence
+    case IrCmd::LOAD_UPVAL_CLASS:
     case IrCmd::TRY_NUM_TO_INDEX:
     case IrCmd::TRY_CALL_FASTGETTM:
         return true;
@@ -90,8 +91,9 @@ static bool isUnsafeToSink(IrInst& inst)
     case IrCmd::GET_CLOSURE_UPVAL_ADDR:
         return FFlag::LuauCodegenNoStringLenSink && OP_A(inst).kind != IrOpKind::Undef;
 
-    // Source LuauObject can get collected by a GC assist
+    // Source LuauObject/LuauClass can get collected by a GC assist
     case IrCmd::GET_OBJECT_MEMBER_ADDR:
+    case IrCmd::GET_CLASS_PRIVATE_STATIC_ADDR:
         return FFlag::LuauCodegenNoStringLenSink;
 
     default:
@@ -1258,6 +1260,9 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
                 regInfo.knownTag = function.tagOp(OP_B(inst));
         }
         break;
+    case IrCmd::LOAD_UPVAL_CLASS:
+        state.checkLiveIns(OP_B(inst), index, false);
+        break;
     case IrCmd::TRY_NUM_TO_INDEX:
         state.checkLiveIns(OP_B(inst), index, true);
         break;
@@ -1306,6 +1311,7 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
         state.checkLiveIns(OP_C(inst), index, true);
         break;
     case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    case IrCmd::CHECK_OBJECT_CLASS:
         visitVmRegDefsUses(state, function, inst);
         state.checkLiveIns(OP_C(inst), index, true);
         break;
