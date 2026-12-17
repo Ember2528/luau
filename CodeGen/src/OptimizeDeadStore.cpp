@@ -675,6 +675,14 @@ struct RemoveDeadStoreState
     std::vector<uint32_t> recordedVmExitSyncs;
 };
 
+#if LUA_NANTAG
+static bool hasOverlaidTValueStore(const IrFunction& function, const StoreRegInfo& regInfo)
+{
+    return regInfo.tvalueInstIdx != kInvalidInstIdx && regInfo.tagInstIdx == kInvalidInstIdx &&
+           function.instructions[regInfo.tvalueInstIdx].cmd == IrCmd::STORE_TVALUE;
+}
+#endif
+
 static bool tryReplaceTagWithFullStore(
     RemoveDeadStoreState& state,
     IrBuilder& build,
@@ -770,6 +778,42 @@ static bool tryReplaceTagWithFullStore(
             state.hasGcoToClear |= regInfo.maybeGco;
             return true;
         }
+#if LUA_NANTAG
+        else if (
+            prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.tagInstIdx == kInvalidInstIdx &&
+            regInfo.valueInstIdx != kInvalidInstIdx
+        )
+        {
+            if (tag != LUA_TNIL)
+            {
+                IrInst& prevValueInst = function.instructions[regInfo.valueInstIdx];
+
+                if (prevValueInst.cmd == IrCmd::STORE_VECTOR)
+                {
+                    CODEGEN_ASSERT(!HAS_OP_E(prevValueInst));
+                    IrOp prevValueX = OP_B(prevValueInst);
+                    IrOp prevValueY = OP_C(prevValueInst);
+                    IrOp prevValueZ = OP_D(prevValueInst);
+                    replace(function, block, instIndex, IrInst{IrCmd::STORE_VECTOR, {targetOp, prevValueX, prevValueY, prevValueZ, tagOp}});
+                }
+                else
+                {
+                    IrOp prevValueOp = OP_B(prevValueInst);
+                    replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, tagOp, prevValueOp}});
+                }
+            }
+
+            state.killValueStore(regInfo);
+            state.killTValueStore(regInfo);
+
+            regInfo.tvalueInstIdx = instIndex;
+            regInfo.maybeGco = isGCO(tag);
+            regInfo.knownTag = tag;
+            regInfo.tagSourceInstIdx = ~0u;
+            state.hasGcoToClear |= regInfo.maybeGco;
+            return true;
+        }
+#endif
     }
 
     return false;
@@ -836,7 +880,14 @@ static bool tryReplaceValueWithFullStore(
             regInfo.tvalueInstIdx = instIndex;
             return true;
         }
+#if LUA_NANTAG_INLINE_VEC
+        else if (
+            prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.knownTag != LUA_TVECTOR &&
+            regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
+        )
+#else
         else if (prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.tagInstIdx == kInvalidInstIdx)
+#endif
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
             replace(function, block, instIndex, IrInst{IrCmd::STORE_SPLIT_TVALUE, {targetOp, prevTagOp, valueOp}});
@@ -1042,8 +1093,13 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
+#if LUA_NANTAG
+            if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
+                regInfo.tvalueInstIdx = kInvalidInstIdx;
+#else
             if (state.tagValuePairEstablished(regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
+#endif
 
             // While pointer was stored, TValue can still be under a non-GCO tag
             regInfo.maybeGco = maybeGco;
@@ -1072,8 +1128,13 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
+#if LUA_NANTAG
+            if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
+                regInfo.tvalueInstIdx = kInvalidInstIdx;
+#else
             if (state.tagValuePairEstablished(regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
+#endif
 
             regInfo.maybeGco = false;
         }
@@ -1099,8 +1160,13 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
 
             regInfo.valueInstIdx = index;
 
+#if LUA_NANTAG
+            if (state.tagValuePairEstablished(regInfo) && !hasOverlaidTValueStore(function, regInfo))
+                regInfo.tvalueInstIdx = kInvalidInstIdx;
+#else
             if (state.tagValuePairEstablished(regInfo))
                 regInfo.tvalueInstIdx = kInvalidInstIdx;
+#endif
 
             regInfo.maybeGco = false;
         }
@@ -1598,7 +1664,11 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         // Start with the store instructions we got
         for (auto& regStore : syncInfo.regStores)
         {
+#if LUA_NANTAG_INLINE_VEC
+            if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TVECTOR)
+#else
             if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag)
+#endif
             {
                 for (auto& record : regStore.stores)
                 {
