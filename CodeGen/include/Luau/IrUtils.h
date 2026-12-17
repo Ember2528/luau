@@ -278,6 +278,12 @@ IrBlock* tryGetNextBlockInChain(IrFunction& function, IrBlock& block);
 
 bool isEntryBlock(const IrBlock& block);
 
+// Returns true iff cmd produces a 128-bit inline float vector value in an SSA register
+bool isInlineVectorProducer(IrCmd cmd);
+
+// Returns true iff inst locally guarantees a valid inline vector TValue (safe w-lane without TAG_VECTOR)
+bool isLocallySafeInlineVector(IrFunction& function, const IrInst& inst);
+
 // When an operand is an instruction, try to extract the tag which is contained inside that value
 std::optional<uint8_t> tryGetOperandTag(IrFunction& function, IrOp op);
 

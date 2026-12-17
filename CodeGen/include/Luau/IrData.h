@@ -712,8 +712,9 @@ enum class IrCmd : uint8_t
     CHECK_SLOT_MATCH,
 
     // Guard against table node with a linked next node to ensure that our lookup hits the main position of the key
-    // A: pointer (LuaNode)
-    // B: block/vmexit/undef
+    // A: pointer (LuaTable)
+    // B: uint (key hash)
+    // C: block/vmexit/undef
     // When undef is specified instead of a block, execution is aborted on check failure
     CHECK_NODE_NO_NEXT,
 

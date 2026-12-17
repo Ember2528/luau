@@ -5,6 +5,8 @@
 #include "Luau/IrDump.h"
 #include "Luau/IrUtils.h"
 
+#include "lobject.h"
+
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAGVARIABLE(LuauCodegenMaterializingInvalidation)
 
@@ -146,9 +148,16 @@ void IrValueLocationTracking::beforeInstLowering(IrInst& inst)
     switch (inst.cmd)
     {
     case IrCmd::STORE_TAG:
-        // Tag update is a bit tricky, restore operations of values are not affected
-        invalidateRestoreOp(OP_A(inst), /*skipValueInvalidation*/ true);
+    {
+        // Under NaNTag, x64 lowers STORE_TAG(dst, LUA_TNIL) as a 16-byte nil write that overwrites bytes [0..11].
+#if LUA_NANTAG
+        bool skipValueInvalidation = !(OP_B(inst).kind == IrOpKind::Constant && function.tagOp(OP_B(inst)) == LUA_TNIL);
+#else
+        bool skipValueInvalidation = true;
+#endif
+        invalidateRestoreOp(OP_A(inst), skipValueInvalidation);
         break;
+    }
     case IrCmd::STORE_EXTRA:
         // While extra field update doesn't invalidate some of the values, it can invalidate a vector type field
         invalidateRestoreOp(OP_A(inst), /*skipValueInvalidation*/ false);
