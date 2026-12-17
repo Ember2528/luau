@@ -29,7 +29,7 @@ LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 LUAU_FASTFLAG(LuauCodegenFastcallArgumentLiveness)
 
 #define ensureTValue16() \
-    if constexpr (LUA_EXTRA_SIZE != 1) \
+    if constexpr (LUA_EXTRA_SIZE != 1 || LUA_NANTAG) \
     return
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
