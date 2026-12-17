@@ -1,7 +1,11 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #include "Luau/Bytecode.h"
 #include "Luau/CodeGen.h"
+#include "Luau/Common.h"
 #include "Luau/Compiler.h"
+#include "Luau/IrAnalysis.h"
+#include "Luau/IrBuilder.h"
+#include "Luau/OptimizeConstProp.h"
 
 #include "lua.h"
 #include "lualib.h"
@@ -17,6 +21,9 @@
 #include "doctest.h"
 #include "ScopedFlags.h"
 
+#include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -28,6 +35,7 @@ LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
+LUAU_FASTFLAG(DebugLuauAbortingChecks)
 
 #if LUA_VECTOR_SIZE == 4
 #define lua_pushvector3(L, x, y, z) lua_pushvector(L, x, y, z, 0.0f)
@@ -345,6 +353,2715 @@ return 1
 )";
 
     runNanTagScript(L, "=NaNTagClosureSplit", source);
+}
+
+TEST_CASE("NaNTagFastUserdataAndCaps")
+{
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        constexpr int kImm0 = 0;
+        constexpr int kImm15 = 15;
+        constexpr int kImm31 = 31;
+        constexpr int kMut30 = 30;
+        constexpr int kMut32 = 32;
+        constexpr int kMut127 = 127;
+
+        lua_setuserdatatagimmutable(L, kImm0);
+        lua_setuserdatatagimmutable(L, kImm15);
+        lua_setuserdatatagimmutable(L, kImm31);
+        // Idempotent re-marking of an already immutable tag is allowed
+        lua_setuserdatatagimmutable(L, kImm15);
+
+        struct Box
+        {
+            int id;
+        };
+
+        // Shared metatable with __eq across multiple distinct tags (immutable + mutable)
+        lua_newtable(L);
+        lua_pushstring(L, "SharedBox");
+        lua_setfield(L, -2, "__type");
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Box* a = static_cast<const Box*>(lua_touserdata(L, 1));
+                const Box* b = static_cast<const Box*>(lua_touserdata(L, 2));
+                lua_pushboolean(L, a && b && a->id == b->id);
+                return 1;
+            },
+            "box_eq"
+        );
+        lua_setfield(L, -2, "__eq");
+        for (int tag : {kImm0, kImm15, kImm31, kMut30, kMut32, kMut127})
+        {
+            lua_pushvalue(L, -1);
+            lua_setuserdatametatable(L, tag);
+        }
+        lua_pop(L, 1);
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                int tag = luaL_checkinteger(L, 1);
+                int id = luaL_checkinteger(L, 2);
+                Box* b = static_cast<Box*>(lua_newuserdatataggedwithmetatable(L, sizeof(Box), tag));
+                b->id = id;
+                return 1;
+            },
+            "makeBox"
+        );
+        lua_setglobal(L, "makeBox");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushinteger(L, lua_userdatatag(L, 1));
+                return 1;
+            },
+            "getUtag"
+        );
+        lua_setglobal(L, "getUtag");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                int tag = luaL_checkinteger(L, 2);
+                Box* b = static_cast<Box*>(lua_touserdatatagged(L, 1, tag));
+                if (b)
+                    lua_pushinteger(L, b->id);
+                else
+                    lua_pushnil(L);
+                return 1;
+            },
+            "readBoxTagged"
+        );
+        lua_setglobal(L, "readBoxTagged");
+        registerTestGc(L);
+
+        const char* source = R"(
+local u0 = makeBox(0, 100)
+local u15 = makeBox(15, 100)
+local u31 = makeBox(31, 200)
+local u30m = makeBox(30, 100)
+local u32m = makeBox(32, 100)
+local u127m = makeBox(127, 200)
+
+-- Basic type/typeof/tag queries
+for _, pair in { {u0, 0, 100}, {u15, 15, 100}, {u31, 31, 200}, {u30m, 30, 100}, {u32m, 32, 100}, {u127m, 127, 200} } do
+    local u, tag, id = pair[1], pair[2], pair[3]
+    assert(type(u) == "userdata")
+    assert(typeof(u) == "SharedBox")
+    assert(getUtag(u) == tag)
+    assert(readBoxTagged(u, tag) == id)
+    assert(readBoxTagged(u, (tag + 1) % 32) == nil)
+end
+assert(readBoxTagged(123, 0) == nil and readBoxTagged(nil, 15) == nil and getUtag("abc") == -1)
+
+-- Cross-tag shared __eq metatable across immutable/immutable and immutable/mutable pairs
+local function eqAny(a: any, b: any): boolean
+    return a == b
+end
+local function neqAny(a: any, b: any): boolean
+    return a ~= b
+end
+assert(u0 == u15 and eqAny(u0, u15) and not neqAny(u0, u15))
+assert(u0 == u30m and eqAny(u0, u30m) and u15 == u32m and eqAny(u15, u32m))
+assert(u31 == u127m and eqAny(u31, u127m))
+assert(u0 ~= u31 and not eqAny(u0, u31) and neqAny(u0, u31))
+assert(not rawequal(u0, u15) and not rawequal(u0, u32m))
+assert(table.find({ u31, u15 }, u0) == 2)
+assert(table.find({ u31, u32m }, u0) == 2)
+
+-- Table key round-trip + GC cycles must preserve fast immutable tag bits
+local kt = { [u0] = 0, [u15] = 15, [u31] = 31, [u30m] = 30, [u32m] = 32, [u127m] = 127 }
+collectgarbage()
+collectgarbage()
+local seen = 0
+for k, expectedTag in pairs(kt) do
+    seen += 1
+    assert(type(k) == "userdata" and typeof(k) == "SharedBox")
+    assert(getUtag(k) == expectedTag)
+    assert(readBoxTagged(k, expectedTag) ~= nil)
+end
+assert(seen == 6)
+
+-- Also verify fast userdata survives GC sweeps inside weak-value/strong-key tables
+local wt = setmetatable({}, { __mode = "v" })
+wt[u0] = makeBox(15, 999)
+collectgarbage()
+assert(wt[u0] == nil and getUtag(u0) == 0 and readBoxTagged(u0, 0) == 100)
+return 1
+)";
+        runNanTagScript(L, "=NaNTagFastUserdata", source, codegen, 2, true, false, false);
+    }
+
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        // Register 20 immutable userdata tags including high tags (> 31); first 16 get dynamic fast slots 0..15, rest stay LUA_NANTAG_USERDATA
+        const int tags[20] = {127, 120, 115, 100, 90, 80, 70, 60, 50, 40, 35, 32, 25, 18, 12, 5, 125, 126, 44, 7};
+        for (int i = 0; i < 20; ++i)
+        {
+            int tag = tags[i];
+            if (tag != 126)
+            {
+                lua_newtable(L);
+                lua_pushfstringL(L, "ImmTag_%d", tag);
+                lua_setfield(L, -2, "__type");
+                lua_pushcfunction(
+                    L,
+                    [](lua_State* L) -> int
+                    {
+                        const int* p = static_cast<const int*>(lua_touserdata(L, 1));
+                        const char* k = luaL_checkstring(L, 2);
+                        if (strcmp(k, "Val") == 0 && p)
+                        {
+                            lua_pushinteger(L, *p);
+                            return 1;
+                        }
+                        lua_pushnil(L);
+                        return 1;
+                    },
+                    "imm_index"
+                );
+                lua_setfield(L, -2, "__index");
+                lua_setuserdatametatable(L, tag);
+            }
+
+            lua_setuserdatatagimmutable(L, tag);
+            int expectedSlot = i < LUA_UTAG_FAST_SLOTS ? i : -1;
+            CHECK_EQ(lua_getuserdatatagfastslot(L, tag), expectedSlot);
+        }
+
+        // Configure capabilities on a high fast-slot tag (120), an overflow immutable tag (125), and a NO_MT overflow immutable tag (126)
+        lua_setuserdatatagcaps(L, 120, LUA_UDATA_CAP_CANONICAL_MT | LUA_UDATA_CAP_NO_DIRECT_FIELDS);
+        lua_setuserdatatagcaps(L, 125, LUA_UDATA_CAP_CANONICAL_MT | LUA_UDATA_CAP_NO_DIRECT_FIELDS);
+        lua_setuserdatatagcaps(L, 126, LUA_UDATA_CAP_NO_MT | LUA_UDATA_CAP_NO_DIRECT_FIELDS);
+
+        // Verify encoding directly: fast-slot tags use 0xffffffe0..0xffffffef, overflow immutable tags stay standard LUA_NANTAG_USERDATA
+        {
+            lua_newuserdatatagged(L, sizeof(int), 120);
+            CHECK(ttisfastuserdata(L->top - 1));
+            CHECK_EQ(L->top[-1].tt.bits, LUA_NANTAG_FAST_UDATA_BASE | 1u);
+            lua_pop(L, 1);
+
+            lua_newuserdatatagged(L, 70000, 120);
+            CHECK(ttisfastuserdata(L->top - 1));
+            CHECK_EQ(udataextralen(L->top - 1), 0xffffu);
+            CHECK_EQ(lua_objlen(L, -1), 70000);
+            lua_pop(L, 1);
+
+            lua_newuserdatatagged(L, sizeof(int), 125);
+            CHECK(!ttisfastuserdata(L->top - 1));
+            CHECK_EQ(L->top[-1].tt.bits, LUA_NANTAG_USERDATA);
+            CHECK_EQ(lua_userdatatag(L, -1), 125);
+            lua_pop(L, 1);
+        }
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                int tag = luaL_checkinteger(L, 1);
+                int val = luaL_checkinteger(L, 2);
+                size_t sz = lua_gettop(L) >= 3 ? size_t(luaL_checkinteger(L, 3)) : sizeof(int);
+                // Note: CANONICAL_MT attaches udatamt[tag] automatically even via lua_newuserdatatagged
+                int* p = static_cast<int*>(lua_newuserdatatagged(L, sz, tag));
+                *p = val;
+                return 1;
+            },
+            "makeImm"
+        );
+        lua_setglobal(L, "makeImm");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushinteger(L, lua_userdatatag(L, 1));
+                lua_pushinteger(L, lua_objlen(L, 1));
+                int checkTag = luaL_checkinteger(L, 2);
+                void* p = lua_touserdatatagged(L, 1, checkTag);
+                lua_pushboolean(L, p != nullptr);
+                return 3;
+            },
+            "inspectImm"
+        );
+        lua_setglobal(L, "inspectImm");
+        registerTestGc(L);
+
+        const char* source = R"(
+local uFast = makeImm(120, 42, 64)
+local uExtra = makeImm(125, 99, 128)
+local uLarge = makeImm(125, 77, 70000) -- exceeds 16-bit clampedLen -> must fall back to Udata::len
+local uNoMt1 = makeImm(126, 1, 16)
+local uNoMt2 = makeImm(126, 2, 16)
+
+local t1, l1, m1 = inspectImm(uFast, 120)
+assert(t1 == 120 and l1 == 64 and m1 == true)
+local _, _, m1wrong = inspectImm(uFast, 125)
+assert(m1wrong == false)
+
+local t2, l2, m2 = inspectImm(uExtra, 125)
+assert(t2 == 125 and l2 == 128 and m2 == true)
+local _, _, m2wrong = inspectImm(uExtra, 120)
+assert(m2wrong == false)
+
+local t3, l3, m3 = inspectImm(uLarge, 125)
+assert(t3 == 125 and l3 == 70000 and m3 == true)
+
+-- CANONICAL_MT works via lua_newuserdatatagged without explicit lua_newuserdatataggedwithmetatable
+assert(typeof(uFast) == "ImmTag_120" and uFast.Val == 42 and getmetatable(uFast) ~= nil)
+assert(typeof(uExtra) == "ImmTag_125" and uExtra.Val == 99 and getmetatable(uExtra) ~= nil)
+assert(typeof(uNoMt1) == "userdata" and getmetatable(uNoMt1) == nil)
+assert(uNoMt1 == uNoMt1 and uNoMt1 ~= uNoMt2)
+
+-- Table key round-trip restores full NaNTag + extra descriptor via luaO_getspecialnodekey
+local tbl = {}
+tbl[uFast] = "fast"
+tbl[uExtra] = "extra"
+tbl[uLarge] = "large"
+tbl[uNoMt1] = "nomt"
+collectgarbage()
+for k, v in pairs(tbl) do
+    if v == "fast" then
+        local kt, kl, km = inspectImm(k, 120)
+        assert(kt == 120 and kl == 64 and km and k.Val == 42)
+    elseif v == "extra" then
+        local kt, kl, km = inspectImm(k, 125)
+        assert(kt == 125 and kl == 128 and km and k.Val == 99)
+    elseif v == "large" then
+        local kt, kl, km = inspectImm(k, 125)
+        assert(kt == 125 and kl == 70000 and km and k.Val == 77)
+    elseif v == "nomt" then
+        local kt, kl, km = inspectImm(k, 126)
+        assert(kt == 126 and kl == 16 and km and getmetatable(k) == nil)
+    end
+end
+return 1
+)";
+        runNanTagScript(L, "=NaNTagDynamicFastUdataAndCaps", source, codegen, 2, true, false, false);
+    }
+}
+
+TEST_CASE("NaNTagInlineValueTypes96")
+{
+    CHECK_EQ(LU_TAG_ITERATOR, LUA_LUTAG_LIMIT);
+    CHECK(LU_TAG_ITERATOR >= LUA_LUTAG_FAST_LIMIT);
+
+    // Part 1: Fast lightuserdata (0..31) vs generic (32..127), 96-bit inline storage, equality, and inline 16B hash keys
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        lua_setlightuserdataname(L, 0, "Handle96_0");
+        lua_setlightuserdataname(L, 7, "Handle96_7");
+        lua_setlightuserdataname(L, 15, "FastLud15");
+        lua_setlightuserdataname(L, 31, "Handle96_31");
+        lua_setlightuserdataname(L, 32, "GenLud32");
+        lua_setlightuserdataname(L, 127, "GenLud127");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                uint32_t words[3];
+                words[0] = uint32_t(luaL_checkunsigned(L, 1));
+                words[1] = uint32_t(luaL_checkunsigned(L, 2));
+                words[2] = uint32_t(luaL_checkunsigned(L, 3));
+                int tag = luaL_checkinteger(L, 4);
+                lua_pushvaluetype(L, words, sizeof(words), tag);
+                return 1;
+            },
+            "makeLud96"
+        );
+        lua_setglobal(L, "makeLud96");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                uintptr_t p = uintptr_t(luaL_checkunsigned(L, 1));
+                int tag = luaL_checkinteger(L, 2);
+                lua_pushlightuserdatatagged(L, reinterpret_cast<void*>(p), tag);
+                return 1;
+            },
+            "makeLud"
+        );
+        lua_setglobal(L, "makeLud");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                int tag = luaL_checkinteger(L, 2);
+                const void* raw = lua_tovaluetype(L, 1, tag);
+                if (!raw)
+                    return 0;
+                uint32_t words[3] = {};
+                memcpy(words, raw, sizeof(words));
+                lua_pushunsigned(L, words[0]);
+                lua_pushunsigned(L, words[1]);
+                lua_pushunsigned(L, words[2]);
+                return 3;
+            },
+            "readLud96"
+        );
+        lua_setglobal(L, "readLud96");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                int tag = luaL_checkinteger(L, 2);
+                void* p = lua_tolightuserdatatagged(L, 1, tag);
+                if (p)
+                    lua_pushunsigned(L, unsigned(reinterpret_cast<uintptr_t>(p)));
+                else
+                    lua_pushnil(L);
+                return 1;
+            },
+            "readLudTagged"
+        );
+        lua_setglobal(L, "readLudTagged");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushinteger(L, lua_lightuserdatatag(L, 1));
+                return 1;
+            },
+            "getLudTag"
+        );
+        lua_setglobal(L, "getLudTag");
+        registerTestGc(L);
+
+        const char* source = R"(
+local function eqAny(a: any, b: any): boolean return a == b end
+local function neqAny(a: any, b: any): boolean return a ~= b end
+local function typeAny(x: any): string return type(x) end
+
+local h0_zero = makeLud96(0x12345678, 0, 0, 0)
+local h0_ptr = makeLud(0x12345678, 0)
+local h0_hi1 = makeLud96(0x12345678, 0, 1, 0)
+local h0_hi1_dup = makeLud96(0x12345678, 0, 1, 0)
+local h0_hi2 = makeLud96(0x12345678, 0, 2, 0)
+local h0_lo1 = makeLud96(0x12345678, 0xabcdef01, 0x80000000, 0)
+local h0_lo1_dup = makeLud96(0x12345678, 0xabcdef01, 0x80000000, 0)
+local h7_max = makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 7)
+local h31_max = makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 31)
+local h7_hi0 = makeLud96(0xdeadbeef, 0xcafebabe, 0, 7)
+local a15 = makeLud(10, 15)
+local other15 = makeLud(20, 15)
+local g32 = makeLud(0x12345678, 32)
+local g127 = makeLud(0x12345678, 127)
+
+-- Type, typeof, tag, pointer-tagged, and 96-bit round-trip queries
+assert(type(h0_hi1) == "userdata" and typeAny(h0_hi1) == "userdata")
+assert(typeof(h0_hi1) == "Handle96_0" and typeof(a15) == "FastLud15" and typeof(h7_max) == "Handle96_7" and typeof(h31_max) == "Handle96_31")
+assert(typeof(g32) == "GenLud32" and typeof(g127) == "GenLud127")
+assert(getLudTag(h0_hi1) == 0 and getLudTag(a15) == 15 and getLudTag(h7_max) == 7 and getLudTag(h31_max) == 31 and getLudTag(123) == -1)
+assert(readLudTagged(a15, 15) == 10 and readLudTagged(a15, 16) == nil and readLudTagged(g32, 32) == 0x12345678 and readLudTagged(123, 0) == nil)
+do
+    local lo0, lo1, hi = readLud96(h7_max, 7)
+    assert(lo0 == 0xdeadbeef and lo1 == 0xcafebabe and hi == 0xffffffff)
+    assert(readLud96(h7_max, 0) == nil and readLud96(h7_max, 31) == nil)
+    assert(readLud96(g32, 0) == nil and readLud96(123, 0) == nil and readLud96(nil, 7) == nil)
+    local plo0, plo1, phi = readLud96(h0_ptr, 0)
+    assert(plo0 == 0x12345678 and plo1 == 0 and phi == 0)
+end
+
+-- Full 96-bit + tag equality across interpreter, native CMP_ANY, rawequal, and table.find
+assert(h0_zero == h0_ptr and eqAny(h0_zero, h0_ptr) and rawequal(h0_zero, h0_ptr))
+assert(h0_hi1 == h0_hi1_dup and eqAny(h0_hi1, h0_hi1_dup) and not neqAny(h0_hi1, h0_hi1_dup) and rawequal(h0_hi1, h0_hi1_dup))
+assert(h0_lo1 == h0_lo1_dup and eqAny(h0_lo1, h0_lo1_dup) and rawequal(h0_lo1, h0_lo1_dup))
+assert(h0_zero ~= h0_hi1 and not eqAny(h0_zero, h0_hi1) and neqAny(h0_zero, h0_hi1) and not rawequal(h0_zero, h0_hi1))
+assert(h0_hi1 ~= h0_hi2 and not eqAny(h0_hi1, h0_hi2) and neqAny(h0_hi1, h0_hi2))
+assert(h7_max ~= h31_max and not eqAny(h7_max, h31_max) and neqAny(h7_max, h31_max))
+assert(h7_max ~= h7_hi0 and not eqAny(h7_max, h7_hi0))
+assert(h0_zero ~= g32 and h0_hi1 ~= g32 and g32 ~= g127 and a15 ~= other15)
+assert(table.find({ h0_zero, h0_hi2, h7_max, h0_hi1 }, h0_hi1_dup) == 4)
+assert(table.find({ h0_hi1, h31_max, h7_hi0, h7_max }, h7_max) == 4)
+assert(table.find({ h0_hi1, h0_hi2, h31_max }, h0_zero) == nil)
+
+-- Generic for (LU_TAG_ITERATOR = 128) round-trip over fast and generic lightuserdata keys
+local gt = { [h0_ptr] = 0, [a15] = 15, [h31_max] = 31, [g32] = 32, [g127] = 127, [other15] = 115 }
+local seenGt, sumGt = 0, 0
+for k, v in gt do
+    seenGt += 1
+    sumGt += v
+    assert(typeAny(k) == "userdata")
+    local expectedTag = if v == 115 then 15 else v
+    assert(getLudTag(k) == expectedTag)
+end
+assert(seenGt == 6 and sumGt == 0 + 15 + 31 + 32 + 127 + 115)
+
+-- Mixed table keys: 96-bit fast LUD (hi != 0), hi == 0 fast LUD, generic LUD (32/127), vectors, strings, numbers
+local t = {}
+t[h0_zero] = "h0_zero"
+t[h0_hi1] = "h0_hi1"
+t[h0_hi2] = "h0_hi2"
+t[h0_lo1] = "h0_lo1"
+t[h7_max] = "h7_max"
+t[h31_max] = "h31_max"
+t[h7_hi0] = "h7_hi0"
+t[g32] = "g32"
+t[g127] = "g127"
+t[vector.create(1, 2, 3)] = "vec123"
+t["str"] = "strval"
+t[1000] = "numval"
+
+assert(t[h0_ptr] == "h0_zero")
+assert(t[h0_hi1_dup] == "h0_hi1")
+assert(t[h0_hi2] == "h0_hi2")
+assert(t[h0_lo1_dup] == "h0_lo1")
+assert(t[h7_max] == "h7_max")
+assert(t[h31_max] == "h31_max")
+assert(t[h7_hi0] == "h7_hi0")
+assert(t[g32] == "g32" and t[g127] == "g127")
+assert(t[vector.create(1, 2, 3)] == "vec123" and t["str"] == "strval" and t[1000] == "numval")
+
+-- Stress resize + colliding keys + inline 16B key rehash with 128 distinct 96-bit keys across multiple tags and hi patterns
+local expected = {}
+for i = 1, 128 do
+    local tag = i % 32
+    local lo0 = 0x10000 + (i % 7) -- deliberate low-bit reuse to exercise hash collisions & hi differentiation
+    local lo1 = 0x80000000 + i * 17
+    local hi = if i % 4 == 0 then 0x80000000 + i elseif i % 4 == 1 then 0xffffffff - i else i
+    local k = makeLud96(lo0, lo1, hi, tag)
+    t[k] = i
+    expected[i] = { lo0, lo1, hi, tag }
+end
+
+-- Verify lookup via freshly constructed equal keys after multiple resizes
+for i = 1, 128 do
+    local e = expected[i]
+    local k = makeLud96(e[1], e[2], e[3], e[4])
+    assert(t[k] == i)
+end
+assert(t[h0_ptr] == "h0_zero" and t[h0_hi1_dup] == "h0_hi1" and t[h7_max] == "h7_max")
+assert(t[vector.create(1, 2, 3)] == "vec123" and t[g32] == "g32" and t[g127] == "g127")
+
+-- Exact pairs() and next() round-trip of every 96-bit key
+local seen96 = 0
+local k, v = next(t, nil)
+while k ~= nil do
+    if type(v) == "number" and v >= 1 and v <= 128 then
+        local e = expected[v]
+        assert(typeAny(k) == "userdata" and getLudTag(k) == e[4])
+        local lo0, lo1, hi = readLud96(k, e[4])
+        assert(lo0 == e[1] and lo1 == e[2] and hi == e[3])
+        seen96 += 1
+    end
+    k, v = next(t, k)
+end
+assert(seen96 == 128)
+
+local seenPairs = 0
+for pk, pv in pairs(t) do
+    seenPairs += 1
+    assert(t[pk] == pv)
+end
+assert(seenPairs == 128 + 12)
+
+-- table.clone must preserve inline 96-bit keys cleanly and remain independent under mutation and GC
+local cloned = table.clone(t)
+collectgarbage()
+for i = 1, 128 do
+    local e = expected[i]
+    local ck = makeLud96(e[1], e[2], e[3], e[4])
+    assert(cloned[ck] == i)
+end
+assert(cloned[h0_hi1_dup] == "h0_hi1" and cloned[vector.create(1, 2, 3)] == "vec123")
+cloned[h0_hi1_dup] = "mutated_in_clone"
+cloned[makeLud96(1, 2, 3, 7)] = "extra_in_clone"
+assert(t[h0_hi1_dup] == "h0_hi1" and t[makeLud96(1, 2, 3, 7)] == nil)
+assert(cloned[h0_hi1_dup] == "mutated_in_clone" and cloned[makeLud96(1, 2, 3, 7)] == "extra_in_clone")
+
+-- Delete all 96-bit keys and trigger resize, then re-insert cleanly
+for i = 1, 128 do
+    local e = expected[i]
+    t[makeLud96(e[1], e[2], e[3], e[4])] = nil
+end
+t[h0_hi1] = nil
+t[h0_hi2] = nil
+t[h0_lo1] = nil
+t[h7_max] = nil
+t[h31_max] = nil
+t[vector.create(1, 2, 3)] = nil
+for i = 1, 200 do
+    t["pad" .. i] = i
+end
+assert(t[h0_ptr] == "h0_zero" and t[h0_hi1_dup] == nil and t[g32] == "g32")
+
+-- table.clear + fresh re-insertion of 96-bit key
+table.clear(cloned)
+assert(next(cloned) == nil)
+cloned[h7_max] = "reborn"
+assert(cloned[makeLud96(0xdeadbeef, 0xcafebabe, 0xffffffff, 7)] == "reborn")
+collectgarbage()
+assert(cloned[h7_max] == "reborn")
+return 1
+)";
+        runNanTagScript(L, "=NaNTagLightUserdata96", source, codegen, 2, true, false, false);
+    }
+
+    // Part 2: 96-bit value userdata with metatables, DirectAccess, DirectFieldAccess, and zero heap allocations
+    {
+        struct Color3
+        {
+            float r, g, b;
+        };
+        static_assert(sizeof(Color3) == 12, "Color3 fits in 96-bit inline value userdata");
+
+        static constexpr int kColorTag = 3;
+        static constexpr int kAliasColorTag = 4;
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        // Enable string atom assignment so LOP_GETUDATAKS / LOP_SETUDATAKS / LOP_NAMECALLUDATA fire
+        lua_callbacks(L)->useratom = [](lua_State* L, const char* s, size_t l) -> int16_t
+        {
+            if (l == 4 && memcmp(s, "Luma", 4) == 0)
+                return 10;
+            if (l == 5 && memcmp(s, "Scale", 5) == 0)
+                return 11;
+            return -1;
+        };
+
+        // Per-tag metatable shared by kColorTag and kAliasColorTag (verifies cross-tag __eq)
+        lua_newtable(L);
+        lua_pushstring(L, "Color3");
+        lua_setfield(L, -2, "__type");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                const Color3* b = static_cast<const Color3*>(lua_tovaluetype(L, 2, kColorTag));
+                if (!a || !b)
+                    luaL_error(L, "expected Color3");
+                Color3 out;
+                out.r = a->r + b->r;
+                out.g = a->g + b->g;
+                out.b = a->b + b->b;
+                lua_pushvaluetype(L, &out, sizeof(out), kColorTag);
+                return 1;
+            },
+            "color_add"
+        );
+        lua_setfield(L, -2, "__add");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                if (!a)
+                    a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kAliasColorTag));
+                const Color3* b = static_cast<const Color3*>(lua_tovaluetype(L, 2, kColorTag));
+                if (!b)
+                    b = static_cast<const Color3*>(lua_tovaluetype(L, 2, kAliasColorTag));
+                bool eq = a && b && fabs(a->r - b->r) < 1e-4f && fabs(a->g - b->g) < 1e-4f && fabs(a->b - b->b) < 1e-4f;
+                lua_pushboolean(L, eq ? 1 : 0);
+                return 1;
+            },
+            "color_eq"
+        );
+        lua_setfield(L, -2, "__eq");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                const Color3* b = static_cast<const Color3*>(lua_tovaluetype(L, 2, kColorTag));
+                lua_pushboolean(L, (a && b && (a->r + a->g + a->b) < (b->r + b->g + b->b)) ? 1 : 0);
+                return 1;
+            },
+            "color_lt"
+        );
+        lua_setfield(L, -2, "__lt");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                if (!a)
+                    luaL_error(L, "expected Color3");
+                lua_pushfstringL(L, "Color3(%d,%d,%d)", int(a->r), int(a->g), int(a->b));
+                return 1;
+            },
+            "color_tostring"
+        );
+        lua_setfield(L, -2, "__tostring");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                const char* k = luaL_checkstring(L, 2);
+                if (!a)
+                    luaL_error(L, "expected Color3");
+                if (strcmp(k, "Sum") == 0)
+                {
+                    lua_pushnumber(L, double(a->r) + double(a->g) + double(a->b));
+                    return 1;
+                }
+                if (strcmp(k, "Luma") == 0)
+                {
+                    lua_pushnumber(L, 0.25 * a->r + 0.5 * a->g + 0.25 * a->b);
+                    return 1;
+                }
+                lua_pushnil(L);
+                return 1;
+            },
+            "color_index"
+        );
+        lua_setfield(L, -2, "__index");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const Color3* a = static_cast<const Color3*>(lua_tovaluetype(L, 1, kColorTag));
+                const char* method = lua_namecallatom(L, nullptr);
+                if (a && method && strcmp(method, "Scale") == 0)
+                {
+                    float s = float(luaL_checknumber(L, 2));
+                    Color3 out;
+                    out.r = a->r * s;
+                    out.g = a->g * s;
+                    out.b = a->b * s;
+                    lua_pushvaluetype(L, &out, sizeof(out), kColorTag);
+                    return 1;
+                }
+                luaL_error(L, "unknown method");
+            },
+            "color_namecall"
+        );
+        lua_setfield(L, -2, "__namecall");
+
+        lua_pushvalue(L, -1);
+        lua_setlightuserdatametatable(L, kColorTag);
+        lua_setlightuserdatametatable(L, kAliasColorTag);
+
+        // DirectAccess handlers for atomized properties/methods on kColorTag
+        int regDirect = lua_registerlightuserdatadirectaccess(
+            L,
+            kColorTag,
+            [](lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag)
+            {
+                CHECK(utag == kColorTag);
+                const Color3* c = static_cast<const Color3*>(data);
+                if (atom == 10)
+                {
+                    *cachedslot = 7;
+                    lua_pushnumber(L, 0.25 * c->r + 0.5 * c->g + 0.25 * c->b);
+                }
+                else
+                {
+                    lua_pushnil(L);
+                }
+            },
+            nullptr,
+            [](lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag) -> int
+            {
+                CHECK(utag == kColorTag);
+                const Color3* c = static_cast<const Color3*>(data);
+                if (atom == 11)
+                {
+                    *cachedslot = 8;
+                    float s = float(luaL_checknumber(L, 2));
+                    Color3 out{c->r * s, c->g * s, c->b * s};
+                    lua_pushvaluetype(L, &out, sizeof(out), kColorTag);
+                    return 1;
+                }
+                return 0;
+            }
+        );
+        CHECK(regDirect == 1);
+
+        // DirectFieldAccess handlers (including returning a 96-bit valuetype into aliased register)
+        lua_registerlightuserdatadirectfieldget(
+            L,
+            kColorTag,
+            "R",
+            [](void* ud, void* res)
+            {
+                lua_userdatadirectfield_setnumber(res, static_cast<const Color3*>(ud)->r);
+            }
+        );
+        lua_registerlightuserdatadirectfieldget(
+            L,
+            kColorTag,
+            "Inverted",
+            [](void* ud, void* res)
+            {
+                const Color3* c = static_cast<const Color3*>(ud);
+                Color3 inv{255.0f - c->r, 255.0f - c->g, 255.0f - c->b};
+                lua_userdatadirectfield_setvaluetype(res, &inv, sizeof(inv), kColorTag);
+            }
+        );
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                Color3 c;
+                c.r = float(luaL_checknumber(L, 1));
+                c.g = float(luaL_checknumber(L, 2));
+                c.b = float(luaL_checknumber(L, 3));
+                int tag = lua_gettop(L) >= 4 ? luaL_checkinteger(L, 4) : kColorTag;
+                lua_pushvaluetype(L, &c, sizeof(c), tag);
+                return 1;
+            },
+            "Color3"
+        );
+        lua_setglobal(L, "Color3");
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushnumber(L, double(lua_totalbytes(L, -1)));
+                return 1;
+            },
+            "totalBytes"
+        );
+        lua_setglobal(L, "totalBytes");
+
+        const char* source = R"LUAU(
+local function eqAny(a: any, b: any): boolean return a == b end
+local function neqAny(a: any, b: any): boolean return a ~= b end
+
+local a = Color3(10, 20, 30)
+local b = Color3(5, 10, 15)
+local aAlias = Color3(10, 20, 30, 4)
+
+assert(type(a) == "userdata")
+assert(typeof(a) == "Color3")
+assert(getmetatable(a) ~= nil and getmetatable(a).__type == "Color3")
+assert(tostring(a) == "Color3(10,20,30)")
+
+-- DirectFieldAccess & self-aliasing valuetype return
+assert(a.R == 10)
+do
+    local tmp = a
+    tmp = tmp.Inverted
+    assert(tmp.R == 245 and tmp.Sum == 245 + 235 + 225)
+end
+
+-- Regular __index, DirectAccess LOP_GETUDATAKS, and LOP_NAMECALLUDATA
+assert(a.Sum == 60)
+assert(a.Luma == 20)
+local scaled = a:Scale(2)
+assert(scaled.R == 20 and scaled.Sum == 120)
+
+-- Arithmetic & comparison metamethods + cross-tag shared ludmt __eq
+local sum = a + b
+assert(sum.R == 15 and sum.Sum == 90)
+assert(b < a and not (a < b))
+assert(a == Color3(10, 20, 30) and eqAny(a, Color3(10, 20, 30)))
+assert(a == aAlias and eqAny(a, aAlias) and not neqAny(a, aAlias))
+assert(not rawequal(a, aAlias))
+assert(a ~= b and neqAny(a, b))
+
+-- Zero heap allocation for value creation, arithmetic, direct fields, and namecall
+local before = totalBytes()
+local acc = Color3(1, 2, 3)
+for i = 1, 500 do
+    acc = (acc + Color3(1, 0, 0)):Scale(1)
+    local _r = acc.R
+    local _l = acc.Luma
+end
+local after = totalBytes()
+assert(after == before, "96-bit inline value userdata must allocate zero heap bytes")
+assert(acc.R == 501)
+
+-- Inline 16B hash-key support for fat handles
+local m = {}
+m[a] = "primary"
+m[aAlias] = "alias"
+assert(m[Color3(10, 20, 30)] == "primary")
+assert(m[Color3(10, 20, 30, 4)] == "alias")
+return 1
+)LUAU";
+        runNanTagScript(L, "=NaNTagValueUserdata96", source, codegen, 2, true, false, false);
+    }
+}
+
+TEST_CASE("NaNTagFatHandlesGCAndViews")
+{
+    static constexpr int kBufSliceKind = 0;
+    static constexpr int kBoneKind = 1;
+    static constexpr int kTableViewKind = 2;
+    static constexpr int kRigUdataTag = 6;
+
+    struct Rig
+    {
+        double bonePos[4];
+    };
+
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    lua_setfathandlename(L, kBufSliceKind, "BufferSlice");
+    CHECK(strcmp(lua_getfathandlename(L, kBufSliceKind), "BufferSlice") == 0);
+
+    // Metatable for BufferSlice fat handle: subid = (len16 << 16) | off16
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t subid = 0;
+            size_t blen = 0;
+            void* data = lua_tofathandlebuffer(L, 1, kBufSliceKind, &subid, &blen);
+            if (!data)
+                luaL_error(L, "expected BufferSlice");
+            lua_pushinteger(L, int(subid >> 16));
+            return 1;
+        },
+        "slice_len"
+    );
+    lua_setfield(L, -2, "__len");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t subid = 0;
+            size_t blen = 0;
+            const uint8_t* data = static_cast<const uint8_t*>(lua_tofathandlebuffer(L, 1, kBufSliceKind, &subid, &blen));
+            if (!data)
+                luaL_error(L, "expected BufferSlice");
+            uint32_t off = subid & 0xffffu;
+            uint32_t len = subid >> 16;
+            int idx = luaL_checkinteger(L, 2);
+            if (idx < 0 || uint32_t(idx) >= len || off + uint32_t(idx) >= blen)
+                luaL_error(L, "slice index out of bounds");
+            lua_pushinteger(L, int(data[off + uint32_t(idx)]));
+            return 1;
+        },
+        "slice_index"
+    );
+    lua_setfield(L, -2, "__index");
+    lua_setfathandlemetatable(L, kBufSliceKind);
+
+    // DirectFieldAccess for Udata sub-object fat handle (Bone view into Rig userdata)
+    lua_setfathandlename(L, kBoneKind, "RigBone");
+    lua_registerfathandledirectfieldget(
+        L,
+        kBoneKind,
+        "Pos",
+        [](void* ownerdata, uint32_t subid, void* res)
+        {
+            const Rig* rig = static_cast<const Rig*>(ownerdata);
+            lua_userdatadirectfield_setnumber(res, rig->bonePos[subid & 3u]);
+        }
+    );
+
+    // 1-bit and 32-bit signed subid bitfield views
+    lua_registerfathandlesubidfield(L, kTableViewKind, "sign1", 31, 1, 1);
+    lua_registerfathandlesubidfield(L, kTableViewKind, "s32", 0, 32, 1);
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t off = uint32_t(luaL_checkinteger(L, 2));
+            uint32_t len = uint32_t(luaL_checkinteger(L, 3));
+            lua_pushfathandle(L, 1, (len << 16) | (off & 0xffffu), kBufSliceKind);
+            return 1;
+        },
+        "makeSlice"
+    );
+    lua_setglobal(L, "makeSlice");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            Rig* rig = static_cast<Rig*>(lua_newuserdatatagged(L, sizeof(Rig), kRigUdataTag));
+            rig->bonePos[0] = 10.5;
+            rig->bonePos[1] = 20.5;
+            rig->bonePos[2] = 30.5;
+            rig->bonePos[3] = 40.5;
+            return 1;
+        },
+        "makeRig"
+    );
+    lua_setglobal(L, "makeRig");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t boneIdx = uint32_t(luaL_checkinteger(L, 2));
+            lua_pushfathandle(L, 1, boneIdx, kBoneKind);
+            return 1;
+        },
+        "makeBone"
+    );
+    lua_setglobal(L, "makeBone");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t subid = uint32_t(luaL_checkinteger(L, 2));
+            lua_pushfathandle(L, 1, subid, kTableViewKind);
+            return 1;
+        },
+        "makeTableView"
+    );
+    lua_setglobal(L, "makeTableView");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            // Verify safety invariants: fat handle must NOT masquerade as a Udata pointer
+            CHECK(lua_touserdata(L, 1) == nullptr);
+            CHECK(lua_touserdatatagged(L, 1, kRigUdataTag) == nullptr);
+            CHECK(lua_userdatatag(L, 1) == -1);
+            CHECK(lua_objlen(L, 1) == 0);
+            lua_pushinteger(L, lua_fathandlekind(L, 1));
+            int pushed = lua_pushfathandleowner(L, 1, -1);
+            if (!pushed)
+                lua_pushnil(L);
+            return 2;
+        },
+        "checkFatHandleSafety"
+    );
+    lua_setglobal(L, "checkFatHandleSafety");
+    registerTestGc(L);
+
+    const char* source = R"(
+local function eqAny(a: any, b: any): boolean return a == b end
+local function typeAny(x: any): string return type(x) end
+
+-- 1. GC rooting: drop all direct references to buffer (non-inlined global helper pops its stack frame), keep only BufferSlice fat handle
+function makeRootedSlice()
+    local b = buffer.create(16)
+    for i = 0, 15 do
+        buffer.writeu8(b, i, 100 + i)
+    end
+    return makeSlice(b, 4, 6)
+end
+local slice = makeRootedSlice()
+collectgarbage()
+assert(type(slice) == "userdata" and typeAny(slice) == "userdata")
+assert(typeof(slice) == "BufferSlice")
+assert(#slice == 6)
+assert(slice[0] == 104 and slice[5] == 109)
+local kind, owner = checkFatHandleSafety(slice)
+assert(kind == 0 and type(owner) == "buffer" and buffer.readu8(owner, 4) == 104)
+
+-- 2. Udata sub-object view with DirectFieldAccess + coexistence with raw Udata in tables & table.find
+local rig = makeRig()
+local bone0 = makeBone(rig, 0)
+local bone0Dup = makeBone(rig, 0)
+local bone2 = makeBone(rig, 2)
+local tblView = makeTableView(rig, 0) -- same owner + subid, DIFFERENT kind
+
+assert(typeof(bone0) == "RigBone")
+assert(bone0.Pos == 10.5 and bone2.Pos == 30.5)
+local function readSignedSubid(v)
+    return v.sign1, v.s32
+end
+local tvMin = makeTableView(rig, -2147483648)
+local tvNeg1 = makeTableView(rig, -1)
+local tvPos = makeTableView(rig, 2147483647)
+local s0, v0 = readSignedSubid(tblView)
+local sMin, vMin = readSignedSubid(tvMin)
+local sNeg1, vNeg1 = readSignedSubid(tvNeg1)
+local sPos, vPos = readSignedSubid(tvPos)
+assert(s0 == 0 and v0 == 0)
+assert(sMin == -1 and vMin == -2147483648)
+assert(sNeg1 == -1 and vNeg1 == -1)
+assert(sPos == 0 and vPos == 2147483647)
+assert(bone0 == bone0Dup and eqAny(bone0, bone0Dup) and rawequal(bone0, bone0Dup))
+assert(bone0 ~= bone2 and not eqAny(bone0, bone2) and not rawequal(bone0, bone2))
+assert(bone0 ~= rig and not eqAny(bone0, rig) and not rawequal(bone0, rig))
+assert(bone0 ~= tblView and not eqAny(bone0, tblView))
+
+assert(table.find({ bone0, rig, bone2 }, rig) == 2)
+assert(table.find({ rig, bone2, bone0 }, bone0Dup) == 3)
+assert(table.find({ rig, bone2 }, bone0) == nil)
+
+-- 3. Strong table keys, collisions, resize, pairs/next, table.clone, and GC
+local t = {}
+t[rig] = "raw_rig"
+t[bone0] = "bone0"
+t[bone2] = "bone2"
+t[tblView] = "tblview"
+t[slice] = "slice"
+for i = 1, 64 do
+    t[makeBone(rig, i + 10)] = i
+end
+collectgarbage()
+assert(t[rig] == "raw_rig" and t[bone0Dup] == "bone0" and t[bone2] == "bone2" and t[tblView] == "tblview" and t[slice] == "slice")
+for i = 1, 64 do
+    assert(t[makeBone(rig, i + 10)] == i)
+end
+
+local cloned = table.clone(t)
+collectgarbage()
+assert(cloned[rig] == "raw_rig" and cloned[bone0Dup] == "bone0" and cloned[slice] == "slice")
+local count = 0
+for k, v in pairs(cloned) do
+    assert(cloned[k] == v)
+    count += 1
+end
+assert(count == 69)
+
+-- 4. Weak-key table collects fat handle when owner becomes unreachable
+local wt = setmetatable({}, { __mode = "k" })
+function populateWeak()
+    local tmpBuf = buffer.create(8)
+    local h1 = makeSlice(tmpBuf, 0, 4)
+    local h2 = makeSlice(tmpBuf, 4, 4)
+    wt[h1] = "alive_via_owner"
+    return h2 -- keeps tmpBuf alive after populateWeak returns
+end
+function countWeak(): number
+    local n = 0
+    for _k, _v in pairs(wt) do
+        n += 1
+    end
+    return n
+end
+local pinned = populateWeak()
+collectgarbage()
+assert(countWeak() == 1)
+pinned = nil
+collectgarbage()
+assert(next(wt) == nil)
+return 1
+)";
+    runNanTagScript(L, "=NaNTagFatHandlesGCAndViews", source, codegen, 2, true, false, false);
+}
+
+TEST_CASE("NaNTagInlineCmpAnyNoMtAndFastLud")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    // Reserve fast udata slots: tags 2, 3 have NO_MT; tag 4 has __eq metatable; tags 10..22 fill remaining 13 fast slots;
+    // overflow immutable tags 40 (NO_MT) and 41 (__eq metatable) fall back to LUA_NANTAG_USERDATA; tag 50 is mutable with __eq.
+    constexpr int kNoMtA = 2;
+    constexpr int kNoMtB = 3;
+    constexpr int kWithEqTag = 4;
+    constexpr int kExtraNoMt = 40;
+    constexpr int kExtraWithEq = 41;
+    constexpr int kMutWithEq = 50;
+
+    lua_setuserdatatagimmutable(L, kNoMtA);
+    lua_setuserdatatagcaps(L, kNoMtA, LUA_UDATA_CAP_NO_MT);
+    lua_setuserdatatagimmutable(L, kNoMtB);
+    lua_setuserdatatagcaps(L, kNoMtB, LUA_UDATA_CAP_NO_MT);
+    lua_setuserdatatagimmutable(L, kWithEqTag);
+    for (int t = 10; t < 23; t++)
+        lua_setuserdatatagimmutable(L, t);
+    lua_setuserdatatagimmutable(L, kExtraNoMt);
+    lua_setuserdatatagcaps(L, kExtraNoMt, LUA_UDATA_CAP_NO_MT);
+    lua_setuserdatatagimmutable(L, kExtraWithEq);
+
+    REQUIRE(lua_getuserdatatagfastslot(L, kNoMtA) == 0);
+    REQUIRE(lua_getuserdatatagfastslot(L, kNoMtB) == 1);
+    REQUIRE(lua_getuserdatatagfastslot(L, kExtraNoMt) == -1);
+    REQUIRE(lua_getuserdatatagfastslot(L, kExtraWithEq) == -1);
+
+    // Shared __eq metatable comparing int32 payload for kWithEqTag, kExtraWithEq, kMutWithEq
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int* a = static_cast<int*>(lua_touserdata(L, 1));
+            int* b = static_cast<int*>(lua_touserdata(L, 2));
+            lua_pushboolean(L, a && b && *a == *b);
+            return 1;
+        },
+        "udEq"
+    );
+    lua_setfield(L, -2, "__eq");
+    lua_pushvalue(L, -1);
+    lua_setuserdatametatable(L, kWithEqTag);
+    lua_pushvalue(L, -1);
+    lua_setuserdatametatable(L, kExtraWithEq);
+    lua_setuserdatametatable(L, kMutWithEq);
+
+    // Fast inline 96-bit value types:
+    // tag 1, tag 2: no metatable
+    // tag 3: metatable without __eq initially (we expose it as _G.lud3mt to attach __eq dynamically after compile)
+    // tag 4, tag 5: shared metatable with __eq comparing low 32 bits only
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_pushstring(L, "lud3");
+            return 1;
+        },
+        "lud3Str"
+    );
+    lua_setfield(L, -2, "__tostring");
+    lua_pushvalue(L, -1);
+    lua_setglobal(L, "lud3mt");
+    lua_setlightuserdatametatable(L, 3);
+
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tagA = lua_lightuserdatatag(L, 1);
+            int tagB = lua_lightuserdatatag(L, 2);
+            const void* rawA = tagA >= 0 ? lua_tovaluetype(L, 1, tagA) : nullptr;
+            const void* rawB = tagB >= 0 ? lua_tovaluetype(L, 2, tagB) : nullptr;
+            uint32_t loA = 0;
+            uint32_t loB = 0;
+            if (rawA)
+                memcpy(&loA, rawA, sizeof(loA));
+            if (rawB)
+                memcpy(&loB, rawB, sizeof(loB));
+            lua_pushboolean(L, rawA && rawB && loA == loB);
+            return 1;
+        },
+        "lud45Eq"
+    );
+    lua_setfield(L, -2, "__eq");
+    lua_pushvalue(L, -1);
+    lua_setlightuserdatametatable(L, 4);
+    lua_setlightuserdatametatable(L, 5);
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 1);
+            int val = luaL_checkinteger(L, 2);
+            bool withMt = lua_toboolean(L, 3) != 0;
+            int* p = static_cast<int*>(withMt ? lua_newuserdatataggedwithmetatable(L, sizeof(int), tag) : lua_newuserdatatagged(L, sizeof(int), tag));
+            *p = val;
+            return 1;
+        },
+        "makeUd"
+    );
+    lua_setglobal(L, "makeUd");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 1);
+            uint32_t words[3];
+            words[0] = uint32_t(luaL_checkunsigned(L, 2));
+            words[1] = 0u;
+            words[2] = uint32_t(luaL_checkunsigned(L, 3));
+            lua_pushvaluetype(L, words, sizeof(words), tag);
+            return 1;
+        },
+        "makeLud96"
+    );
+    lua_setglobal(L, "makeLud96");
+
+    const char* source = R"(
+local function eqVal(a: any, b: any): boolean
+    return a == b
+end
+local function neVal(a: any, b: any): boolean
+    return a ~= b
+end
+local function eqBranch(a: any, b: any): number
+    if a == b then
+        return 1
+    end
+    return 0
+end
+local function neBranch(a: any, b: any): number
+    if a ~= b then
+        return 1
+    end
+    return 0
+end
+local function checkEq(a: any, b: any, expected: boolean)
+    assert(eqVal(a, b) == expected)
+    assert(neVal(a, b) == not expected)
+    assert(eqBranch(a, b) == (expected and 1 or 0))
+    assert(neBranch(a, b) == (expected and 0 or 1))
+end
+
+local uA1 = makeUd(2, 42, false)
+local uA2 = makeUd(2, 42, false)
+local uB1 = makeUd(3, 42, false)
+local uEq1 = makeUd(4, 42, true)
+local uEq2 = makeUd(4, 42, true)
+local uExNoMt1 = makeUd(40, 42, false)
+local uExNoMt2 = makeUd(40, 42, false)
+local uExEq = makeUd(41, 42, true)
+local uMutEq = makeUd(50, 42, true)
+
+-- NO_MT same-tag: pointer identity (no __eq)
+checkEq(uA1, uA1, true)
+checkEq(uA1, uA2, false)
+-- NO_MT cross-tag and NO_MT vs with-__eq (fast, extra, mutable, non-userdata)
+checkEq(uA1, uB1, false)
+checkEq(uA1, uEq1, false)
+checkEq(uEq1, uA1, false)
+checkEq(uA1, uMutEq, false)
+checkEq(uMutEq, uA1, false)
+checkEq(uA1, 42, false)
+-- Overflow immutable NO_MT vs same/different/with-__eq
+checkEq(uExNoMt1, uExNoMt1, true)
+checkEq(uExNoMt1, uExNoMt2, false)
+checkEq(uExNoMt1, uExEq, false)
+checkEq(uExEq, uExNoMt1, false)
+-- Non-NO_MT shared __eq still works across fast, extra, and mutable tags
+checkEq(uEq1, uEq2, true)
+checkEq(uEq1, uExEq, true)
+checkEq(uExEq, uMutEq, true)
+
+-- Metatable-free fastlud 96-bit equality (same tag & cross tag)
+local l1a = makeLud96(1, 100, 200)
+local l1b = makeLud96(1, 100, 200)
+local l1diffHi = makeLud96(1, 100, 201)
+local l1diffLo = makeLud96(1, 101, 200)
+local l2a = makeLud96(2, 100, 200)
+checkEq(l1a, l1b, true)
+checkEq(l1a, l1diffHi, false)
+checkEq(l1a, l1diffLo, false)
+checkEq(l1a, l2a, false)
+checkEq(l1a, uA1, false)
+
+-- fastlud with metatable lacking __eq: probes tmcache then stays inline; later attaching __eq invalidates tmcache
+local l3a = makeLud96(3, 55, 1)
+local l3b = makeLud96(3, 55, 1)
+local l3c = makeLud96(3, 55, 2)
+for i = 1, 4 do
+    checkEq(l3a, l3b, true)
+    checkEq(l3a, l3c, false)
+    checkEq(l3a, l1a, false)
+end
+lud3mt.__eq = function(x, y)
+    return true
+end
+checkEq(l3a, l3c, true)
+
+-- fastlud cross-tag shared metatable with __eq
+local l4 = makeLud96(4, 777, 1)
+local l5 = makeLud96(5, 777, 999)
+local l5diff = makeLud96(5, 888, 1)
+checkEq(l4, l5, true)
+checkEq(l4, l5diff, false)
+return 1
+)";
+    runNanTagScript(L, "=NaNTagInlineCmpAnyNoMtAndFastLud", source, codegen, 2, true, false, false);
+}
+
+#ifdef LUAU_ASSERTENABLED
+static int nanTagAssertHitCount = 0;
+
+struct ScopedNanTagAssertCatcher
+{
+    static int handler(const char*, const char*, int, const char*)
+    {
+        nanTagAssertHitCount++;
+        return 0;
+    }
+
+    ScopedNanTagAssertCatcher()
+    {
+        nanTagAssertHitCount = 0;
+        prev = Luau::assertHandler();
+        Luau::assertHandler() = handler;
+    }
+
+    ~ScopedNanTagAssertCatcher()
+    {
+        Luau::assertHandler() = prev;
+    }
+
+    Luau::AssertHandler prev = nullptr;
+};
+#endif
+
+TEST_CASE("NaNTagSharedCodeGenUserdataCrossVm")
+{
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    constexpr int kTagTest = 10;
+    static const char* const kUdTypes[] = {"UdBox", nullptr};
+
+    auto remapUdType = [](void*, const char* name, size_t len) -> uint8_t
+    {
+        if (len == 5 && memcmp(name, "UdBox", 5) == 0)
+            return 0;
+        return 0xff;
+    };
+
+    auto accessHook = [](Luau::CodeGen::IrBuilder& build, uint8_t type, const char* member, size_t memberLen, int ra, int rb, int pcpos, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        if (type != LBC_TYPE_TAGGED_USERDATA_BASE)
+            return false;
+        if (memberLen == 5 && memcmp(member, "clone", 5) == 0)
+        {
+            IrOp ud = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+            build.inst(IrCmd::CHECK_USERDATA_TAG, ud, build.constInt(kTagTest), build.vmExit(pcpos));
+            IrOp out = build.inst(IrCmd::NEW_USERDATA, build.constInt(8), build.constInt(kTagTest));
+            IrOp val = build.inst(IrCmd::BUFFER_READF64, ud, build.constInt(0), build.constTag(LUA_TUSERDATA));
+            build.inst(IrCmd::BUFFER_WRITEF64, out, build.constInt(0), val, build.constTag(LUA_TUSERDATA));
+            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), out);
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TUSERDATA));
+            return true;
+        }
+        if (memberLen == 8 && memcmp(member, "cloneRev", 8) == 0)
+        {
+            IrOp ud = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
+            build.inst(IrCmd::CHECK_USERDATA_TAG, ud, build.constInt(kTagTest), build.vmExit(pcpos));
+            IrOp out = build.inst(IrCmd::NEW_USERDATA, build.constInt(8), build.constInt(kTagTest));
+            IrOp val = build.inst(IrCmd::BUFFER_READF64, ud, build.constInt(0), build.constTag(LUA_TUSERDATA));
+            build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TUSERDATA));
+            build.inst(IrCmd::BUFFER_WRITEF64, out, build.constInt(0), val, build.constTag(LUA_TUSERDATA));
+            build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), out);
+            return true;
+        }
+        return false;
+    };
+
+    const char* src = R"(
+local function run(a: UdBox, b: UdBox)
+    local c = a.clone
+    local d = a.cloneRev
+    return c, d, (a == b)
+end
+return run(_G.u1, _G.u2)
+)";
+
+    Luau::CompileOptions copts;
+    copts.optimizationLevel = 2;
+    copts.typeInfoLevel = 1;
+    copts.vectorPrecision = LUA_VECTOR_DOUBLE;
+    copts.userdataTypes = kUdTypes;
+    std::string bytecode = Luau::compile(src, copts);
+
+    Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+    nativeOptions.hooks.userdataAccess = accessHook;
+    nativeOptions.userdataTypes = kUdTypes;
+
+    auto registerBoxMaker = [](lua_State* L)
+    {
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                double v = luaL_checknumber(L, 1);
+                double* p = static_cast<double*>(lua_newuserdatatagged(L, sizeof(double), kTagTest));
+                *p = v;
+                return 1;
+            },
+            "makeUdBox"
+        );
+        lua_setglobal(L, "makeUdBox");
+    };
+
+    // Direction A: L1 has ext == nullptr & mutable tag 10; L2 has tag 10 in fast slot 1 with NO_MT
+    {
+        Luau::CodeGen::UniqueSharedCodeGenContext shared = Luau::CodeGen::createSharedCodeGenContext();
+        LuauStatePtr state1 = makeTestState();
+        LuauStatePtr state2 = makeTestState();
+        lua_State* L1 = state1.get();
+        lua_State* L2 = state2.get();
+        Luau::CodeGen::create(L1, shared.get());
+        Luau::CodeGen::create(L2, shared.get());
+        Luau::CodeGen::setUserdataRemapper(L1, const_cast<char**>(kUdTypes), remapUdType);
+        Luau::CodeGen::setUserdataRemapper(L2, const_cast<char**>(kUdTypes), remapUdType);
+        registerBoxMaker(L1);
+        registerBoxMaker(L2);
+
+        lua_setuserdatatagimmutable(L2, 9);
+        lua_setuserdatatagimmutable(L2, kTagTest);
+        lua_setuserdatatagcaps(L2, kTagTest, LUA_UDATA_CAP_NO_MT);
+
+        REQUIRE(L1->global->ext == nullptr);
+        loadNanTagScript(L1, "=setupA1", "_G.u1 = makeUdBox(11) _G.u2 = makeUdBox(22)", /*enableCodegen=*/false);
+        REQUIRE(lua_pcall(L1, 0, 0, 0) == 0);
+        loadNanTagScript(L2, "=setupA2", "_G.u1 = makeUdBox(11) _G.u2 = makeUdBox(22)", /*enableCodegen=*/false);
+        REQUIRE(lua_pcall(L2, 0, 0, 0) == 0);
+
+        const Luau::CodeGen::ModuleId modId = {0x62};
+        REQUIRE(luau_load(L1, "=SharedUdA", bytecode.data(), bytecode.size(), 0) == 0);
+        Luau::CodeGen::CompilationStats s1 = {};
+        REQUIRE(Luau::CodeGen::compile(modId, L1, -1, nativeOptions, &s1).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        REQUIRE(s1.functionsCompiled > 0);
+        REQUIRE(lua_pcall(L1, 0, 3, 0) == 0);
+        const TValue* cloned1 = L1->top - 3;
+        const TValue* clonedRev1 = L1->top - 2;
+        CHECK(ttisuserdata(cloned1));
+        CHECK(!ttisfastuserdata(cloned1));
+        CHECK_EQ(uvalue(cloned1)->tag, uint8_t(kTagTest));
+        CHECK(ttisuserdata(clonedRev1));
+        CHECK(!ttisfastuserdata(clonedRev1));
+        CHECK_EQ(uvalue(clonedRev1)->tag, uint8_t(kTagTest));
+        double clonedVal1 = 0.0;
+        double clonedRevVal1 = 0.0;
+        memcpy(&clonedVal1, uvalue(cloned1)->data, sizeof(clonedVal1));
+        memcpy(&clonedRevVal1, uvalue(clonedRev1)->data, sizeof(clonedRevVal1));
+        CHECK_EQ(clonedVal1, 11.0);
+        CHECK_EQ(clonedRevVal1, 11.0);
+        CHECK_EQ(lua_toboolean(L1, -1), 0);
+        lua_pop(L1, 3);
+
+        REQUIRE(luau_load(L2, "=SharedUdA", bytecode.data(), bytecode.size(), 0) == 0);
+        Luau::CodeGen::CompilationStats s2 = {};
+        REQUIRE(Luau::CodeGen::compile(modId, L2, -1, nativeOptions, &s2).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        CHECK_EQ(s2.functionsCompiled, 0u);
+        CHECK_GT(s2.functionsBound, 0u);
+        REQUIRE(lua_pcall(L2, 0, 3, 0) == 0);
+        const TValue* cloned2 = L2->top - 3;
+        const TValue* clonedRev2 = L2->top - 2;
+        CHECK(ttisuserdata(cloned2));
+        CHECK(ttisfastuserdata(cloned2));
+        CHECK_EQ(int(cloned2->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 1);
+        CHECK_EQ(udataextratag(cloned2), uint8_t(kTagTest));
+        CHECK((udataextracaps(cloned2) & LUA_UDATA_CAP_NO_MT) != 0);
+        CHECK(ttisuserdata(clonedRev2));
+        CHECK(ttisfastuserdata(clonedRev2));
+        CHECK_EQ(int(clonedRev2->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 1);
+        CHECK_EQ(udataextratag(clonedRev2), uint8_t(kTagTest));
+        CHECK((udataextracaps(clonedRev2) & LUA_UDATA_CAP_NO_MT) != 0);
+        double clonedVal2 = 0.0;
+        double clonedRevVal2 = 0.0;
+        memcpy(&clonedVal2, uvalue(cloned2)->data, sizeof(clonedVal2));
+        memcpy(&clonedRevVal2, uvalue(clonedRev2)->data, sizeof(clonedRevVal2));
+        CHECK_EQ(clonedVal2, 11.0);
+        CHECK_EQ(clonedRevVal2, 11.0);
+        CHECK_EQ(lua_toboolean(L2, -1), 0);
+        lua_pop(L2, 3);
+    }
+
+    // Direction B: L1 has tag 10 in fast slot 0 with NO_MT; L2 has tag 10 in fast slot 1 with __eq metatable
+    {
+        Luau::CodeGen::UniqueSharedCodeGenContext shared = Luau::CodeGen::createSharedCodeGenContext();
+        LuauStatePtr state1 = makeTestState();
+        LuauStatePtr state2 = makeTestState();
+        lua_State* L1 = state1.get();
+        lua_State* L2 = state2.get();
+        Luau::CodeGen::create(L1, shared.get());
+        Luau::CodeGen::create(L2, shared.get());
+        Luau::CodeGen::setUserdataRemapper(L1, const_cast<char**>(kUdTypes), remapUdType);
+        Luau::CodeGen::setUserdataRemapper(L2, const_cast<char**>(kUdTypes), remapUdType);
+        registerBoxMaker(L1);
+        registerBoxMaker(L2);
+
+        lua_setuserdatatagimmutable(L1, kTagTest);
+        lua_setuserdatatagcaps(L1, kTagTest, LUA_UDATA_CAP_NO_MT);
+
+        lua_setuserdatatagimmutable(L2, 9);
+        lua_setuserdatatagimmutable(L2, kTagTest);
+
+        loadNanTagScript(L1, "=setupB1", "_G.u1 = makeUdBox(10) _G.u2 = makeUdBox(20)", /*enableCodegen=*/false);
+        REQUIRE(lua_pcall(L1, 0, 0, 0) == 0);
+
+        lua_newtable(L2);
+        lua_pushcfunction(
+            L2,
+            [](lua_State* L) -> int
+            {
+                lua_pushboolean(L, 1);
+                return 1;
+            },
+            "eqTrue"
+        );
+        lua_setfield(L2, -2, "__eq");
+        lua_setuserdatametatable(L2, kTagTest);
+
+        auto* p1 = static_cast<double*>(lua_newuserdatataggedwithmetatable(L2, sizeof(double), kTagTest));
+        *p1 = 10.0;
+        lua_setglobal(L2, "u1");
+        auto* p2 = static_cast<double*>(lua_newuserdatataggedwithmetatable(L2, sizeof(double), kTagTest));
+        *p2 = 20.0;
+        lua_setglobal(L2, "u2");
+
+        const Luau::CodeGen::ModuleId modId = {0x63};
+        REQUIRE(luau_load(L1, "=SharedUdB", bytecode.data(), bytecode.size(), 0) == 0);
+        Luau::CodeGen::CompilationStats s1 = {};
+        REQUIRE(Luau::CodeGen::compile(modId, L1, -1, nativeOptions, &s1).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        REQUIRE(s1.functionsCompiled > 0);
+        REQUIRE(lua_pcall(L1, 0, 3, 0) == 0);
+        CHECK(ttisfastuserdata(L1->top - 3));
+        CHECK_EQ(int((L1->top - 3)->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 0);
+        CHECK(ttisfastuserdata(L1->top - 2));
+        CHECK_EQ(int((L1->top - 2)->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 0);
+        CHECK_EQ(lua_toboolean(L1, -1), 0);
+        lua_pop(L1, 3);
+
+        REQUIRE(luau_load(L2, "=SharedUdB", bytecode.data(), bytecode.size(), 0) == 0);
+        Luau::CodeGen::CompilationStats s2 = {};
+        REQUIRE(Luau::CodeGen::compile(modId, L2, -1, nativeOptions, &s2).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        CHECK_EQ(s2.functionsCompiled, 0u);
+        CHECK_GT(s2.functionsBound, 0u);
+        REQUIRE(lua_pcall(L2, 0, 3, 0) == 0);
+        const TValue* cloned2 = L2->top - 3;
+        const TValue* clonedRev2 = L2->top - 2;
+        CHECK(ttisfastuserdata(cloned2));
+        CHECK_EQ(int(cloned2->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 1);
+        CHECK_EQ(udataextratag(cloned2), uint8_t(kTagTest));
+        CHECK(ttisfastuserdata(clonedRev2));
+        CHECK_EQ(int(clonedRev2->tt.bits - LUA_NANTAG_FAST_UDATA_BASE), 1);
+        CHECK_EQ(udataextratag(clonedRev2), uint8_t(kTagTest));
+        // L2's __eq metamethod returned true despite L1 having compiled with NO_MT
+        CHECK_EQ(lua_toboolean(L2, -1), 1);
+        lua_pop(L2, 3);
+    }
+}
+
+TEST_CASE("NaNTagUserdataPostCompileAndNoMtGuards")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    // 1. Mutual exclusion between NO_MT capability and udatamt
+    lua_setuserdatatagimmutable(L, 15);
+    lua_setuserdatatagcaps(L, 15, LUA_UDATA_CAP_NO_MT);
+    lua_newtable(L);
+#ifdef LUAU_ASSERTENABLED
+    {
+        ScopedNanTagAssertCatcher catcher;
+        lua_setuserdatametatable(L, 15);
+        CHECK(nanTagAssertHitCount == 1);
+    }
+#else
+    lua_setuserdatametatable(L, 15);
+#endif
+    CHECK(L->global->udatamt[15] == nullptr);
+    CHECK_EQ(lua_gettop(L), 0);
+
+    lua_newtable(L);
+    lua_setuserdatametatable(L, 16);
+    lua_setuserdatatagimmutable(L, 16);
+#ifdef LUAU_ASSERTENABLED
+    {
+        ScopedNanTagAssertCatcher catcher;
+        lua_setuserdatatagcaps(L, 16, LUA_UDATA_CAP_NO_MT);
+        CHECK(nanTagAssertHitCount == 1);
+    }
+#else
+    lua_setuserdatatagcaps(L, 16, LUA_UDATA_CAP_NO_MT);
+#endif
+    CHECK((L->global->ext->udatacaps[16] & LUA_UDATA_CAP_NO_MT) == 0);
+
+    // 2. Native NEW_USERDATA baking locks post-compile tag immutability and caps changes
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    Luau::CodeGen::create(L);
+    static const char* const kUdTypes[] = {"BakeMut", "BakeImm", nullptr};
+    auto remapUdType = [](void*, const char* name, size_t len) -> uint8_t
+    {
+        if (len == 7 && memcmp(name, "BakeMut", 7) == 0)
+            return 0;
+        if (len == 7 && memcmp(name, "BakeImm", 7) == 0)
+            return 1;
+        return 0xff;
+    };
+    Luau::CodeGen::setUserdataRemapper(L, const_cast<char**>(kUdTypes), remapUdType);
+
+    lua_setuserdatatagimmutable(L, 22);
+    lua_setuserdatatagimmutable(L, 23);
+
+    auto bakeHook = [](Luau::CodeGen::IrBuilder& build, uint8_t type, const char* member, size_t memberLen, int ra, int, int pcpos, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        if (memberLen != 4 || memcmp(member, "make", 4) != 0)
+            return false;
+        int targetTag = (type == LBC_TYPE_TAGGED_USERDATA_BASE) ? 20 : 22;
+        IrOp out = build.inst(IrCmd::NEW_USERDATA, build.constInt(8), build.constInt(targetTag));
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), out);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TUSERDATA));
+        (void)pcpos;
+        return true;
+    };
+
+    const char* bakeSrc = R"(
+local function f(a: BakeMut, b: BakeImm)
+    return a.make, b.make
+end
+return f
+)";
+    Luau::CompileOptions copts;
+    copts.optimizationLevel = 2;
+    copts.typeInfoLevel = 1;
+    copts.userdataTypes = kUdTypes;
+    std::string bytecode = Luau::compile(bakeSrc, copts);
+
+    REQUIRE(luau_load(L, "=BakeTags", bytecode.data(), bytecode.size(), 0) == 0);
+    Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+    nativeOptions.hooks.userdataAccess = bakeHook;
+    nativeOptions.userdataTypes = kUdTypes;
+    REQUIRE(Luau::CodeGen::compile(L, -1, nativeOptions).result == Luau::CodeGen::CodeGenCompilationResult::Success);
+    lua_pop(L, 1);
+
+    // Baked mutable tag 20 cannot become immutable post-compile (asserts in Debug, ignored in Release)
+#ifdef LUAU_ASSERTENABLED
+    {
+        ScopedNanTagAssertCatcher catcher;
+        lua_setuserdatatagimmutable(L, 20);
+        CHECK(nanTagAssertHitCount == 1);
+    }
+#else
+    lua_setuserdatatagimmutable(L, 20);
+#endif
+    CHECK(L->global->ext->udataimmutable[20] == 0);
+
+    // Baked immutable tag 22 permits identical caps, rejects cap changes
+#ifdef LUAU_ASSERTENABLED
+    {
+        ScopedNanTagAssertCatcher catcher;
+        lua_setuserdatatagcaps(L, 22, 0);
+        CHECK(nanTagAssertHitCount == 0);
+        lua_setuserdatatagcaps(L, 22, LUA_UDATA_CAP_NO_MT);
+        CHECK(nanTagAssertHitCount == 1);
+    }
+#else
+    lua_setuserdatatagcaps(L, 22, 0);
+    lua_setuserdatatagcaps(L, 22, LUA_UDATA_CAP_NO_MT);
+#endif
+    CHECK(L->global->ext->udatacaps[22] == 0);
+
+    // Unbaked immutable tag 23 remains configurable
+#ifdef LUAU_ASSERTENABLED
+    {
+        ScopedNanTagAssertCatcher catcher;
+        lua_setuserdatatagcaps(L, 23, LUA_UDATA_CAP_NO_MT);
+        CHECK(nanTagAssertHitCount == 0);
+    }
+#else
+    lua_setuserdatatagcaps(L, 23, LUA_UDATA_CAP_NO_MT);
+#endif
+    CHECK((L->global->ext->udatacaps[23] & LUA_UDATA_CAP_NO_MT) != 0);
+}
+
+TEST_CASE("NaNTagInlineValueTypeTableFindEq")
+{
+    static constexpr int kEqTag = 9;
+    static constexpr int kRawTag = 10;
+
+    auto runCase = [&](bool enableCodegen)
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        lua_newtable(L);
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                const uint32_t* a = static_cast<const uint32_t*>(lua_tovaluetype(L, 1, kEqTag));
+                const uint32_t* b = static_cast<const uint32_t*>(lua_tovaluetype(L, 2, kEqTag));
+                lua_pushboolean(L, a && b && a[0] == b[0]);
+                return 1;
+            },
+            "val96_eq"
+        );
+        lua_setfield(L, -2, "__eq");
+        lua_setlightuserdatametatable(L, kEqTag);
+
+        auto registerFactory = [&](const char* name, int tag)
+        {
+            lua_CFunction factory = [](lua_State* L) -> int
+            {
+                uint32_t words[3] = {
+                    uint32_t(luaL_checkunsigned(L, 1)),
+                    uint32_t(luaL_checkunsigned(L, 2)),
+                    0u,
+                };
+                int t = lua_tointeger(L, lua_upvalueindex(1));
+                lua_pushvaluetype(L, words, sizeof(words), t);
+                return 1;
+            };
+            lua_pushinteger(L, tag);
+            lua_pushcclosure(L, factory, name, 1);
+            lua_setglobal(L, name);
+        };
+        registerFactory("makeValEq", kEqTag);
+        registerFactory("makeValRaw", kRawTag);
+
+        const char* source = R"(
+local arr = { makeValEq(1, 100), makeValEq(2, 200), makeValEq(3, 300) }
+assert(table.find(arr, makeValEq(2, 999)) == 2)
+assert(table.find(arr, makeValEq(2, 999), 3) == nil)
+assert(table.find(arr, makeValEq(99, 200)) == nil)
+
+local function findIn(t, v, init)
+    return table.find(t, v, init)
+end
+assert(findIn(arr, makeValEq(2, 999)) == 2)
+assert(findIn(arr, makeValEq(2, 999), 3) == nil)
+
+local rawArr = { makeValRaw(1, 100), makeValRaw(2, 200) }
+assert(table.find(rawArr, makeValRaw(2, 200)) == 2)
+assert(table.find(rawArr, makeValRaw(2, 999)) == nil)
+return 1
+)";
+        runNanTagScript(L, "=TableFindEq", source, enableCodegen);
+    };
+
+    runCase(false);
+    if (Luau::CodeGen::isSupported())
+        runCase(true);
+}
+
+TEST_CASE("NaNTagFatHandleDoesNotBypassRealUdataCheck")
+{
+    // Part 1: Direct IR ConstProp verification (CHECK_FATHANDLE_KIND must NOT satisfy LUA_TUSERDATA or CHECK_FAST_UDATA_TAG)
+    {
+        using namespace Luau::CodeGen;
+
+        HostIrHooks hooks;
+        IrBuilder build(hooks, {});
+        IrOp block = build.block(IrBlockKind::Internal);
+        build.beginBlock(block);
+        build.inst(IrCmd::CHECK_FATHANDLE_KIND, build.vmReg(0), build.constInt(0), build.vmExit(1));
+        IrOp redundant = build.inst(IrCmd::CHECK_FATHANDLE_KIND, build.vmReg(0), build.constInt(0), build.vmExit(2));
+        IrOp tag0 = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+        IrOp checkReal = build.inst(IrCmd::CHECK_TAG, tag0, build.constTag(LUA_TUSERDATA), build.vmExit(3));
+        build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
+
+        updateUseCounts(build.function);
+        computeCfgInfo(build.function);
+        constPropInBlockChains(build);
+
+        if (FFlag::DebugLuauAbortingChecks)
+        {
+            bool isUndef = OP_C(build.function.instOp(redundant)).kind == IrOpKind::Undef;
+            CHECK(isUndef);
+        }
+        else
+            CHECK(build.function.instOp(redundant).cmd == IrCmd::NOP);
+
+        CHECK(build.function.instOp(checkReal).cmd == IrCmd::JUMP);
+        CHECK(OP_A(build.function.instOp(checkReal)) == build.vmExit(3));
+
+        IrBuilder build2(hooks, {});
+        IrOp block2 = build2.block(IrBlockKind::Internal);
+        build2.beginBlock(block2);
+        build2.inst(IrCmd::CHECK_FATHANDLE_KIND, build2.vmReg(0), build2.constInt(0), build2.vmExit(1));
+        IrOp checkFastUd = build2.inst(IrCmd::CHECK_FAST_UDATA_TAG, build2.vmReg(0), build2.constInt(0), build2.vmExit(4));
+        build2.inst(IrCmd::RETURN, build2.vmReg(0), build2.constInt(0));
+
+        updateUseCounts(build2.function);
+        computeCfgInfo(build2.function);
+        constPropInBlockChains(build2);
+
+        CHECK(build2.function.instOp(checkFastUd).cmd == IrCmd::JUMP);
+        CHECK(OP_A(build2.function.instOp(checkFastUd)) == build2.vmExit(4));
+    }
+
+    // Part 2: End-to-end native execution of fat handle vs typed real userdata
+    if (!Luau::CodeGen::isSupported())
+        return;
+
+    static constexpr int kFatKind = 0;
+    static constexpr int kRealUdataTag = 24;
+
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    Luau::CodeGen::create(L);
+
+    // Fat handle kind 0 with inline subid fields ("idx", "flags") and __index returning 777 for "hostField"
+    lua_setfathandlename(L, kFatKind, "FatSlice");
+    lua_registerfathandlesubidfield(L, kFatKind, "idx", 0, 16, 0);
+    lua_registerfathandlesubidfield(L, kFatKind, "flags", 16, 16, 0);
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            const char* k = lua_tostring(L, 2);
+            if (k && strcmp(k, "hostField") == 0)
+                lua_pushinteger(L, 777);
+            else
+                lua_pushnil(L);
+            return 1;
+        },
+        "fh_index"
+    );
+    lua_setfield(L, -2, "__index");
+    lua_setfathandlemetatable(L, kFatKind);
+
+    // Real heap userdata "RealBox" (tag 24): fallback returns 10/20/555, native userdataAccess hook returns 999
+    static const char* const kUdTypes[] = {"RealBox", nullptr};
+    auto remapUdType = [](void*, const char* name, size_t len) -> uint8_t
+    {
+        if (len == 7 && memcmp(name, "RealBox", 7) == 0)
+            return 0;
+        return 0xff;
+    };
+    Luau::CodeGen::setUserdataRemapper(L, const_cast<char**>(kUdTypes), remapUdType);
+
+    lua_newtable(L);
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            const char* k = lua_tostring(L, 2);
+            if (k && strcmp(k, "idx") == 0)
+                lua_pushinteger(L, 10);
+            else if (k && strcmp(k, "flags") == 0)
+                lua_pushinteger(L, 20);
+            else if (k && strcmp(k, "hostField") == 0)
+                lua_pushinteger(L, 555);
+            else
+                lua_pushnil(L);
+            return 1;
+        },
+        "rb_index"
+    );
+    lua_setfield(L, -2, "__index");
+    lua_setuserdatametatable(L, kRealUdataTag);
+
+    auto hostAccessHook = [](Luau::CodeGen::IrBuilder& build, uint8_t type, const char* member, size_t memberLen, int ra, int, int, int) -> bool
+    {
+        using namespace Luau::CodeGen;
+        if (type != LBC_TYPE_TAGGED_USERDATA_BASE || memberLen != 9 || memcmp(member, "hostField", 9) != 0)
+            return false;
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(ra), build.constDouble(999.0));
+        build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TNUMBER));
+        return true;
+    };
+
+    lua_newbuffer(L, 16);
+    lua_pushfathandle(L, -1, (3u << 16) | 42u, kFatKind);
+    lua_setglobal(L, "fh");
+    lua_pop(L, 1);
+
+    lua_newuserdatataggedwithmetatable(L, 8, kRealUdataTag);
+    lua_setglobal(L, "rb");
+
+    const char* source = R"(
+local function readLinearized(x: any, t: any)
+    local a = x.idx
+    local p = t.k1
+    local q = t.k2
+    local y: RealBox = x
+    local d = y.hostField
+    return a, p + q, d, type(x)
+end
+
+local function readDirect(x: any)
+    local a = x.idx
+    local y: RealBox = x
+    local d = y.hostField
+    return a, d
+end
+
+return readLinearized, readDirect
+)";
+    Luau::CompileOptions copts;
+    copts.optimizationLevel = 2;
+    copts.typeInfoLevel = 1;
+    copts.userdataTypes = kUdTypes;
+    std::string bytecode = Luau::compile(source, copts);
+
+    REQUIRE(luau_load(L, "=FatHandleGuard", bytecode.data(), bytecode.size(), 0) == 0);
+    Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+    nativeOptions.hooks.userdataAccess = hostAccessHook;
+    nativeOptions.userdataTypes = kUdTypes;
+    Luau::CodeGen::CompilationResult compileResult = Luau::CodeGen::compile(L, -1, nativeOptions);
+    REQUIRE(compileResult.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+    REQUIRE(!compileResult.hasErrors());
+    REQUIRE(lua_pcall(L, 0, 2, 0) == 0);
+
+    auto pushTbl = [&]()
+    {
+        lua_newtable(L);
+        lua_pushinteger(L, 1);
+        lua_setfield(L, -2, "k1");
+        lua_pushinteger(L, 2);
+        lua_setfield(L, -2, "k2");
+    };
+
+    // readLinearized at -2, readDirect at -1
+    lua_pushvalue(L, -2);
+    lua_getglobal(L, "fh");
+    pushTbl();
+    REQUIRE(lua_pcall(L, 2, 4, 0) == 0);
+    CHECK_EQ(lua_tointeger(L, -4), 42);
+    CHECK_EQ(lua_tointeger(L, -3), 3);
+    CHECK_EQ(lua_tointeger(L, -2), 777);
+    CHECK(std::string(lua_tostring(L, -1)) == "userdata");
+    lua_pop(L, 4);
+
+    lua_pushvalue(L, -1);
+    lua_getglobal(L, "fh");
+    REQUIRE(lua_pcall(L, 1, 2, 0) == 0);
+    CHECK_EQ(lua_tointeger(L, -2), 42);
+    CHECK_EQ(lua_tointeger(L, -1), 777);
+    lua_pop(L, 2);
+
+    lua_pushvalue(L, -2);
+    lua_getglobal(L, "rb");
+    pushTbl();
+    REQUIRE(lua_pcall(L, 2, 4, 0) == 0);
+    CHECK_EQ(lua_tointeger(L, -4), 10);
+    CHECK_EQ(lua_tointeger(L, -3), 3);
+    CHECK_EQ(lua_tointeger(L, -2), 999);
+    CHECK(std::string(lua_tostring(L, -1)) == "userdata");
+    lua_pop(L, 4);
+
+    lua_pushvalue(L, -1);
+    lua_getglobal(L, "rb");
+    REQUIRE(lua_pcall(L, 1, 2, 0) == 0);
+    CHECK_EQ(lua_tointeger(L, -2), 10);
+    CHECK_EQ(lua_tointeger(L, -1), 999);
+    lua_pop(L, 2);
+
+    lua_pop(L, 2);
+    CHECK_EQ(lua_gettop(L), 0);
+}
+
+TEST_CASE("NaNTagLargeImmutableUserdataKeys")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    registerVectorHelpers(L);
+
+    static constexpr int kFastTag = 11;
+    static constexpr int kExtraTag = 60;
+    lua_setuserdatatagimmutable(L, kFastTag);
+    lua_setuserdatatagcaps(L, kFastTag, LUA_UDATA_CAP_NO_MT);
+
+    // Exhaust the 16 fast userdata slots so kExtraTag falls back to standard LUA_NANTAG_USERDATA
+    for (int t = 40; t < 56; ++t)
+        lua_setuserdatatagimmutable(L, t);
+    lua_setuserdatatagimmutable(L, kExtraTag);
+    lua_setuserdatatagcaps(L, kExtraTag, LUA_UDATA_CAP_NO_MT);
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int tag = luaL_checkinteger(L, 1);
+            int seed = luaL_checkinteger(L, 2);
+            void* mem = lua_newuserdatatagged(L, 40960, tag);
+            std::memset(mem, seed, 40960);
+            return 1;
+        },
+        "makeLargeUdata"
+    );
+    lua_setglobal(L, "makeLargeUdata");
+
+    const char* src = R"(
+local uFast = makeLargeUdata(11, 1)
+local uExtra = makeLargeUdata(60, 2)
+local t = { [uFast] = "fast", [uExtra] = "extra" }
+for i = 1, 24 do
+    t["k" .. i] = i
+end
+assert(t[uFast] == "fast" and t[uExtra] == "extra")
+collectgarbage()
+assert(t[uFast] == "fast" and t[uExtra] == "extra")
+local seen = {}
+for k, v in pairs(t) do
+    seen[k] = v
+end
+assert(seen[uFast] == "fast" and seen[uExtra] == "extra")
+local c = table.clone(t)
+assert(c[uFast] == "fast" and c[uExtra] == "extra")
+collectgarbage()
+return 1
+)";
+    runNanTagScript(L, "=LargeImmUdataKeys", src, /*enableCodegen=*/false);
+
+    for (int tag : {kFastTag, kExtraTag})
+    {
+        lua_newuserdatatagged(L, 40960, tag);
+        LuaNode node = {};
+        setnodekey(L, &node, L->top - 1);
+        CHECK(!ttisfathandle(&node.key));
+        lua_pop(L, 1);
+    }
+
+    luaC_validate(L);
+}
+
+TEST_CASE("NaNTagFatHandleDeadKeyNextAndBarrier")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    registerVectorHelpers(L);
+
+    static constexpr int kFatKind = 2;
+    lua_setfathandlename(L, kFatKind, "FatDeadKey");
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            luaL_checktype(L, 1, LUA_TTABLE);
+            uint32_t subid = uint32_t(luaL_checkunsigned(L, 2));
+            lua_pushfathandle(L, 1, subid, kFatKind);
+            return 1;
+        },
+        "makeFat"
+    );
+    lua_setglobal(L, "makeFat");
+
+    const char* src = R"(
+local owner = { tag = "owner" }
+local fh1 = makeFat(owner, 1)
+local fh2 = makeFat(owner, 2)
+local fhWrong = makeFat(owner, 99)
+
+local t = { [fh1] = "v1", [fh2] = "v2", [owner] = "raw" }
+t[fh1] = nil
+collectgarbage()
+
+local kclone = table.clone(t)
+t[owner] = "raw2"
+
+local seen = {}
+local okDead, dk, dv = pcall(next, t, fh1)
+assert(okDead)
+if dk ~= nil then
+    assert((dk == fh2 and dv == "v2") or (dk == owner and dv == "raw2"))
+end
+for k, v in next, t do
+    seen[k] = v
+end
+assert(seen[fh2] == "v2" and seen[owner] == "raw2" and seen[fh1] == nil)
+local okWrong = pcall(next, t, fhWrong)
+assert(not okWrong)
+
+t = nil
+collectgarbage()
+local seenClone = {}
+local okCloneDead, ck, cv = pcall(next, kclone, fh1)
+assert(okCloneDead)
+if ck ~= nil then
+    assert((ck == fh2 and cv == "v2") or (ck == owner and cv == "raw"))
+end
+for k, v in next, kclone do
+    seenClone[k] = v
+end
+assert(seenClone[fh2] == "v2" and seenClone[owner] == "raw" and seenClone[fh1] == nil)
+local okCloneWrong = pcall(next, kclone, fhWrong)
+assert(not okCloneWrong)
+
+local t2 = { [fh1] = "only" }
+t2[fh1] = nil
+collectgarbage()
+local okOnly, kOnly = pcall(next, t2, fh1)
+assert(okOnly and kOnly == nil)
+assert(not pcall(next, t2, fh2) and not pcall(next, t2, owner))
+
+-- Resize a black weak-key table holding fat handles during incremental GC
+local wk = setmetatable({}, { __mode = "k" })
+local hold = makeFat(owner, 50)
+wk[hold] = 1
+for i = 1, 20 do
+    wk[makeFat({ id = i }, 100 + i)] = i
+    if i % 3 == 0 then
+        gcstep()
+    end
+end
+collectgarbage()
+assert(wk[hold] == 1)
+return 1
+)";
+    runNanTagScript(L, "=FatHandleDeadKey", src, /*enableCodegen=*/false);
+    luaC_validate(L);
+}
+
+TEST_CASE("NaNTagSpecialKeyHashLookupAndValidation")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+    registerVectorHelpers(L);
+
+    static constexpr int kLudTag = 5;
+    static constexpr int kFatKind = 3;
+    lua_setfathandlename(L, kFatKind, "SpecialKeyFat");
+
+    lua_CFunction makeLud96Fn = [](lua_State* L) -> int
+    {
+        uint32_t words[3] = {
+            uint32_t(luaL_checkunsigned(L, 1)),
+            uint32_t(luaL_checkunsigned(L, 2)),
+            uint32_t(luaL_checkunsigned(L, 3)),
+        };
+        lua_pushvaluetype(L, words, sizeof(words), kLudTag);
+        return 1;
+    };
+    lua_pushcfunction(L, makeLud96Fn, "makeLud96");
+    lua_setglobal(L, "makeLud96");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            luaL_checktype(L, 1, LUA_TTABLE);
+            uint32_t subid = uint32_t(luaL_checkunsigned(L, 2));
+            lua_pushfathandle(L, 1, subid, kFatKind);
+            return 1;
+        },
+        "makeFat"
+    );
+    lua_setglobal(L, "makeFat");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            luaC_validate(L);
+            return 0;
+        },
+        "validateHeap"
+    );
+    lua_setglobal(L, "validateHeap");
+
+    const char* src = R"(
+local owner = {}
+local plain = { a = 1, b = 2, c = 3, d = 4 }
+-- Lookups for vector, 96-bit value type, and fat handle on plain table must miss cleanly
+assert(plain[vector.create(1, 2, 3)] == nil)
+assert(plain[makeLud96(1, 2, 3)] == nil)
+assert(plain[makeFat(owner, 42)] == nil)
+validateHeap()
+
+-- Mixed collision-heavy table exercising full-TValue keys, displacement, resize, clone, clear, and weak shrinking
+local mixed = setmetatable({}, { __mode = "ks" })
+local luds, fats, vecs = {}, {}, {}
+for i = 1, 96 do
+    local lk = makeLud96(i, i * 3 + 1, 0x1000 + (i % 5))
+    local fk = makeFat(owner, i)
+    local vk = vector.create(i, -i, i * 0.5)
+    luds[i], fats[i], vecs[i] = lk, fk, vk
+    mixed[lk] = i
+    mixed[fk] = i + 1000
+    mixed[vk] = i + 2000
+    mixed["s" .. i] = i + 3000
+end
+validateHeap()
+
+for i = 1, 96 do
+    assert(mixed[luds[i]] == i)
+    assert(mixed[fats[i]] == i + 1000)
+    assert(mixed[vecs[i]] == i + 2000)
+    assert(mixed["s" .. i] == i + 3000)
+    assert(mixed[makeLud96(i, i * 3 + 1, 0x2000)] == nil)
+    assert(mixed[makeFat(owner, i + 500)] == nil)
+end
+
+-- Delete half of each key kind, run GC to create dead fat-handle keys, clone, validate, and iterate with next()
+for i = 1, 48 do
+    mixed[luds[i]] = nil
+    mixed[fats[i]] = nil
+    mixed[vecs[i]] = nil
+end
+collectgarbage()
+validateHeap()
+
+local cloned = table.clone(mixed)
+validateHeap()
+for i = 1, 48 do
+    assert(mixed[luds[i]] == nil and mixed[fats[i]] == nil and mixed[vecs[i]] == nil)
+    assert(cloned[luds[i]] == nil and cloned[fats[i]] == nil and cloned[vecs[i]] == nil)
+    assert(pcall(next, cloned, fats[i]))
+end
+for i = 49, 96 do
+    assert(cloned[luds[i]] == i)
+    assert(cloned[fats[i]] == i + 1000)
+    assert(cloned[vecs[i]] == i + 2000)
+end
+
+-- Drop all special keys and trigger resize cleanly
+for i = 49, 96 do
+    cloned[luds[i]] = nil
+    cloned[fats[i]] = nil
+    cloned[vecs[i]] = nil
+end
+collectgarbage()
+for i = 1, 200 do
+    cloned["k" .. i] = i
+end
+validateHeap()
+
+-- table.clear resets hash storage cleanly and allows immediate re-insertion
+table.clear(mixed)
+validateHeap()
+mixed[fats[1]] = 777
+assert(mixed[fats[1]] == 777)
+validateHeap()
+return 1
+)";
+    runNanTagScript(L, "=SpecialKeyHashValidate", src, /*enableCodegen=*/false);
+    luaC_validate(L);
+}
+
+TEST_CASE("NaNTagHostApiReleaseGuardsAndLudVectorTm")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    auto expectAssert = [](int expectedHits, auto&& fn)
+    {
+#ifdef LUAU_ASSERTENABLED
+        ScopedNanTagAssertCatcher catcher;
+        fn();
+        CHECK_EQ(nanTagAssertHitCount, expectedHits);
+#else
+        (void)expectedHits;
+        fn();
+#endif
+    };
+
+    lua_pushnumber(L, 42);
+    auto dummyDirectField = [](void*, void*) {};
+    auto dummyFatHandleField = [](void*, uint32_t, void*) {};
+    uint32_t dummyVal = 0x12345678u;
+
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK(lua_tovaluetype(L, 1, -1) == nullptr);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK(lua_tovaluetype(L, 1, LUA_LUTAG_FAST_LIMIT) == nullptr);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK_EQ(lua_tofathandle(L, 1, LUA_FATHANDLE_KIND_LIMIT, nullptr), 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK(lua_tofathandlebuffer(L, 1, LUA_FATHANDLE_KIND_LIMIT, nullptr, nullptr) == nullptr);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK(lua_tofathandleuserdata(L, 1, LUA_FATHANDLE_KIND_LIMIT, nullptr, nullptr) == nullptr);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK_EQ(lua_getuserdatatagfastslot(L, LUA_UTAG_LIMIT), -1);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            CHECK(lua_getfathandlename(L, LUA_FATHANDLE_KIND_LIMIT) == nullptr);
+        }
+    );
+
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_getlightuserdatametatable(L, LUA_LUTAG_FAST_LIMIT);
+            CHECK(lua_isnil(L, -1));
+            lua_pop(L, 1);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_getfathandlemetatable(L, LUA_FATHANDLE_KIND_LIMIT);
+            CHECK(lua_isnil(L, -1));
+            lua_pop(L, 1);
+        }
+    );
+
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_pushvaluetype(L, &dummyVal, sizeof(dummyVal), LUA_LUTAG_FAST_LIMIT);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_pushvaluetype(L, &dummyVal, 16, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_pushvaluetype(L, nullptr, sizeof(dummyVal), 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_pushfathandle(L, 1, 1, 0);
+        }
+    );
+    expectAssert(
+        2,
+        [&]()
+        {
+            lua_pushfathandle(L, 1, 1, LUA_FATHANDLE_KIND_LIMIT);
+        }
+    );
+    CHECK_EQ(lua_gettop(L), 6);
+    for (int i = 2; i <= 6; ++i)
+        CHECK(lua_isnil(L, i));
+    lua_settop(L, 1);
+
+    void* badPtr = reinterpret_cast<void*>(std::uintptr_t(0xdeadbeef));
+    for (int badTag : {-1, LUA_LUTAG_LIMIT})
+    {
+        int baseTop = lua_gettop(L);
+        expectAssert(
+            1,
+            [&]()
+            {
+                lua_pushlightuserdatatagged(L, badPtr, badTag);
+            }
+        );
+        CHECK_EQ(lua_gettop(L), baseTop + 1);
+        CHECK(lua_isnil(L, -1));
+        lua_pop(L, 1);
+
+        lua_newtable(L);
+        lua_pushinteger(L, 123);
+        expectAssert(
+            1,
+            [&]()
+            {
+                lua_rawsetptagged(L, -2, badPtr, badTag);
+            }
+        );
+        CHECK_EQ(lua_gettop(L), baseTop + 1);
+        lua_pushnil(L);
+        CHECK_EQ(lua_next(L, -2), 0);
+
+        expectAssert(
+            1,
+            [&]()
+            {
+                int ty = lua_rawgetptagged(L, -1, badPtr, badTag);
+                CHECK_EQ(ty, LUA_TNIL);
+            }
+        );
+        CHECK_EQ(lua_gettop(L), baseTop + 2);
+        CHECK(lua_isnil(L, -1));
+        lua_pop(L, 2);
+        CHECK_EQ(lua_gettop(L), baseTop);
+    }
+
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_newtable(L);
+            lua_setlightuserdatametatable(L, LUA_LUTAG_FAST_LIMIT);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_newtable(L);
+            lua_setfathandlemetatable(L, LUA_FATHANDLE_KIND_LIMIT);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_newtable(L);
+            lua_setuserdatametatable(L, LUA_UTAG_LIMIT);
+        }
+    );
+    CHECK_EQ(lua_gettop(L), 1);
+
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setfathandlename(L, LUA_FATHANDLE_KIND_LIMIT, "Bad");
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerlightuserdatadirectfieldget(L, LUA_LUTAG_FAST_LIMIT, "f", dummyDirectField);
+        }
+    );
+    expectAssert(
+        2,
+        [&]()
+        {
+            lua_registervaluetypefield(L, 0, "badOff", 10, LUA_DFIELD_I32);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registervaluetypefield(L, LUA_LUTAG_FAST_LIMIT, "badTag", 0, LUA_DFIELD_I32);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registervaluetypefield(L, 0, "overflowOff", INT_MAX - 1, LUA_DFIELD_U16);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerfathandledirectfieldget(L, LUA_FATHANDLE_KIND_LIMIT, "f", dummyFatHandleField);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerfathandlesubidfield(L, 0, "badBits", 28, 8, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerfathandlesubidfield(L, LUA_FATHANDLE_KIND_LIMIT, "badKind", 0, 4, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerfathandlesubidfield(L, 0, "overflowBits", 1, INT_MAX, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registerfathandlesubidfield(L, 0, "minOffBits", INT_MIN, 4, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_registeruserdatadirectfieldget(L, LUA_UTAG_LIMIT, "f", dummyDirectField);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagimmutable(L, LUA_UTAG_LIMIT);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, LUA_UTAG_LIMIT, 0);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, 30, 0);
+        }
+    );
+    CHECK(
+        (L->global->ext == nullptr || (L->global->ext->inlinefieldcount == 0 && L->global->ext->luddirectfields[0] == nullptr &&
+                                       L->global->ext->fathandledirectfields[0] == nullptr))
+    );
+
+    // Post-allocation immutability and capability updates must be rejected cleanly
+    static constexpr int kMutTag = 31;
+    static constexpr int kImmTag = 32;
+    int* u1 = static_cast<int*>(lua_newuserdatatagged(L, sizeof(int), kMutTag));
+    *u1 = 11;
+    lua_pushvalue(L, -1);
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagimmutable(L, kMutTag);
+        }
+    );
+    CHECK((!L->global->ext || L->global->ext->udataimmutable[kMutTag] == 0));
+    int* u2 = static_cast<int*>(lua_newuserdatatagged(L, sizeof(int), kMutTag));
+    *u2 = 22;
+    CHECK(lua_touserdatatagged(L, -3, kMutTag) == u1);
+    CHECK(lua_touserdatatagged(L, -1, kMutTag) == u2);
+    CHECK_EQ(lua_rawequal(L, -3, -2), 1);
+
+    lua_setuserdatatagimmutable(L, kImmTag);
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, kImmTag, 1u << 15);
+        }
+    );
+    expectAssert(
+        2,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, kImmTag, LUA_UDATA_CAP_CANONICAL_MT | LUA_UDATA_CAP_NO_MT);
+        }
+    );
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, kImmTag, LUA_UDATA_CAP_CANONICAL_MT);
+        }
+    );
+    int* u3 = static_cast<int*>(lua_newuserdatatagged(L, sizeof(int), kImmTag));
+    *u3 = 33;
+    expectAssert(
+        1,
+        [&]()
+        {
+            lua_setuserdatatagcaps(L, kImmTag, LUA_UDATA_CAP_NO_MT);
+        }
+    );
+    CHECK_EQ(L->global->ext->udatacaps[kImmTag], 0);
+    CHECK(lua_touserdatatagged(L, -1, kImmTag) == u3);
+    luaC_validate(L);
+
+#if LUA_VECTOR_DOUBLE == 1
+    static constexpr int kLudTag = 5;
+    // Verify userdata direct-field vector setter OOM unwinds cleanly (interp & CodeGen)
+    for (bool enableCodegen : {false, true})
+    {
+        if (enableCodegen && !Luau::CodeGen::isSupported())
+            continue;
+
+        OomAllocState st;
+        {
+            LuauStatePtr oomState = makeTestState(true, oomAlloc, &st);
+            lua_State* L2 = oomState.get();
+            REQUIRE(L2 != nullptr);
+
+            lua_registeruserdatadirectfieldget(
+                L2,
+                kLudTag,
+                "pos",
+                [](void*, void* r)
+                {
+#if LUA_VECTOR_SIZE == 4
+                    lua_userdatadirectfield_setvector(r, 1.0, 2.0, 3.0, 4.0);
+#else
+                    lua_userdatadirectfield_setvector(r, 1.0, 2.0, 3.0);
+#endif
+                }
+            );
+
+            lua_newuserdatatagged(L2, sizeof(int), kLudTag);
+            lua_setglobal(L2, "u");
+
+            const char* src = R"(
+local function getPos(u)
+    local last
+    for i = 1, 2048 do
+        last = u.pos
+    end
+    return last
+end
+return getPos
+)";
+            std::string bc = compileNanTagScript(src, /*optimizationLevel=*/2);
+            loadNanTagBytecode(L2, "=DirectFieldVecOom", bc, enableCodegen);
+            REQUIRE(lua_pcall(L2, 0, 1, 0) == 0); // returns getPos
+            lua_getglobal(L2, "u");
+            lua_gc(L2, LUA_GCSTOP, 0);
+
+            st.allocCalls = 0;
+            st.failAt = 1;
+            st.triggered = false;
+            st.active = true;
+            int status = lua_pcall(L2, 1, 1, 0);
+            st.active = false;
+            if (status != LUA_OK)
+                lua_pop(L2, 1);
+
+            CHECK_EQ(status, LUA_ERRMEM);
+            CHECK(st.triggered);
+            luaC_validate(L2);
+        }
+        CHECK_EQ(st.liveBytes, 0u);
+    }
+#endif
+
+    // Verify lua_pushvaluetype copies payload before ensure_stack may reallocate L->stack
+    {
+        LuauStatePtr reallocState = makeTestState(false);
+        lua_State* Lr = reallocState.get();
+        const uint32_t expected[3] = {0x11223344u, 0x55667788u, 0x99aabbcdu};
+        lua_pushvaluetype(Lr, expected, sizeof(expected), 5);
+        int fillCount = int(Lr->stack_last - Lr->top) - 1;
+        REQUIRE(fillCount > 0);
+        REQUIRE(lua_checkstack(Lr, fillCount) == 1);
+        for (int i = 0; i < fillCount; ++i)
+            lua_pushnil(Lr);
+        REQUIRE(Lr->top == Lr->stack_last - 1);
+        const TValue* oldStack = Lr->stack;
+        const void* aliased = lua_tovaluetype(Lr, 1, 5);
+        REQUIRE(aliased != nullptr);
+        lua_pushvaluetype(Lr, aliased, sizeof(expected), 5);
+        CHECK(Lr->stack != oldStack);
+        const void* copied = lua_tovaluetype(Lr, -1, 5);
+        REQUIRE(copied != nullptr);
+        uint32_t actual[3] = {};
+        memcpy(actual, copied, sizeof(actual));
+        CHECK_EQ(actual[0], expected[0]);
+        CHECK_EQ(actual[1], expected[1]);
+        CHECK_EQ(actual[2], expected[2]);
+    }
 }
 
 TEST_CASE("NaNTagFastObjectSlotsAndMembers")
@@ -1578,6 +4295,21 @@ return 1
 )";
     runNanTagScript(L, "=NaNTagCompileDuringSweep", compileDuringSweep, codegen, 2, true, false);
     lua_gc(L, LUA_GCCOLLECT, 0);
+}
+
+TEST_CASE("NaNTagDeadFatHandleDecodesToDeadKey")
+{
+    CHECK(!luai_hasuniquenantag(LUA_TDEADKEY));
+    for (uint32_t kind = 0; kind < LUA_NANTAG_FATHANDLE_COUNT; ++kind)
+    {
+        NaNTag tag;
+        tag.bits = LUA_NANTAG_DEADFATHANDLE_BASE + kind;
+        CHECK(int(tag) == LUA_TDEADKEY);
+        CHECK(tag == LUA_TDEADKEY);
+        CHECK(tag != LUA_TUSERDATA);
+        CHECK(tag != LUA_TLIGHTUSERDATA);
+        CHECK(tag.bits < LUA_NANTAG_COLLECTABLE_MIN);
+    }
 }
 
 #if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 3

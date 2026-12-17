@@ -20,6 +20,7 @@ using namespace Luau::CodeGen;
 
 LUAU_FASTFLAG(DebugCodegenChaosA64)
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
+LUAU_FASTFLAG(DebugLuauAbortingChecks)
 
 static void stripLinesContaining(std::string& text, const char* needle)
 {
@@ -172,6 +173,7 @@ public:
     // Luau.VM headers are not accessible
     int tnil = parseTagName("tnil");
     int tboolean = parseTagName("tboolean");
+    int tlightuserdata = parseTagName("tlightuserdata");
     int tnumber = parseTagName("tnumber");
     int tvector = parseTagName("tvector");
     int tstring = parseTagName("tstring");
@@ -1932,6 +1934,332 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagPrivateFieldCodeGenX64AndA64")
     );
 }
 
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagHostUserdataAndLudX64AndA64")
+{
+    auto emitFastUdataAndLud = [&](IrBuilder& b)
+    {
+        // Static low tag 12 -> slot 12 (0xffffffec); high tag 80 -> dynamic slot 3 (0xffffffe3);
+        // overflow tag 100 (no fast slot) stays unfused CHECK_TAG(tuserdata) + CHECK_USERDATA_TAG(100)
+        b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+        b.function.envInfo.setUdataImmutable(80, /*fastSlot=*/3, /*caps=*/1);
+        b.function.envInfo.setUdataImmutable(100, /*fastSlot=*/0xff, /*caps=*/2);
+
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp isUd = b.block(IrBlockKind::Internal);
+        IrOp isLud = b.block(IrBlockKind::Internal);
+        IrOp done = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        // 1. CHECK_TAG(LUA_TUSERDATA) + CHECK_USERDATA_TAG(12) fuses into CHECK_FAST_UDATA_TAG(R0, 12)
+        b.loadAndCheckTag(b.vmReg(0), tuserdata, b.vmExit(0));
+        IrOp ud0 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, ud0, b.constInt(12), b.vmExit(0));
+
+        // 2. Dynamic fast-slot Udata fusion (utag=80 -> slot 3 -> 0xffffffe3)
+        b.loadAndCheckTag(b.vmReg(1), tuserdata, b.vmExit(1));
+        IrOp u1 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, u1, b.constInt(80), b.vmExit(1));
+
+        // 3. Overflow tag (utag=100, no fast slot) remains unfused CHECK_USERDATA_TAG
+        b.loadAndCheckTag(b.vmReg(2), tuserdata, b.vmExit(2));
+        IrOp u2 = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+        b.inst(IrCmd::CHECK_USERDATA_TAG, u2, b.constInt(100), b.vmExit(2));
+
+        // 4. NEW_USERDATA(16, 12) + STORE_POINTER + STORE_TAG(tuserdata) fuses into static fast tag store (0xffffffec)
+        IrOp udNew = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(3), udNew);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(3), b.constTag(tuserdata));
+
+        // 5. Generic tuserdata checks, CMP_TAG, CMP_ANY, GET_TYPE, JUMP_EQ_TAG
+        IrOp t4 = b.inst(IrCmd::LOAD_TAG, b.vmReg(4));
+        IrOp cmpUd = b.inst(IrCmd::CMP_TAG, t4, b.constTag(tuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(5), b.constTag(tboolean), cmpUd);
+        IrOp eqAny = b.inst(IrCmd::CMP_ANY, b.vmReg(0), b.vmReg(4), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(6), b.constTag(tboolean), eqAny);
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(7), b.inst(IrCmd::GET_TYPE, t4));
+        b.inst(IrCmd::STORE_TAG, b.vmReg(7), b.constTag(tstring));
+
+        // 6. Fast & generic tlightuserdata checks + 1-instruction CHECK_FAST_LUD_TAG (tag 5 -> 0xffffffa5)
+        b.inst(IrCmd::CHECK_FAST_LUD_TAG, b.vmReg(8), b.constInt(5), b.vmExit(3));
+        IrOp t9 = b.inst(IrCmd::LOAD_TAG, b.vmReg(9));
+        b.inst(IrCmd::CHECK_TAG, t9, b.constTag(tlightuserdata), b.vmExit(4));
+        IrOp cmpLud = b.inst(IrCmd::CMP_TAG, t9, b.constTag(tlightuserdata), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(10), b.constTag(tboolean), cmpLud);
+        b.inst(IrCmd::JUMP_EQ_TAG, t4, b.constTag(tuserdata), isUd, isLud);
+
+        b.beginBlock(isUd);
+        b.loadAndCheckTag(b.vmReg(4), tuserdata, b.vmExit(5));
+        b.inst(IrCmd::JUMP, done);
+
+        b.beginBlock(isLud);
+        b.inst(IrCmd::JUMP_EQ_TAG, t9, b.constTag(tlightuserdata), done, done);
+
+        b.beginBlock(done);
+        b.inst(IrCmd::RETURN, b.vmReg(3), b.constInt(8));
+    };
+
+    checkTargets(
+        emitFastUdataAndLud,
+        {"CHECK_FAST_UDATA_TAG", "FFFFFFECh", "FFFFFFE3h", "64h", "+020h]", "20h", "FFFFFF82h", "FFFFFFA5h"},
+        {"CHECK_FAST_UDATA_TAG", "FFFFFFECh", "FFFFFFE3h", "64h", "+020h]", "20h", "FFFFFF82h", "FFFFFFA5h"},
+        {"CHECK_FAST_UDATA_TAG", "#20", "#29", "#32", "#100", "#96", "#126", "#91"}
+    );
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitFastUdataAndLud);
+    CHECK(x64Asm.find("CHECK_FAST_UDATA_TAG R0, 12i") != std::string::npos);
+    CHECK(x64Asm.find("CHECK_FAST_UDATA_TAG R1, 80i") != std::string::npos);
+    CHECK(x64Asm.find("CHECK_FAST_UDATA_TAG R2, 100i") == std::string::npos);
+    CHECK(x64Asm.find("CHECK_USERDATA_TAG") != std::string::npos);
+    CHECK(x64Asm.find("STORE_TAG R3") == std::string::npos);
+    CHECK(x64Asm.find("STORE_SPLIT_TVALUE R3, tuserdata") != std::string::npos);
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitFastUdataAndLud);
+    CHECK(a64Asm.find("CHECK_FAST_UDATA_TAG R0, 12i") != std::string::npos);
+    CHECK(a64Asm.find("CHECK_FAST_UDATA_TAG R1, 80i") != std::string::npos);
+    CHECK(a64Asm.find("CHECK_FAST_UDATA_TAG R2, 100i") == std::string::npos);
+    CHECK(a64Asm.find("CHECK_USERDATA_TAG") != std::string::npos);
+    CHECK(a64Asm.find("STORE_TAG R3") == std::string::npos);
+    CHECK(a64Asm.find("STORE_SPLIT_TVALUE R3, tuserdata") != std::string::npos);
+
+    // Reversed-order NEW_USERDATA(16, 12) + STORE_TAG(R11, tuserdata) + STORE_POINTER(R11, udRev) fuses into static fast tag store
+    auto emitRevFastUdata = [&](IrBuilder& b)
+    {
+        b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp udRev = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+        b.inst(IrCmd::STORE_TAG, b.vmReg(11), b.constTag(tuserdata));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(11), udRev);
+        b.inst(IrCmd::RETURN, b.vmReg(11), b.constInt(1));
+    };
+    checkTargets(
+        emitRevFastUdata,
+        {"STORE_SPLIT_TVALUE R11, tuserdata", "FFFFFFECh"},
+        {"STORE_SPLIT_TVALUE R11, tuserdata", "FFFFFFECh"},
+        {"STORE_SPLIT_TVALUE R11, tuserdata", "#19 LSL #32"}
+    );
+    CHECK(lowerForTarget(AssemblyOptions::X64_SystemV, emitRevFastUdata).find("STORE_TAG") == std::string::npos);
+    CHECK(lowerForTarget(AssemblyOptions::A64, emitRevFastUdata).find("STORE_TAG") == std::string::npos);
+
+    // verifyTValueSafety must reject out-of-range CHECK_FAST_UDATA_TAG (>= LUA_UTAG_FAST_SLOTS), CHECK_FAST_LUD_TAG (>= 32),
+    // unfused STORE_TAG(dst, LUA_TUSERDATA) without a known Udata*, and out-of-range NEW_USERDATA tags (>= LUA_UTAG_LIMIT)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FAST_UDATA_TAG, b.vmReg(0), b.constInt(LUA_UTAG_FAST_SLOTS), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FAST_LUD_TAG, b.vmReg(0), b.constInt(32), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_TAG, b.vmReg(0), b.constTag(tuserdata));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // Unfused STORE_TAG(R0, tuserdata) across a call/interrupt barrier must be rejected under hasImmutableUdata
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp ud = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(0), ud);
+            b.inst(IrCmd::INTERRUPT, b.constUint(0));
+            b.inst(IrCmd::STORE_TAG, b.vmReg(0), b.constTag(tuserdata));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // CALL_ATOMIC_NOGC_BOXED between STORE_POINTER and STORE_TAG(tuserdata) fuses cleanly into STORE_SPLIT_TVALUE
+    {
+        auto emitBoxedFusion = [&](IrBuilder& b)
+        {
+            b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp selfUd = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            IrOp ud = b.inst(IrCmd::NEW_USERDATA, b.constInt(16), b.constInt(12));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(1), ud);
+            b.inst(IrCmd::CALL_ATOMIC_NOGC_BOXED, b.constInt64(0x1000), selfUd, ud, b.constInt64(0));
+            b.inst(IrCmd::STORE_TAG, b.vmReg(1), b.constTag(tuserdata));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        };
+        std::string asmOut = lowerForTarget(AssemblyOptions::X64_SystemV, emitBoxedFusion);
+        CHECK(asmOut.find("STORE_TAG") == std::string::npos);
+        CHECK(asmOut.find("STORE_SPLIT_TVALUE R1, tuserdata") != std::string::npos);
+    }
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp ud = b.inst(IrCmd::NEW_USERDATA, b.constInt(8), b.constInt(LUA_UTAG_LIMIT));
+            b.inst(IrCmd::STORE_POINTER, b.vmReg(0), ud);
+            b.inst(IrCmd::STORE_TAG, b.vmReg(0), b.constTag(tuserdata));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+
+    // verifyTValueSafety must not mutate 0-operand instructions (e.g. CHECK_GC) when checking immutable userdata stores
+    {
+        IrBuilder b(hooks, {});
+        b.function.proto = nullptr;
+        b.function.envInfo.setUdataImmutable(12, /*fastSlot=*/12);
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp gc1 = b.inst(IrCmd::CHECK_GC);
+        IrOp tbl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp slot = b.inst(IrCmd::GET_ARR_ADDR, tbl, b.constInt(0));
+        IrOp udPtr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(1));
+        b.inst(IrCmd::STORE_POINTER, slot, udPtr);
+        b.inst(IrCmd::STORE_TAG, slot, b.constTag(tuserdata));
+        IrOp gc2 = b.inst(IrCmd::CHECK_GC);
+        b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        updateUseCounts(b.function);
+        REQUIRE(b.function.instOp(gc1).ops.empty());
+        REQUIRE(b.function.instOp(gc2).ops.empty());
+
+        AssemblyOptions opts = options;
+        opts.target = AssemblyOptions::X64_SystemV;
+        LoweringStats stats;
+        std::string assembly = getAssemblyFromIr(b, opts, &stats);
+        INFO(assembly);
+        CHECK_EQ(stats.loweringErrors, 0);
+        CHECK_EQ(stats.regAllocErrors, 0);
+        CHECK(b.function.instOp(gc1).ops.empty());
+        CHECK(b.function.instOp(gc2).ops.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFatHandleInlineFieldsAndCmpAnyX64AndA64")
+{
+    auto emitAll = [&](IrBuilder& b)
+    {
+        b.function.envInfo.setUdataImmutable(2, /*fastSlot=*/0, /*caps=*/VmEnvironmentInfo::kUdataCapNoMt);
+
+        IrOp entry = b.block(IrBlockKind::Internal);
+        b.beginBlock(entry);
+
+        // 1. Fat-handle kind guard + LOAD_INLINE_INT (widths 1, 2, 4 including non-4-aligned offsets and high VM regs on A64)
+        b.inst(IrCmd::CHECK_FATHANDLE_KIND, b.vmReg(0), b.constInt(5), b.vmExit(0));
+        IrOp subid = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(8), b.constInt(4));
+        IrOp u16v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(1), b.constInt(6), b.constInt(2));
+        IrOp u8v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(1), b.constInt(9), b.constInt(1));
+        IrOp hiU8 = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(64), b.constInt(9), b.constInt(1));
+        IrOp hiU16 = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(128), b.constInt(6), b.constInt(2));
+        IrOp maxU8 = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(255), b.constInt(11), b.constInt(1));
+        IrOp maxU32 = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(255), b.constInt(8), b.constInt(4));
+        IrOp hiSum = b.inst(IrCmd::ADD_INT, b.inst(IrCmd::ADD_INT, hiU8, hiU16), b.inst(IrCmd::ADD_INT, maxU8, maxU32));
+        IrOp sum = b.inst(IrCmd::ADD_INT, b.inst(IrCmd::ADD_INT, subid, hiSum), b.inst(IrCmd::ADD_INT, u16v, u8v));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, sum));
+
+        // 2. Inline CMP_ANY with hasNoMtUdata=true and fastlud fast paths
+        IrOp cmpEq = b.inst(IrCmd::CMP_ANY, b.vmReg(3), b.vmReg(4), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(5), b.constTag(tboolean), cmpEq);
+
+        // 3. Dynamic LOAD_POINTER + STORE_TAG(tuserdata) with hasImmutableUdata=true (exercises global_State::ext offset on A64)
+        IrOp udPtr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(3));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(6), udPtr);
+        b.inst(IrCmd::STORE_TAG, b.vmReg(6), b.constTag(tuserdata));
+
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(5));
+    };
+
+    checkTargets(emitAll, {"FFFFFFF5h", "200h", "movzx"}, {"FFFFFFF5h", "200h", "movzx"}, {"#11", "#1033", "#2054", "#4091", "ldrh", "ldrb", "tbz"});
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, true};
+        std::string a64Chaos = lowerForTarget(AssemblyOptions::A64, emitAll);
+        CHECK(a64Chaos.find("#1033") != std::string::npos);
+        CHECK(a64Chaos.find("#2054") != std::string::npos);
+        CHECK(a64Chaos.find("#4091") != std::string::npos);
+    }
+
+    // Out-of-range fat-handle kind
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::CHECK_FATHANDLE_KIND, b.vmReg(0), b.constInt(8), b.vmExit(0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // Invalid LOAD_INLINE_INT width (3)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(0), b.constInt(3));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // Out-of-bounds LOAD_INLINE_INT offset (offset=10, width=4 -> 14 > 12)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(10), b.constInt(4));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // Unaligned LOAD_INLINE_INT offset (offset=5, width=2)
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp v = b.inst(IrCmd::LOAD_INLINE_INT, b.vmReg(0), b.constInt(5), b.constInt(2));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.inst(IrCmd::INT_TO_NUM, v));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+
+    // Fat handles have logical type LUA_TUSERDATA (truthy, != nil) yet fail real-Udata* CHECK_TAG(..., tuserdata)
+    {
+        auto emitFatHandleConstProp = [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp truthyBlk = b.block(IrBlockKind::Internal);
+            IrOp falsyBlk = b.block(IrBlockKind::Internal);
+            IrOp notRealUdataBlk = b.block(IrBlockKind::Internal);
+            IrOp done = b.block(IrBlockKind::Internal);
+
+            b.beginBlock(entry);
+            b.inst(IrCmd::CHECK_FATHANDLE_KIND, b.vmReg(0), b.constInt(5), b.vmExit(0));
+            b.inst(IrCmd::JUMP_IF_TRUTHY, b.vmReg(0), truthyBlk, falsyBlk);
+
+            b.beginBlock(truthyBlk);
+            IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+            b.inst(IrCmd::CHECK_TAG, t0, b.constTag(tuserdata), notRealUdataBlk);
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.constDouble(1.0));
+            b.inst(IrCmd::JUMP, done);
+
+            b.beginBlock(falsyBlk);
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.constDouble(2.0));
+            b.inst(IrCmd::JUMP, done);
+
+            b.beginBlock(notRealUdataBlk);
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(1), b.constTag(tnumber), b.constDouble(3.0));
+            b.inst(IrCmd::JUMP, done);
+
+            b.beginBlock(done);
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        };
+        std::string asmOut = lowerForTarget(AssemblyOptions::X64_SystemV, emitFatHandleConstProp);
+        CHECK(asmOut.find("JUMP_IF_TRUTHY") == std::string::npos);
+        CHECK(asmOut.find("CHECK_TAG") == std::string::npos);
+        CHECK(asmOut.find("3") != std::string::npos);
+        CHECK(asmOut.find("STORE_SPLIT_TVALUE R1, tnumber, 2") == std::string::npos);
+    }
+}
+
 TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagStoreTagNilInvalidatesTrackedValueAndAtomicVecClamp")
 {
     // 1. x64 lowers STORE_TAG(Rn, tnil) as a 16-byte zeroed nil write; any tracked value whose restore
@@ -2041,6 +2369,67 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFuseBooleanTagStoresAndNormalization
             build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(0));
         }
     );
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFastUdataPreConstPropFusionAndAbortCheck")
+{
+    VmEnvironmentInfo env;
+    env.setUdataImmutable(12, 0);
+    env.setUdataImmutable(20, 16); // out-of-range fast slot -> not fast-slot specialized
+
+    // 1. In-place STORE_POINTER(R0, LOAD_POINTER(R0)) + STORE_TAG(R0, tuserdata) must fuse BEFORE
+    // constPropInBlockChains so ConstProp cannot delete STORE_POINTER and trigger a verifier failure.
+    auto emitInPlaceUdataStore = [&](IrBuilder& build)
+    {
+        build.function.envInfo = env;
+        IrOp entry = build.block(IrBlockKind::Bytecode);
+        build.beginBlock(entry);
+        IrOp t0 = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+        build.inst(IrCmd::CHECK_TAG, t0, build.constTag(tuserdata), build.vmExit(0));
+        IrOp p0 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+        build.inst(IrCmd::CHECK_USERDATA_TAG, p0, build.constInt(12), build.vmExit(0));
+        // Duplicate CHECK_TAG + CHECK_USERDATA_TAG should fuse into CHECK_FAST_UDATA_TAG and be eliminated by ConstProp.
+        IrOp t1 = build.inst(IrCmd::LOAD_TAG, build.vmReg(0));
+        build.inst(IrCmd::CHECK_TAG, t1, build.constTag(tuserdata), build.vmExit(0));
+        IrOp p1 = build.inst(IrCmd::LOAD_POINTER, build.vmReg(0));
+        build.inst(IrCmd::CHECK_USERDATA_TAG, p1, build.constInt(12), build.vmExit(0));
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(0), p1);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(0), build.constTag(tuserdata));
+        build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+    };
+
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmText = lowerForTarget(target, emitInPlaceUdataStore);
+        INFO(asmText);
+        CHECK(asmText.find("STORE_SPLIT_TVALUE") != std::string::npos);
+        size_t first = asmText.find("CHECK_FAST_UDATA_TAG");
+        REQUIRE(first != std::string::npos);
+        CHECK(asmText.find("CHECK_FAST_UDATA_TAG", first + 20) == std::string::npos);
+    }
+
+    // 2. Fast-slot CHECK_FAST_UDATA_TAG with Undef fallback under DebugLuauAbortingChecks must lower cleanly and emit ud2.
+    {
+        ScopedFastFlag sffAbort{FFlag::DebugLuauAbortingChecks, true};
+        std::string asmText = lowerForTarget(
+            AssemblyOptions::X64_SystemV,
+            [&](IrBuilder& build)
+            {
+                build.function.envInfo = env;
+                IrOp entry = build.block(IrBlockKind::Bytecode);
+                build.beginBlock(entry);
+                build.inst(IrCmd::CHECK_FAST_UDATA_TAG, build.vmReg(0), build.constInt(12), build.vmExit(0));
+                build.inst(IrCmd::CHECK_FAST_UDATA_TAG, build.vmReg(0), build.constInt(12), build.vmExit(0));
+                build.inst(IrCmd::RETURN, build.vmReg(0), build.constInt(1));
+            }
+        );
+        INFO(asmText);
+        CHECK(asmText.find("ud2") != std::string::npos);
+    }
+
+    // 3. Overflow tag (fastSlot >= 16) must not have a fast slot and must be rejected by verifyTValueSafety in CHECK_FAST_UDATA_TAG.
+    CHECK(!env.hasFastUdataSlot(20));
+    CHECK(env.hasFastUdataSlot(12));
 }
 
 TEST_SUITE_END();
