@@ -39,7 +39,11 @@ static void validatetable(global_State* g, LuaTable* h)
 {
     int sizenode = 1 << h->lsizenode;
 
+#if LUA_VECTOR_DOUBLE == 1
+    LUAU_ASSERT(luai_isuntypedarray(h) || h->lastfree <= sizenode);
+#else
     LUAU_ASSERT(h->lastfree <= sizenode);
+#endif
 
     if (h->metatable)
         validateobjref(g, obj2gco(h), obj2gco(h->metatable));
@@ -428,7 +432,14 @@ static void dumpstring(FILE* f, TString* ts)
 
 static void dumptable(FILE* f, const global_State* g, LuaTable* h)
 {
-    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + h->sizearray * sizeof(TValue);
+    size_t arrbytes = h->sizearray * sizeof(TValue);
+#if LUA_VECTOR_DOUBLE == 1
+    if (luai_isdensevecarray(h))
+        arrbytes = luai_densevecarraybytes(luai_denseveccap(h));
+    else if (luai_isuntypedarray(h))
+        arrbytes = size_t(h->aboundary) * sizeof(TValue);
+#endif
+    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + arrbytes;
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);
@@ -896,7 +907,14 @@ static void enumstring(EnumContext* ctx, TString* ts)
 
 static void enumtable(EnumContext* ctx, LuaTable* h)
 {
-    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + h->sizearray * sizeof(TValue);
+    size_t arrbytes = h->sizearray * sizeof(TValue);
+#if LUA_VECTOR_DOUBLE == 1
+    if (luai_isdensevecarray(h))
+        arrbytes = luai_densevecarraybytes(luai_denseveccap(h));
+    else if (luai_isuntypedarray(h))
+        arrbytes = size_t(h->aboundary) * sizeof(TValue);
+#endif
+    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + arrbytes;
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);

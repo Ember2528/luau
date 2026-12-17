@@ -60,6 +60,8 @@
   </Type>
 
   <Type Name="LuaTable">
+    <DisplayString Condition="(marked &amp; 0x80) != 0">table (densevec cap={((int*)array)[0]})</DisplayString>
+    <DisplayString Condition="(marked &amp; 0x40) != 0">table (untyped cap={aboundary})</DisplayString>
     <DisplayString>table</DisplayString>
     <Expand>
       <Item Name="metatable" Condition="metatable">metatable</Item>
@@ -73,7 +75,16 @@
           </IndexListItems>
         </Expand>
       </Synthetic>
-      <Synthetic Name="array">
+      <Synthetic Name="densevec" Condition="(marked &amp; 0x80) != 0">
+        <DisplayString>[cap] {((int*)array)[0]} [boundary] {((int*)array)[1]}</DisplayString>
+        <Expand>
+          <ArrayItems>
+            <Size>((int*)array)[0]</Size>
+            <ValuePointer>(double(*)[4])((char*)array + 32)</ValuePointer>
+          </ArrayItems>
+        </Expand>
+      </Synthetic>
+      <Synthetic Name="array" Condition="(marked &amp; 0x80) == 0">
         <DisplayString>[size] {sizearray}</DisplayString>
         <Expand>
           <IndexListItems>
