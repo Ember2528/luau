@@ -320,7 +320,6 @@ IrValueKind getCmdValueKind(IrCmd cmd)
     case IrCmd::FLOAT_TO_VEC:
     case IrCmd::BUILD_VEC:
     case IrCmd::TAG_VECTOR:
-    case IrCmd::UNTAG_VECTOR:
         return IrValueKind::Tvalue;
     case IrCmd::TRUNCATE_UINT:
         return IrValueKind::Int;
@@ -2150,7 +2149,7 @@ bool isLocallySafeInlineVector(IrFunction& function, const IrInst& inst)
     if (inst.cmd == IrCmd::TAG_VECTOR)
         return true;
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     if (inst.cmd == IrCmd::ABS_VEC)
         return true;
 
