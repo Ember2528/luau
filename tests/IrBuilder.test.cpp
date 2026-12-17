@@ -6,6 +6,7 @@
 #include "Luau/OptimizeConstProp.h"
 #include "Luau/OptimizeDeadStore.h"
 #include "Luau/OptimizeFinalX64.h"
+#include "luaconf.h"
 #include "ScopedFlags.h"
 
 #include "doctest.h"
@@ -5125,20 +5126,31 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "TagVectorSkipErrorFix")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
-    CHECK("\n" + toString(build.function, IncludeUseInfo::Yes) == R"(
+    CHECK(
+        "\n" + toString(build.function, IncludeUseInfo::Yes) ==
+        R"(
 bb_0:                                                       ; useCount: 0
    %0 = LOAD_TVALUE R0                                       ; useCount: 1, lastUse: %0
    %1 = LOAD_TVALUE R1                                       ; useCount: 1, lastUse: %0
    %2 = MUL_VEC %0, %1                                       ; useCount: 4, lastUse: %0
    %4 = ADD_VEC %2, %2                                       ; useCount: 1, lastUse: %0
    %6 = SUB_VEC %2, %2                                       ; useCount: 1, lastUse: %0
-   %8 = UNM_VEC %6                                           ; useCount: 1, lastUse: %0
-   %9 = DIV_VEC %4, %8                                       ; useCount: 1, lastUse: %0
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(   %7 = TAG_VECTOR %6                                        ; useCount: 1, lastUse: %0
+   %8 = UNM_VEC %7                                           ; useCount: 1, lastUse: %0
+)"
+#else
+        R"(   %8 = UNM_VEC %6                                           ; useCount: 1, lastUse: %0
+)"
+#endif
+        R"(   %9 = DIV_VEC %4, %8                                       ; useCount: 1, lastUse: %0
    %10 = TAG_VECTOR %9                                       ; useCount: 1, lastUse: %0
    STORE_TVALUE R0, %10                                      ; %11
    RETURN R0, 1u                                             ; %12
 
-)");
+)"
+    );
 }
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "ForgprepInvalidation")
@@ -5532,7 +5544,8 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "RegisterLinkVectorComponentPropagation")
     createLinearBlocks(build);
 
     // Linear block at the end cannot propagate 1/2/3 constants of the replacement vector
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+    CHECK(
+        "\n" + toString(build.function, IncludeUseInfo::No) == R"(
 bb_0:
 ; successors: bb_1
 ; in regs: R0, R1
@@ -5551,7 +5564,12 @@ bb_1:
 ; out regs: R2, R3
    STORE_TVALUE R2, %2
    STORE_VECTOR R0, 1, 2, 3
-   STORE_TVALUE R3, %2
+)"
+#if LUA_NANTAG_INLINE_VEC
+                                                               R"(   STORE_TAG R0, tvector
+)"
+#endif
+                                                               R"(   STORE_TVALUE R3, %2
    %11 = LOAD_TAG R1
    CHECK_TAG %11, ttable, bb_fallback_2
    %13 = LOAD_POINTER R1
@@ -5625,7 +5643,8 @@ bb_linear_6:
    STORE_TAG R7, tnumber
    RETURN R4, 4i
 
-)");
+)"
+    );
 }
 
 TEST_SUITE_END();
@@ -8953,7 +8972,9 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferVectorLanes")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+    CHECK_EQ(
+        "\n" + toString(build.function, IncludeUseInfo::No),
+        R"(
 bb_0:
    %0 = LOAD_TVALUE R0
    %1 = TAG_VECTOR %0
@@ -8966,7 +8987,8 @@ bb_0:
    STORE_DOUBLE R2, %8
    RETURN R1, 2i
 
-)");
+)"
+    );
 }
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_dead_block_chain")

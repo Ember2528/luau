@@ -124,6 +124,92 @@ static void runNanTagScript(
 }
 
 #if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_SIZE == 4
+TEST_CASE("NaNTagPayloadRoundTrip")
+{
+    ScopedFastFlag bufferVec{FFlag::LuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVecFast{FFlag::LuauBufferVectorFastcalls, true};
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    // Pass raw f32 bits through the host API without widening a signaling NaN.
+    for (uint32_t base : {0x7fbfff80u, 0xffbfff80u, 0x7fffff80u, 0xffffff80u})
+    {
+        for (uint32_t bits = base - 1; bits != base + 128; ++bits)
+        {
+            float f;
+            memcpy(&f, &bits, sizeof(f));
+            lua_pushvector(L, f, f, f, f);
+            REQUIRE(lua_isvector(L, -1));
+            uint32_t lanes[4];
+            memcpy(lanes, lua_tovector(L, -1), sizeof(lanes));
+            CHECK(lanes[0] == bits);
+            CHECK(lanes[1] == bits);
+            CHECK(lanes[2] == bits);
+            CHECK(lanes[3] == (bits >= 0xffffff80u ? 0xffffff7fu : bits));
+            lua_pop(L, 1);
+        }
+    }
+
+    runNanTagScript(
+        L,
+        "=payload",
+        R"(
+local b = buffer.create(16)
+local saved: any
+local function capture(v: vector) saved = v end
+local function pack(w: number): vector return vector.create(1, 2, 3, w) end
+local function move(v: vector): vector return vector.create(1, 2, 3, v.x) end
+local function write(v: vector): number
+    buffer.writevectorf32x4(b, 0, v)
+    return buffer.readu32(b, 12)
+end
+local function read(): vector return buffer.readvectorf32x4(b, 0) end
+local function absolute(src: buffer): vector return vector.abs(buffer.readvectorf32x4(src, 0)) end
+local function twice(v: vector): vector return -(-v) end
+local function check(bits: number, expected: number)
+    for i = 0, 12, 4 do buffer.writeu32(b, i, bits) end
+    local v = read()
+    local values = {v}
+    capture(values[1])
+    assert(write(saved) == expected and buffer.readu32(b, 0) == bits)
+    assert(buffer.readu32(b, 4) == bits and buffer.readu32(b, 8) == bits)
+end
+for _, base in {0x7fbfff80, 0xffbfff80, 0x7fffff80, 0xffffff80} do
+    check(base-1, base-1)
+    for i = 0, 127 do
+        local bits = base+i
+        check(bits, if base == 0xffffff80 then 0xffffff7f else bits)
+        local v = read()
+        local scalar = buffer.readf32(b, 0)
+        local quiet = bit32.bor(bits, 0x00400000)
+        local expected = if quiet >= 0xffffff80 then 0xffffff7f else quiet
+        assert(write(pack(scalar)) == expected)
+        local moved = move(v)
+        local movedBits = write(moved)
+        assert(movedBits == expected or (movedBits == bits and movedBits < 0xffffff80))
+        assert(write(moved + vector.create(0, 0, 0, 0)) == expected)
+        if base == 0xffffff80 then
+            buffer.writeu32(b, 12, bits)
+            assert(write(absolute(b)) == 0x7fffff7f)
+        elseif base == 0x7fffff80 then
+            assert(write(twice(v)) == 0x7fffff7f)
+        end
+    end
+end
+for _, bits in {0, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000} do
+    check(bits, bits)
+end
+return 1
+)",
+        codegen,
+        2,
+        true,
+        codegen
+    );
+}
+#endif
+
 TEST_CASE("NaNTagInlineVector")
 {
     ScopedFastFlag bufferVec{FFlag::LuauBufferVectorLibrary, true};
@@ -439,7 +525,7 @@ end
 return 1
 )";
 
-    runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, false);
+    runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, true);
 }
 #endif
 
