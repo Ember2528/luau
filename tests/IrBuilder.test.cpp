@@ -6,6 +6,7 @@
 #include "Luau/OptimizeConstProp.h"
 #include "Luau/OptimizeDeadStore.h"
 #include "Luau/OptimizeFinalX64.h"
+#include "luaconf.h"
 #include "ScopedFlags.h"
 
 #include "doctest.h"
@@ -8230,20 +8231,30 @@ TEST_CASE_FIXTURE(IrBuilderFixture, "PackedBufferVectorLanes")
     updateUseCounts(build.function);
     constPropInBlockChains(build);
 
-    CHECK("\n" + toString(build.function, IncludeUseInfo::No) == R"(
+    CHECK_EQ(
+        "\n" + toString(build.function, IncludeUseInfo::No),
+        R"(
 bb_0:
    %0 = LOAD_TVALUE R0
    %1 = TAG_VECTOR %0
    %2 = UNTAG_VECTOR %1
    %4 = DOT_VEC %0, %2, 3i
-   %5 = DOT_VEC %1, %2, 4i
-   %6 = FLOAT_TO_NUM %4
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(   %5 = DOT_VEC %0, %2, 4i
+)"
+#else
+        R"(   %5 = DOT_VEC %1, %2, 4i
+)"
+#endif
+        R"(   %6 = FLOAT_TO_NUM %4
    STORE_DOUBLE R1, %6
    %8 = FLOAT_TO_NUM %5
    STORE_DOUBLE R2, %8
    RETURN R1, 2i
 
-)");
+)"
+    );
 }
 
 TEST_CASE_FIXTURE(IrBuilderFixture, "kill_large_dead_block_chain")

@@ -23,7 +23,7 @@ LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
 LUAU_FASTFLAG(LuauCodegenMaterializingInvalidation)
 
 #define ensureTValue16() \
-    if constexpr (LUA_EXTRA_SIZE != 1 || LUA_NANTAG) \
+    if constexpr (LUA_EXTRA_SIZE != 1) \
     return
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -316,6 +316,7 @@ TEST_SUITE_BEGIN("IrLowering");
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorReciprocal")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -378,6 +379,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorAdd")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -408,6 +410,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMinus")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -436,6 +439,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorSubMulDiv")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -472,6 +476,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorSubMulDiv2")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -504,6 +509,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMulDivMixed")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -548,6 +554,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLerp")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -586,6 +593,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorMinMax")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -619,6 +627,9 @@ bb_bytecode_1:
 }
 TEST_CASE_FIXTURE(LoweringFixture, "VectorFloorCeilAbs")
 {
+#if !LUA_NANTAG
+    ensureVectorSize3();
+#endif
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -638,7 +649,18 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %7 = LOAD_TVALUE R0, 0i, tvector
   %8 = ABS_VEC %7
-  %9 = TAG_VECTOR %8
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  STORE_TVALUE R1, %8
+  %15 = FLOOR_VEC %7
+  %16 = TAG_VECTOR %15
+  STORE_TVALUE R2, %16
+  %23 = CEIL_VEC %7
+  %24 = TAG_VECTOR %23
+  STORE_TVALUE R3, %24
+)"
+#else
+        R"(  %9 = TAG_VECTOR %8
   STORE_TVALUE R1, %9
   %16 = FLOOR_VEC %7
   %17 = TAG_VECTOR %16
@@ -646,7 +668,9 @@ bb_bytecode_1:
   %24 = CEIL_VEC %7
   %25 = TAG_VECTOR %24
   STORE_TVALUE R3, %25
-  INTERRUPT 15u
+)"
+#endif
+        R"(  INTERRUPT 15u
   RETURN R1, 3i
 )"
     );
@@ -1206,6 +1230,7 @@ bb_7:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorConstantTag")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1262,6 +1287,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorRandomProp")
 {
+    ensureVectorSize3();
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
 local function foo(a: vector)
@@ -1303,6 +1329,7 @@ bb_6:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCustomAccess")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1416,6 +1443,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCustomAccessChain")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1531,6 +1559,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCustomNamecallChain2")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
 
@@ -1577,7 +1606,12 @@ bb_4:
   %35 = MUL_FLOAT %24, %23
   %36 = SUB_FLOAT %34, %35
   STORE_VECTOR R3, %30, %33, %36
-  %41 = LOAD_POINTER R0
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  STORE_TAG R3, tvector
+)"
+#endif
+        R"(  %41 = LOAD_POINTER R0
   %42 = GET_SLOT_NODE_ADDR %41, 7u, K3 ('b')
   CHECK_SLOT_MATCH %42, K3 ('b'), bb_fallback_5
   %44 = LOAD_TVALUE %42, 0i
@@ -1609,7 +1643,9 @@ bb_6:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLoadFloatPropagation")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -1632,9 +1668,17 @@ bb_bytecode_1:
   %9 = MUL_VEC %6, %8
   %14 = EXTRACT_VEC %9, 0i
   %20 = EXTRACT_VEC %9, 1i
-  STORE_VECTOR R1, %14, %20, %14
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %43 = BUILD_VEC %14, %20, %14, 0
+  STORE_TVALUE R1, %43
+)"
+#else
+        R"(  STORE_VECTOR R1, %14, %20, %14
   STORE_TAG R1, tvector
-  INTERRUPT 11u
+)"
+#endif
+        R"(  INTERRUPT 11u
   RETURN R1, 1i
 )"
     );
@@ -1642,6 +1686,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorLibraryChain")
 {
+    ensureVectorSize3();
     ScopedFastFlag luauCodegenMultiLaneDot{FFlag::LuauCodegenMultiLaneDot, true};
 
     ensureVectorFloat();
@@ -1728,6 +1773,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorNumberMixed1")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1782,6 +1828,7 @@ bb_linear_11:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorNumberMixed2")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     assemblyOptions.includeOutlinedCode = true;
@@ -1835,6 +1882,7 @@ bb_fallback_5:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VectorReverseOps")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -1997,13 +2045,15 @@ bb_bytecode_2:
   %32 = LOAD_DOUBLE R2
   JUMP_CMP_NUM %23, %32, le, bb_bytecode_3, bb_8
 bb_8:
-  STORE_INT R3, 0i
+)"
+        R"(  STORE_INT R3, 0i
   STORE_TAG R3, tboolean
   JUMP bb_bytecode_4
 bb_bytecode_3:
   STORE_INT R3, 1i
   STORE_TAG R3, tboolean
-  JUMP bb_bytecode_4
+)"
+        R"(  JUMP bb_bytecode_4
 bb_bytecode_4:
   INTERRUPT 11u
   RETURN R3, 1i
@@ -2825,7 +2875,9 @@ bb_linear_11:
 TEST_CASE_FIXTURE(LoweringFixture, "TableNodeLoadStoreProp5")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -2875,7 +2927,47 @@ bb_linear_34:
   %261 = LOAD_DOUBLE R4
   %262 = NUM_TO_FLOAT %260
   %263 = NUM_TO_FLOAT %261
-  STORE_VECTOR R2, %262, %263, 0
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %264 = BUILD_VEC %262, %263, 0, 0
+  %267 = LOAD_TVALUE R1, 0i, tvector
+  %268 = MUL_VEC %267, %264
+  %271 = LOAD_TVALUE K5 (0.5, 0.5, 0), 0i, tvector
+  %273 = SUB_VEC %268, %271
+  %276 = FLOOR_VEC %273
+  %280 = CEIL_VEC %273
+  %284 = SUB_VEC %273, %276
+  %285 = TAG_VECTOR %284
+  STORE_TVALUE R4, %285
+  %287 = EXTRACT_VEC %276, 0i
+  %288 = FLOAT_TO_NUM %287
+  STORE_TVALUE R7, %11
+  %301 = MOD_NUM %288, %260
+  STORE_DOUBLE R5, %301
+  STORE_TAG R5, tnumber
+  %305 = EXTRACT_VEC %280, 0i
+  %306 = FLOAT_TO_NUM %305
+  STORE_DOUBLE R7, %306
+  STORE_TVALUE R8, %11
+  %319 = MOD_NUM %306, %260
+  STORE_SPLIT_TVALUE R6, tnumber, %319
+  %323 = EXTRACT_VEC %276, 1i
+  %324 = FLOAT_TO_NUM %323
+  %337 = MOD_NUM %324, %261
+  STORE_DOUBLE R8, %337
+  STORE_TVALUE R9, %11
+  %353 = MUL_NUM %337, %260
+  STORE_DOUBLE R7, %353
+  %357 = EXTRACT_VEC %280, 1i
+  %358 = FLOAT_TO_NUM %357
+  STORE_DOUBLE R9, %358
+  %371 = MOD_NUM %358, %261
+  STORE_DOUBLE R8, %371
+  %387 = MUL_NUM %371, %260
+  STORE_SPLIT_TVALUE R8, tnumber, %387
+)"
+#else
+        R"(  STORE_VECTOR R2, %262, %263, 0
   STORE_TAG R2, tvector
   %267 = LOAD_TVALUE R1, 0i, tvector
   %268 = LOAD_TVALUE R2, 0i, tvector
@@ -2913,7 +3005,9 @@ bb_linear_34:
   STORE_DOUBLE R8, %372
   %388 = MUL_NUM %372, %260
   STORE_SPLIT_TVALUE R8, tnumber, %388
-  INTERRUPT 50u
+)"
+#endif
+        R"(  INTERRUPT 50u
   RETURN R4, 5i
 )"
     );
@@ -3315,7 +3409,9 @@ bb_linear_9:
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughLocal")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3340,9 +3436,17 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-  STORE_VECTOR R2, %14, 2, 3
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  STORE_TVALUE R2, %17
+)"
+#else
+        R"(  STORE_VECTOR R2, %14, 2, 3
   STORE_TAG R2, tvector
-  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+)"
+#endif
+        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = LOAD_FLOAT R2, 0i
   %24 = FLOAT_TO_NUM %23
@@ -3367,7 +3471,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "FastcallTypeInferThroughUpvalue")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     // TODO: opportunity - bb_3 and bb_bytecode_1 have only one predecessor, so they should know that the upvalue u0 is already in r2
     CHECK_EQ(
@@ -3395,11 +3501,19 @@ bb_bytecode_0:
    ; exit sync: R5, R4, {}
   %11 = LOAD_DOUBLE R0
   %14 = NUM_TO_FLOAT %11
-  STORE_VECTOR R2, %14, 2, 3
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %17 = BUILD_VEC %14, 2, 3, 0
+  SET_UPVALUE U0, %17, tvector
+)"
+#else
+        R"(  STORE_VECTOR R2, %14, 2, 3
   STORE_TAG R2, tvector
   %20 = LOAD_TVALUE R2, 0i, tvector
   SET_UPVALUE U0, %20, tvector
-  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
+)"
+#endif
+        R"(  JUMP_IF_FALSY R1, bb_bytecode_1, bb_3
 bb_3:
   %23 = GET_UPVALUE U0
   STORE_TVALUE R3, %23
@@ -3501,7 +3615,9 @@ bb_bytecode_4:
 TEST_CASE_FIXTURE(LoweringFixture, "ArgumentTypeRefinement")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -3522,13 +3638,22 @@ bb_bytecode_0:
    ; exit sync: R5, R3, {}
   %12 = LOAD_DOUBLE R1
   %15 = NUM_TO_FLOAT %12
-  STORE_VECTOR R2, 1, %15, 3
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %25 = FLOAT_TO_NUM %15
+  %40 = ADD_NUM %25, 3
+  STORE_SPLIT_TVALUE R2, tnumber, %40
+)"
+#else
+        R"(  STORE_VECTOR R2, 1, %15, 3
   STORE_TAG R2, tvector
   %25 = FLOAT_TO_NUM %15
   %40 = ADD_NUM %25, 3
   STORE_DOUBLE R2, %40
   STORE_TAG R2, tnumber
-  INTERRUPT 14u
+)"
+#endif
+        R"(  INTERRUPT 14u
   RETURN R2, 1i
 )"
     );
@@ -3820,6 +3945,7 @@ bb_6:
 
 TEST_CASE_FIXTURE(LoweringFixture, "ImmediateTypeAnnotationHelp")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -4201,6 +4327,7 @@ end
 
 TEST_CASE_FIXTURE(LoweringFixture, "CustomUserdataPropertyAccess2")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     // This test requires runtime component to be present
@@ -4556,6 +4683,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "LibraryFieldTypesAndConstants")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -4594,6 +4722,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "LibraryFieldTypesAndConstants")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -4678,9 +4807,11 @@ bb_bytecode_1:
   implicit CHECK_SAFE_ENV exit(0)
   %7 = LOAD_DOUBLE R0
   %8 = CMP_SPLIT_TVALUE tnumber, tnumber, %7, %7, not_eq
-  STORE_INT R1, %8
+)"
+        R"(  STORE_INT R1, %8
   STORE_TAG R1, tboolean
-  INTERRUPT 5u
+)"
+        R"(  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -4707,9 +4838,11 @@ bb_bytecode_1:
   %8 = NUM_TO_UINT %7
   %10 = BITAND_UINT %8, 31i
   %11 = CMP_INT %10, 0i, not_eq
-  STORE_INT R1, %11
+)"
+        R"(  STORE_INT R1, %11
   STORE_TAG R1, tboolean
-  INTERRUPT 7u
+)"
+        R"(  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -4718,7 +4851,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "Bit32ReplaceDirect")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -4756,10 +4891,18 @@ bb_bytecode_1:
   %96 = UINT_TO_FLOAT %12
   %97 = UINT_TO_FLOAT %23
   %98 = UINT_TO_FLOAT %81
-  STORE_VECTOR R5, %96, %97, %98, tvector
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %99 = BUILD_VEC %96, %97, %98, 0
+  STORE_TVALUE R6, %99
+)"
+#else
+        R"(  STORE_VECTOR R5, %96, %97, %98, tvector
   %102 = LOAD_TVALUE R5, 0i, tvector
   STORE_TVALUE R6, %102
-  %107 = FLOAT_TO_NUM %96
+)"
+#endif
+        R"(  %107 = FLOAT_TO_NUM %96
   %113 = FLOAT_TO_NUM %97
   %122 = ADD_NUM %107, %113
   STORE_SPLIT_TVALUE R7, tnumber, %122
@@ -4865,9 +5008,11 @@ bb_bytecode_1:
   %7 = LOAD_DOUBLE R0
   %8 = NUM_TO_UINT %7
   %9 = CMP_INT %8, 0i, not_eq
-  STORE_INT R1, %9
+)"
+        R"(  STORE_INT R1, %9
   STORE_TAG R1, tboolean
-  INTERRUPT 5u
+)"
+        R"(  INTERRUPT 5u
   RETURN R1, 1i
 )"
     );
@@ -4909,7 +5054,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorShuffle1")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     // TODO: opportunity - if we introduce a separate vector shuffle instruction, this can be done in a single shuffle (+/- load and store)
     CHECK_EQ(
@@ -4930,9 +5077,17 @@ bb_bytecode_1:
   %6 = LOAD_FLOAT R0, 8i
   %12 = LOAD_FLOAT R0, 0i
   %18 = LOAD_FLOAT R0, 4i
-  STORE_VECTOR R1, %6, %12, %18
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %35 = BUILD_VEC %6, %12, %18, 0
+  STORE_TVALUE R1, %35
+)"
+#else
+        R"(  STORE_VECTOR R1, %6, %12, %18
   STORE_TAG R1, tvector
-  INTERRUPT 10u
+)"
+#endif
+        R"(  INTERRUPT 10u
   RETURN R1, 1i
 )"
     );
@@ -4941,7 +5096,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorShuffle2")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(R"(
@@ -4964,8 +5121,16 @@ bb_bytecode_1:
   %8 = LOAD_FLOAT R0, 0i
   %20 = LOAD_FLOAT R0, 8i
   %42 = LOAD_FLOAT R1, 4i
-  STORE_VECTOR R4, %20, %42, %8, tvector
-  INTERRUPT 30u
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %105 = BUILD_VEC %20, %42, %8, 0
+  STORE_TVALUE R4, %105
+)"
+#else
+        R"(  STORE_VECTOR R4, %20, %42, %8, tvector
+)"
+#endif
+        R"(  INTERRUPT 30u
   RETURN R4, 1i
 )"
     );
@@ -5048,7 +5213,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "VectorCreateXY")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -5071,9 +5238,17 @@ bb_bytecode_1:
   %7 = ADD_NUM %6, %6
   %17 = NUM_TO_FLOAT %6
   %18 = NUM_TO_FLOAT %7
-  STORE_VECTOR R1, %17, %18, 0
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %19 = BUILD_VEC %17, %18, 0, 0
+  STORE_TVALUE R1, %19
+)"
+#else
+        R"(  STORE_VECTOR R1, %17, %18, 0
   STORE_TAG R1, tvector
-  INTERRUPT 7u
+)"
+#endif
+        R"(  INTERRUPT 7u
   RETURN R1, 1i
 )"
     );
@@ -5098,9 +5273,11 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %7 = CMP_ANY R0, R1, eq
-  STORE_INT R2, %7
+)"
+        R"(  STORE_INT R2, %7
   STORE_TAG R2, tboolean
-  JUMP bb_bytecode_3
+)"
+        R"(  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -5126,9 +5303,11 @@ bb_4:
 bb_bytecode_1:
   SET_SAVEDPC 1u
   %5 = CMP_ANY R0, R1, eq
-  STORE_INT R2, %5
+)"
+        R"(  STORE_INT R2, %5
   STORE_TAG R2, tboolean
-  JUMP bb_bytecode_3
+)"
+        R"(  JUMP bb_bytecode_3
 bb_bytecode_3:
   INTERRUPT 4u
   RETURN R2, 1i
@@ -8032,7 +8211,9 @@ bb_bytecode_1:
 TEST_CASE_FIXTURE(LoweringFixture, "LibmIsPure")
 {
     ensureVectorFloat();
+#if !LUA_NANTAG
     ensureVectorSize3();
+#endif
 
     CHECK_EQ(
         "\n" + getCodegenAssembly(
@@ -8073,9 +8254,17 @@ bb_bytecode_1:
   %181 = NUM_TO_FLOAT %57
   %182 = NUM_TO_FLOAT %112
   %183 = NUM_TO_FLOAT %167
-  STORE_VECTOR R2, %181, %182, %183
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %184 = BUILD_VEC %181, %182, %183, 0
+  STORE_TVALUE R2, %184
+)"
+#else
+        R"(  STORE_VECTOR R2, %181, %182, %183
   STORE_TAG R2, tvector
-  INTERRUPT 52u
+)"
+#endif
+        R"(  INTERRUPT 52u
   RETURN R2, 1i
 )"
     );
@@ -8123,9 +8312,17 @@ bb_bytecode_1:
   %104 = NUM_TO_FLOAT %30
   %105 = NUM_TO_FLOAT %60
   %106 = NUM_TO_FLOAT %90
-  STORE_VECTOR R1, %104, %105, %106
+)"
+#if LUA_NANTAG_INLINE_VEC
+        R"(  %107 = BUILD_VEC %104, %105, %106, 0
+  STORE_TVALUE R1, %107
+)"
+#else
+        R"(  STORE_VECTOR R1, %104, %105, %106
   STORE_TAG R1, tvector
-  INTERRUPT 37u
+)"
+#endif
+        R"(  INTERRUPT 37u
   RETURN R1, 1i
 )"
     );
@@ -8133,6 +8330,7 @@ bb_bytecode_1:
 
 TEST_CASE_FIXTURE(LoweringFixture, "VecOpReuse2")
 {
+    ensureVectorSize3();
     ensureVectorFloat();
 
     CHECK_EQ(
@@ -8900,6 +9098,88 @@ bb_bytecode_1:
   RETURN R2, 1i
 )"
     );
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+TEST_CASE_FIXTURE(LoweringFixture, "NaNTagBuildVecFusionAndTagVector")
+{
+    // 2/3-arg vector.create emits BUILD_VEC with constant safe w = 0 (no STORE_TAG, no TAG_VECTOR),
+    // feeding vector ops directly in registers so DSE kills the temporary store
+    std::string asm3 = getCodegenAssembly(
+        "local v = vector.create(1, 2, 3)\n"
+        "local function run(n: number) local x = v; for i = 1, n do x = vector.create(x.y, x.z, x.x) + v end return x.x + x.y + x.z end\n"
+    );
+    CHECK(countVectorOperations(asm3, "BUILD_VEC", ", 0") > 0);
+    CHECK(countVectorOperations(asm3, "STORE_TVALUE", "") == 3);
+    CHECK(countVectorOperations(asm3, "STORE_TAG", "tvector") == 0);
+
+    std::string asm2 = getCodegenAssembly("local function make2(a: number, b: number) return vector.create(a, b) end\n");
+    CHECK(countVectorOperations(asm2, "BUILD_VEC", ", 0, 0") > 0);
+    CHECK(countVectorOperations(asm2, "STORE_TAG", "tvector") == 0);
+    CHECK(countVectorOperations(asm2, "TAG_VECTOR", "") == 0);
+
+#if LUA_VECTOR_SIZE == 4
+    std::string asmCreate4 = getCodegenAssembly("local function run(w: number) return vector.create(1, 2, 3, w) end\n");
+    CHECK(asmCreate4.find("BUILD_VEC") != std::string::npos);
+    CHECK(asmCreate4.find("TAG_VECTOR") != std::string::npos);
+#endif
+
+    // Untrusted vector inputs retain TAG_VECTOR across ADD_VEC, SELECT_VEC, and -vector.abs
+    std::string asmParam = getCodegenAssembly("local v = vector.create(1, 2, 3)\nlocal function run(a: vector) return a + v end\n");
+    CHECK(asmParam.find("TAG_VECTOR") != std::string::npos);
+
+    std::string asmLerp = getCodegenAssembly("local function run(a: vector, b: vector) return vector.lerp(a, b, 0.5) end\n");
+    CHECK(asmLerp.find("SELECT_VEC") != std::string::npos);
+    CHECK(asmLerp.find("TAG_VECTOR") != std::string::npos);
+
+    std::string asmNegAbs = getCodegenAssembly("local function run(a: vector) return -vector.abs(a) end\n");
+    CHECK(asmNegAbs.find("TAG_VECTOR") != std::string::npos);
+
+    // vector.abs clears the sign bit in hardware, so TAG_VECTOR is elided
+    std::string asmAbs = getCodegenAssembly("local function run(a: vector) return vector.abs(a) end\n");
+    CHECK(asmAbs.find("TAG_VECTOR") == std::string::npos);
+}
+#endif
+
+#if LUA_NANTAG
+TEST_CASE_FIXTURE(LoweringFixture, "NaNTagA64LazySpillPreservesLiveCallArg")
+{
+    const char* source = R"(
+local function f()
+    local keep = {}
+    local t = {}
+    return #t, t, keep
+end
+
+return f()
+)";
+    lua_CompileOptions copts = {};
+    copts.optimizationLevel = 2;
+    size_t bytecodeSize = 0;
+    char* bytecode = luau_compile(source, strlen(source), &copts, &bytecodeSize);
+    std::unique_ptr<lua_State, void (*)(lua_State*)> globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+    REQUIRE(luau_load(L, "name", bytecode, bytecodeSize, 0) == 0);
+    free(bytecode);
+
+    Luau::CodeGen::AssemblyOptions opts;
+    opts.target = Luau::CodeGen::AssemblyOptions::A64;
+    opts.includeAssembly = true;
+    opts.includeIr = true;
+    std::string asmA64 = Luau::CodeGen::getAssembly(L, -1, opts, nullptr);
+    INFO(asmA64);
+
+    size_t lenPos = asmA64.find("TABLE_LEN");
+    REQUIRE(lenPos != std::string::npos);
+    size_t blrPos = asmA64.find("blr", lenPos);
+    REQUIRE(blrPos != std::string::npos);
+
+    std::string lenRegion = asmA64.substr(lenPos, blrPos - lenPos);
+    // Lazy spill nil-tag materialization must not clobber the live table argument in x0 before luaH_getn
+    CHECK(lenRegion.find("movn") != std::string::npos);
+    CHECK(lenRegion.find("movn        x0,") == std::string::npos);
+    CHECK(lenRegion.find("movn x0,") == std::string::npos);
 }
 #endif
 

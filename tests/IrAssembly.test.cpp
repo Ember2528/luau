@@ -9,12 +9,13 @@
 #include "ScopedFlags.h"
 
 #include <regex>
+#include <string.h>
 
 using namespace Luau::CodeGen;
 
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
 
-#if LUA_EXTRA_SIZE == 1 && !LUA_NANTAG
+#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
 static void stripLinesContaining(std::string& text, const char* needle)
 {
     size_t pos = 0;
@@ -99,7 +100,7 @@ public:
         options.includeRegFlowInfo = IncludeRegFlowInfo::No;
     }
 
-#if LUA_EXTRA_SIZE == 1 && !LUA_NANTAG
+#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
     std::string lower()
     {
         std::string text = getAssemblyFromIr(build, options);
@@ -107,6 +108,33 @@ public:
         normalizeStateOffsets(text);
 
         return text;
+    }
+#endif
+
+#if LUA_NANTAG
+    template<typename EmitIr>
+    std::string lowerForTarget(AssemblyOptions::Target target, EmitIr&& emitIr, bool expectError = false)
+    {
+        IrBuilder b(hooks, {});
+        b.function.proto = nullptr;
+        emitIr(b);
+        updateUseCounts(b.function);
+
+        AssemblyOptions opts = options;
+        opts.target = target;
+        LoweringStats stats;
+        std::string assembly = getAssemblyFromIr(b, opts, &stats);
+        INFO(assembly);
+        if (expectError)
+        {
+            CHECK_GT(stats.loweringErrors, 0);
+        }
+        else
+        {
+            CHECK_EQ(stats.loweringErrors, 0);
+            CHECK_EQ(stats.regAllocErrors, 0);
+        }
+        return assembly;
     }
 #endif
 
@@ -128,7 +156,7 @@ public:
 
 TEST_SUITE_BEGIN("IrAssembly");
 
-#if LUA_EXTRA_SIZE == 1 && !LUA_NANTAG
+#if !LUA_NANTAG && LUA_EXTRA_SIZE == 1
 TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmReg")
 {
     IrOp entry = build.block(IrBlockKind::Internal);
@@ -1094,6 +1122,204 @@ bb_0:
 }
 #endif
 
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatLoweringX64AndA64")
+{
+    auto emitVec = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        b.loadAndCheckTag(b.vmReg(0), tvector, b.vmExit(0));
+        b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+        IrOp sum = b.inst(IrCmd::TAG_VECTOR, b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0)), b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1))));
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), sum);
+        IrOp f0 = b.inst(IrCmd::NUM_TO_FLOAT, b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3)));
+        IrOp f1 = b.inst(IrCmd::NUM_TO_FLOAT, b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(4)));
+        IrOp f2 = b.inst(IrCmd::NUM_TO_FLOAT, b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(5)));
+        b.inst(IrCmd::STORE_TVALUE, b.vmReg(6), b.inst(IrCmd::TAG_VECTOR, b.inst(IrCmd::BUILD_VEC, f0, f1, f2, f0)));
+        b.inst(IrCmd::STORE_VECTOR, b.vmReg(7), f0, f1, f2, b.constTag(tvector));
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(6));
+    };
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitVec);
+    CHECK(x64Asm.find("FFFFFF80h") != std::string::npos);
+    CHECK(x64Asm.find("vpshufps") != std::string::npos);
+    CHECK(x64Asm.find("vpminud") != std::string::npos);
+
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitVec);
+    CHECK(a64Asm.find("cmn") != std::string::npos);
+    CHECK(a64Asm.find("zip1") != std::string::npos);
+    CHECK(a64Asm.find("umin") != std::string::npos);
+}
+#endif
+
+#if LUA_NANTAG
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
+{
+    auto expectReject = [&](auto&& emitIr)
+    {
+        for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+            lowerForTarget(target, emitIr, true);
+    };
+
+#if LUA_NANTAG_INLINE_VEC
+    // Untagged ADD_VEC store
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(2),
+                b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0)), b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1)))
+            );
+            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+        }
+    );
+    // Untagged colliding quiet-NaN float payload via BUILD_VEC and STORE_VECTOR
+    float badFloat = 0.0f;
+    uint32_t badBits = 0xffffffc5u;
+    memcpy(&badFloat, &badBits, sizeof(badFloat));
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(0),
+                b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(double(badFloat)))
+            );
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(
+                IrCmd::SET_UPVALUE,
+                b.vmUpvalue(0),
+                b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0)), b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1)))
+            );
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            IrOp buf = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), b.inst(IrCmd::BUFFER_READVECTOR, buf, b.constInt(0), b.constTag(tbuffer), b.constInt(4)));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    // Inline vector tag cannot be written independently via STORE_SPLIT_TVALUE tvector
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(0), b.constTag(tvector), b.constDouble(0.0));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
+    // Call and iterator clobbers must invalidate safe inline-vector state in caller tail slots
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(1),
+                b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+            );
+            b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+            IrOp rhs = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1)), rhs));
+            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp body = b.block(IrBlockKind::Internal);
+            IrOp exit = b.block(IrBlockKind::Internal);
+            b.beginBlock(entry);
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(4),
+                b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+            );
+            b.inst(IrCmd::FORGLOOP, b.vmReg(0), b.constInt(1), body, exit);
+            b.beginBlock(body);
+            IrOp rhs = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(5), b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(4)), rhs));
+            b.inst(IrCmd::JUMP, exit);
+            b.beginBlock(exit);
+            b.inst(IrCmd::RETURN, b.vmReg(5), b.constInt(1));
+        }
+    );
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                b.inst(
+                    IrCmd::STORE_TVALUE,
+                    b.vmReg(1),
+                    b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+                );
+                b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+                b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        INFO(asmOut);
+        CHECK(asmOut.find("CHECK_TAG") != std::string::npos);
+    }
+    // Safe producers (ABS_VEC, BUFFER_READVECTOR(3), BUILD_VEC w=0) pass without TAG_VECTOR
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                IrOp tv0 = b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0));
+                b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), b.inst(IrCmd::ABS_VEC, tv0));
+                IrOp buf = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+                b.inst(IrCmd::STORE_TVALUE, b.vmReg(3), b.inst(IrCmd::BUFFER_READVECTOR, buf, b.constInt(0), b.constTag(tbuffer), b.constInt(3)));
+                b.inst(
+                    IrCmd::STORE_TVALUE,
+                    b.vmReg(4),
+                    b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+                );
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(4));
+            }
+        );
+    }
+#else
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(1), b.inst(IrCmd::TAG_VECTOR, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(0))));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(IrCmd::STORE_VECTOR, b.vmReg(1), b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constTag(tvector));
+            b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+        }
+    );
+#endif
+}
 #endif
 
 TEST_SUITE_END();

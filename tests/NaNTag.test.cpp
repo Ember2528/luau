@@ -439,7 +439,7 @@ end
 return 1
 )";
 
-    runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, false);
+    runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, true);
 }
 #endif
 #endif
