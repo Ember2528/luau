@@ -13,7 +13,9 @@
 
 using namespace Luau::CodeGen;
 
+LUAU_FASTFLAG(DebugCodegenChaosA64)
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
+LUAU_FASTFLAG(LuauCodegenExitSyncExpectedTag)
 
 static void stripLinesContaining(std::string& text, const char* needle)
 {
@@ -1364,6 +1366,126 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
         }
     );
 #endif
+}
+
+TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagClosureSplitX64AndA64")
+{
+    auto emitClosureChecks = [&](IrBuilder& b)
+    {
+        IrOp entry = b.block(IrBlockKind::Internal);
+        IrOp checkProto = b.block(IrBlockKind::Internal);
+        IrOp isFunc = b.block(IrBlockKind::Internal);
+        IrOp fallback = b.block(IrBlockKind::Internal);
+
+        b.beginBlock(entry);
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        b.inst(IrCmd::CHECK_TAG, t0, b.constTag(tfunction), b.vmExit(0));
+        IrOp cmpFn = b.inst(IrCmd::CMP_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmpFn);
+        b.inst(IrCmd::JUMP_EQ_LCLOSURE, b.vmReg(0), checkProto, fallback);
+
+        b.beginBlock(checkProto);
+        IrOp ccl = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        b.inst(IrCmd::JUMP_CMP_PROTOID, ccl, b.constUint(42), isFunc, fallback);
+
+        b.beginBlock(isFunc);
+        b.inst(IrCmd::JUMP_EQ_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), fallback, fallback);
+
+        b.beginBlock(fallback);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+
+#if LUA_VECTOR_DOUBLE == 0
+    const char* lclosureHex = "FFFFFFC7h";
+    const char* a64LclosureNeg = "#57";
+    const char* a64CclosureNeg = "#41";
+#else
+    const char* lclosureHex = "FFFFFFC6h";
+    const char* a64LclosureNeg = "#58";
+    const char* a64CclosureNeg = "#42";
+#endif
+
+    std::string x64Asm = lowerForTarget(AssemblyOptions::X64_SystemV, emitClosureChecks);
+    CHECK(x64Asm.find(lclosureHex) != std::string::npos);
+    CHECK(x64Asm.find("FFFFFFEFh") != std::string::npos);
+    size_t protoPos = x64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(protoPos != std::string::npos);
+    size_t nextBlockPos = x64Asm.find("bb_2:", protoPos);
+    REQUIRE(nextBlockPos != std::string::npos);
+    CHECK(x64Asm.substr(protoPos, nextBlockPos - protoPos).find("byte ptr") == std::string::npos);
+
+    std::string a64Asm = lowerForTarget(AssemblyOptions::A64, emitClosureChecks);
+    CHECK(a64Asm.find(a64LclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find(a64CclosureNeg) != std::string::npos);
+    CHECK(a64Asm.find("orr") != std::string::npos);
+    size_t a64ProtoPos = a64Asm.find("JUMP_CMP_PROTOID");
+    REQUIRE(a64ProtoPos != std::string::npos);
+    size_t a64NextBlockPos = a64Asm.find("bb_2:", a64ProtoPos);
+    REQUIRE(a64NextBlockPos != std::string::npos);
+    CHECK(a64Asm.substr(a64ProtoPos, a64NextBlockPos - a64ProtoPos).find("ldrb") == std::string::npos);
+
+    // Spilled partial stores in ExitSync must not emit STORE_TAG LUA_TFUNCTION (would overwrite CClosure tag as LClosure)
+    ScopedFastFlag exitSyncExpectedTag{FFlag::LuauCodegenExitSyncExpectedTag, true};
+    bool prevOutlined = options.includeOutlinedCode;
+    options.includeOutlinedCode = true;
+    auto emitExitSyncFuncTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        b.inst(IrCmd::CHECK_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(1)), b.constTag(tfunction), b.vmExit(0));
+        b.inst(IrCmd::CHECK_TAG, b.inst(IrCmd::LOAD_TAG, b.vmReg(3)), b.constTag(tnumber), b.vmExit(0));
+        IrOp ptr = b.inst(IrCmd::LOAD_POINTER, b.vmReg(2));
+        IrOp val = b.inst(IrCmd::ADD_NUM, b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(3)), b.constDouble(1.0));
+        b.inst(IrCmd::STORE_POINTER, b.vmReg(1), ptr);
+        b.inst(IrCmd::STORE_DOUBLE, b.vmReg(3), val);
+        b.inst(IrCmd::CHECK_SAFE_ENV, b.vmExit(1));
+        b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+    };
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(target, emitExitSyncFuncTag);
+        INFO(asmOut);
+        CHECK(asmOut.find("STORE_TAG R1, tfunction") == std::string::npos);
+        CHECK(asmOut.find("STORE_TAG R3, tnumber") != std::string::npos);
+    }
+    options.includeOutlinedCode = prevOutlined;
+
+    auto emitNonConstCmpTag = [&](IrBuilder& b)
+    {
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp t0 = b.inst(IrCmd::LOAD_TAG, b.vmReg(0));
+        IrOp t1 = b.inst(IrCmd::LOAD_TAG, b.vmReg(1));
+        IrOp cmp = b.inst(IrCmd::CMP_TAG, t0, t1, b.cond(IrCondition::Equal));
+        b.inst(IrCmd::STORE_SPLIT_TVALUE, b.vmReg(2), b.constTag(tboolean), cmp);
+        b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+    };
+    auto checkA64NonConstCmpTag = [&](bool limitRegsEnabled, bool chaosA64Enabled)
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, limitRegsEnabled};
+        ScopedFastFlag chaosA64{FFlag::DebugCodegenChaosA64, chaosA64Enabled};
+        std::string asmOut = lowerForTarget(AssemblyOptions::A64, emitNonConstCmpTag);
+        INFO(asmOut);
+        size_t cmpPos = asmOut.find("CMP_TAG");
+        REQUIRE(cmpPos != std::string::npos);
+        size_t storePos = asmOut.find("STORE_SPLIT_TVALUE", cmpPos);
+        REQUIRE(storePos != std::string::npos);
+        std::string cmpSection = asmOut.substr(cmpPos, storePos - cmpPos);
+
+        size_t beqPos = cmpSection.find("b.eq");
+        size_t firstUbfx = cmpSection.find("ubfx");
+        REQUIRE(beqPos != std::string::npos);
+        REQUIRE(firstUbfx != std::string::npos);
+        size_t secondUbfx = cmpSection.find("ubfx", firstUbfx + 4);
+        REQUIRE(secondUbfx != std::string::npos);
+        size_t csetPos = cmpSection.find("cset");
+        REQUIRE(csetPos != std::string::npos);
+
+        CHECK(beqPos < firstUbfx);
+        CHECK(secondUbfx < csetPos);
+        CHECK(cmpSection.find("cset", csetPos + 4) == std::string::npos);
+    };
+    checkA64NonConstCmpTag(false, false);
+    checkA64NonConstCmpTag(true, false);
+    checkA64NonConstCmpTag(false, true);
 }
 
 TEST_SUITE_END();
