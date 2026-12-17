@@ -165,7 +165,7 @@ inline void setLuauReg(AssemblyBuilderX64& build, RegisterX64 tmp, int ri, Opera
     build.vmovups(luauReg(ri), tmp);
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 // Sets Below iff src represents LUA_TVECTOR (raw w bits < LUA_NANTAG_BASE).
 inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 {
@@ -175,7 +175,7 @@ inline void emitTestVectorTagX64(AssemblyBuilderX64& build, OperandX64 src)
 
 inline void jumpIfTagIs(AssemblyBuilderX64& build, int ri, lua_Type tag, Label& label)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     if (tag == LUA_TVECTOR)
     {
         emitTestVectorTagX64(build, luauRegTag(ri));
@@ -189,7 +189,7 @@ inline void jumpIfTagIs(AssemblyBuilderX64& build, int ri, lua_Type tag, Label& 
 
 inline void jumpIfTagIsNot(AssemblyBuilderX64& build, int ri, lua_Type tag, Label& label)
 {
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     if (tag == LUA_TVECTOR)
     {
         emitTestVectorTagX64(build, luauRegTag(ri));
@@ -224,9 +224,8 @@ inline void jumpIfTruthy(AssemblyBuilderX64& build, int ri, Label& target, Label
 // Decodes an encoded NaN-tag word in dst in-place to a 0..15 base lua_Type value, clobbering tmp.
 inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, RegisterX64 tmp)
 {
-#if LUA_NANTAG
     CODEGEN_ASSERT(dst.size == SizeX64::dword && tmp.size == SizeX64::dword && dst != tmp);
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     build.mov(tmp, dst);
     build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
     build.cmp(tmp, int32_t(LUA_NANTAG_BASE));
@@ -235,11 +234,6 @@ inline void emitDecodeTagX64(AssemblyBuilderX64& build, RegisterX64 dst, Registe
 #else
     (void)tmp;
     build.and_(dst, int32_t(LUA_NANTAG_DECODE_MASK));
-#endif
-#else
-    (void)build;
-    (void)dst;
-    (void)tmp;
 #endif
 }
 
