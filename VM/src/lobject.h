@@ -74,6 +74,11 @@ typedef union
 #define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
 #define LUA_NANTAG_LCLOSURE (LUA_NANTAG_GC_BASE | uint32_t(LUA_TFUNCTION))
 #define LUA_NANTAG_CCLOSURE (LUA_NANTAG_LCLOSURE | LUA_NANTAG_SUB_BIT)
+#define LUA_NANTAG_OBJECT (LUA_NANTAG_GC_BASE | uint32_t(LUA_TOBJECT))
+#define LUA_NANTAG_FAST_OBJECT_BASE 0xfffffff8u
+#define LUA_NANTAG_FAST_OBJECT_COUNT 8u
+// Reserved non-GC subtype slot (never assigned to any valid TValue) stored in LuauClass::fasttag for overflow classes.
+#define LUA_NANTAG_INVALID_FAST_OBJECT 0xffffff9fu
 
 #if LUA_VECTOR_DOUBLE == 0
 static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
@@ -93,9 +98,9 @@ constexpr uint32_t luai_encodenantag(int tag)
 constexpr int luai_decodenantag(uint32_t bits)
 {
 #if LUA_VECTOR_DOUBLE == 0
-    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : int(bits & LUA_NANTAG_DECODE_MASK);
+    return bits < LUA_NANTAG_BASE ? int(LUA_TVECTOR) : (bits >= LUA_NANTAG_FAST_OBJECT_BASE ? int(LUA_TOBJECT) : int(bits & LUA_NANTAG_DECODE_MASK));
 #else
-    return int(bits & LUA_NANTAG_DECODE_MASK);
+    return bits >= LUA_NANTAG_FAST_OBJECT_BASE ? int(LUA_TOBJECT) : int(bits & LUA_NANTAG_DECODE_MASK);
 #endif
 }
 
@@ -103,9 +108,9 @@ constexpr int luai_decodenantag(uint32_t bits)
 constexpr bool luai_hasuniquenantag(int tag)
 {
 #if LUA_VECTOR_DOUBLE == 0
-    return tag != LUA_TBOOLEAN && tag != LUA_TVECTOR && tag != LUA_TFUNCTION;
+    return tag != LUA_TBOOLEAN && tag != LUA_TVECTOR && tag != LUA_TFUNCTION && tag != LUA_TOBJECT;
 #else
-    return tag != LUA_TBOOLEAN && tag != LUA_TFUNCTION;
+    return tag != LUA_TBOOLEAN && tag != LUA_TFUNCTION && tag != LUA_TOBJECT;
 #endif
 }
 
@@ -139,6 +144,8 @@ struct NaNTag
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_FALSE;
         if (tag == LUA_TFUNCTION)
             return (bits & ~LUA_NANTAG_SUB_BIT) == LUA_NANTAG_LCLOSURE;
+        if (tag == LUA_TOBJECT)
+            return bits == LUA_NANTAG_OBJECT || bits >= LUA_NANTAG_FAST_OBJECT_BASE;
         return bits == luai_encodenantag(tag);
     }
 
@@ -256,6 +263,9 @@ inline const float* luai_vectorptr(const TValue* o);
 #define objectvalue(o) check_exp(ttisobject(o), &(o)->value.gc->lobject)
 
 #define l_isfalse(o) (uint32_t((o)->tt.bits - LUA_NANTAG_BASE) <= 1u)
+
+#define ttisfastobject(o) ((o)->tt.bits >= LUA_NANTAG_FAST_OBJECT_BASE)
+#define fastobjectslot(o) check_exp(ttisfastobject(o), int((o)->tt.bits & (LUA_NANTAG_FAST_OBJECT_COUNT - 1u)))
 
 #define lightuserdatatag(o) check_exp(ttislightuserdata(o), (o)->extra)
 
@@ -412,11 +422,15 @@ inline uint32_t luai_closurenantag(const Closure* cl);
     }
 
 
+struct LuauObject;
+inline uint32_t luai_objectnantag(const LuauObject* o);
+
 #define setobjectvalue(L, obj, x) \
     { \
         TValue* i_o = (obj); \
-        i_o->value.gc = cast_to(GCObject*, (x)); \
-        i_o->tt = LUA_TOBJECT; \
+        LuauObject* i_obj = (x); \
+        i_o->value.gc = cast_to(GCObject*, i_obj); \
+        i_o->tt.bits = luai_objectnantag(i_obj); \
         checkliveness(L->global, i_o); \
     }
 
@@ -897,6 +911,11 @@ typedef struct LuauClass
     // We cannot determine this statically, so we track it here to error at runtime if the invariant is violated.
     // The default constructor errors if this is true, which works because the default constructor is overridden if a class defines an __init method.
     bool hasuserinitinchain;
+
+    // Monotonic fast NaNTag class slot (0..LUA_OBJECT_FAST_SLOTS-1), or -1 if using generic LUA_NANTAG_OBJECT.
+    // Along with fasttag, fits in existing struct tail padding (zero size increase on 64-bit).
+    int8_t fastslot;
+    uint32_t fasttag;
 } LuauClass;
 
 typedef struct LuauObject
@@ -916,6 +935,12 @@ typedef struct LuauObject
     // come first, then privates.
     TValue* members;
 } LuauObject;
+
+inline uint32_t luai_objectnantag(const LuauObject* o)
+{
+    int8_t slot = o->lclass->fastslot;
+    return slot >= 0 ? (LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot)) : LUA_NANTAG_OBJECT;
+}
 
 /*
 ** `module' operation for hashing (size is always a power of 2)

@@ -40,8 +40,22 @@ LuauClass* luaR_newblankclass(lua_State* L, TString* name, bool isopen)
     classobject->numberofprivatestaticmembers = 0u;
     classobject->isopen = isopen;
     classobject->hasuserinitinchain = false;
+    classobject->fastslot = -1;
+    classobject->fasttag = LUA_NANTAG_INVALID_FAST_OBJECT;
 
     return classobject;
+}
+
+static void luaR_assignfastclassslot(lua_State* L, LuauClass* classobject)
+{
+    LuauExtState* ext = classobject->id != 0 ? luaE_ensureextstate(L) : NULL;
+    if (ext && ext->nextfastclassslot < LUA_OBJECT_FAST_SLOTS)
+    {
+        uint8_t slot = ext->nextfastclassslot++;
+        classobject->fastslot = int8_t(slot);
+        classobject->fasttag = LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot);
+        ext->fastclasses[slot] = classobject;
+    }
 }
 
 /*
@@ -123,6 +137,7 @@ LuauClass* luaR_newclass(
     classobject->privatestaticmembers = classobject->staticmembers + (numberofstaticmembers - static_cast<uint32_t>(numberofprivatemethods));
 
     luaR_setupconstructor(L, classobject, envt);
+    luaR_assignfastclassslot(L, classobject);
 
     return classobject;
 }
@@ -323,6 +338,7 @@ LuauClass* luaR_inheritclass(lua_State* L, const LuauClass* child, LuauClass* pa
         newClass->instancemetatable = luaH_clone(L, parent->instancemetatable);
 
     luaR_setupconstructor(L, newClass, getcurrenv(L));
+    luaR_assignfastclassslot(L, newClass);
 
     return newClass;
 }
@@ -616,6 +632,10 @@ bool luaR_issubclass(const LuauClass* child, const LuauClass* ancestor)
 
 void luaR_freeclass(lua_State* L, LuauClass* classobject, lua_Page* page)
 {
+    if (unsigned(classobject->fastslot) < LUA_OBJECT_FAST_SLOTS && L->global->ext &&
+        L->global->ext->fastclasses[classobject->fastslot] == classobject)
+        L->global->ext->fastclasses[classobject->fastslot] = NULL;
+
     if (classobject->staticmembers)
     {
         luaM_freearray(

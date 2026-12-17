@@ -1101,6 +1101,19 @@ static size_t atomic(lua_State* L)
     // close orphaned live upvalues of dead threads and clear dead upvalues
     work += clearupvals(L);
 
+    // Clear weak fast-class registry entries before flipping currentwhite so GCSsweep never exposes dead classes.
+    if (g->ext)
+    {
+        for (int i = 0; i < LUA_OBJECT_FAST_SLOTS; i++)
+        {
+            if (LuauClass* cls = g->ext->fastclasses[i])
+            {
+                if (iswhite(obj2gco(cls)))
+                    g->ext->fastclasses[i] = NULL;
+            }
+        }
+    }
+
 #ifdef LUAI_GCMETRICS
     g->gcmetrics.currcycle.atomictimeupval += recordGcDeltaTime(currts);
 #endif

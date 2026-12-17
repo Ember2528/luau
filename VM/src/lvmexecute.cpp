@@ -1529,6 +1529,16 @@ reentry:
                     VM_ASSERT_PC(pc);
                     VM_NEXT();
                 }
+                else if (LUAU_UNLIKELY(ttisobject(ra) && ttisobject(rb)))
+                {
+                    // Distinct fast class-slot object tags may still share an inherited __eq metamethod
+                    int res;
+                    VM_PROTECT(res = luaV_equalval(L, ra, rb));
+
+                    pc += (res == 1) ? LUAU_INSN_D(insn) : 1;
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
                 else
                 {
                     pc += 1;
@@ -1646,6 +1656,16 @@ reentry:
 
                     // slow-path: tables with metatables and userdata values
                     // note that we don't have a fast path for userdata values without metatables, since that's very rare
+                    int res;
+                    VM_PROTECT(res = luaV_equalval(L, ra, rb));
+
+                    pc += (res == 0) ? LUAU_INSN_D(insn) : 1;
+                    VM_ASSERT_PC(pc);
+                    VM_NEXT();
+                }
+                else if (LUAU_UNLIKELY(ttisobject(ra) && ttisobject(rb)))
+                {
+                    // Distinct fast class-slot object tags may still share an inherited __eq metamethod
                     int res;
                     VM_PROTECT(res = luaV_equalval(L, ra, rb));
 
