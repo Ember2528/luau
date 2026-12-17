@@ -7,6 +7,7 @@
 #include "ltable.h"
 #include "lfunc.h"
 #include "lstring.h"
+#include "lvecsimd.h"
 #include "lgc.h"
 #include "lmem.h"
 #include "ldebug.h"
@@ -1815,7 +1816,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb[0] + vc[0], vb[1] + vc[1], vb[2] + vc[2], vb[3] + vc[3]);
+                    luai_vecadd(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -1861,7 +1862,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb[0] - vc[0], vb[1] - vc[1], vb[2] - vc[2], vb[3] - vc[3]);
+                    luai_vecsub(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -1907,21 +1908,21 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rc));
-                    setvvalue(L, ra, vb[0] * vc, vb[1] * vc, vb[2] * vc, vb[3] * vc);
+                    luai_vecmuls(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else if (ttisvector(rb) && ttisvector(rc))
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb[0] * vc[0], vb[1] * vc[1], vb[2] * vc[2], vb[3] * vc[3]);
+                    luai_vecmul(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else if (ttisnumber(rb) && ttisvector(rc))
                 {
                     LUA_VECTOR_TYPE vb = cast_to(LUA_VECTOR_TYPE, nvalue(rb));
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb * vc[0], vb * vc[1], vb * vc[2], vb * vc[3]);
+                    luai_vecsmul(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -1968,21 +1969,21 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rc));
-                    setvvalue(L, ra, vb[0] / vc, vb[1] / vc, vb[2] / vc, vb[3] / vc);
+                    luai_vecdivs(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else if (ttisvector(rb) && ttisvector(rc))
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb[0] / vc[0], vb[1] / vc[1], vb[2] / vc[2], vb[3] / vc[3]);
+                    luai_vecdiv(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else if (ttisnumber(rb) && ttisvector(rc))
                 {
                     LUA_VECTOR_TYPE vb = cast_to(LUA_VECTOR_TYPE, nvalue(rb));
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, vb / vc[0], vb / vc[1], vb / vc[2], vb / vc[3]);
+                    luai_vecsdiv(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -2029,14 +2030,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(rc));
-                    setvvalue(
-                        L,
-                        ra,
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[0], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[1], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[2], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[3], vc))
-                    );
+                    luai_vecidivs(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -2169,7 +2163,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(kv));
-                    setvvalue(L, ra, vb[0] * vc, vb[1] * vc, vb[2] * vc, vb[3] * vc);
+                    luai_vecmuls(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -2215,7 +2209,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE nc = cast_to(LUA_VECTOR_TYPE, nvalue(kv));
-                    setvvalue(L, ra, vb[0] / nc, vb[1] / nc, vb[2] / nc, vb[3] / nc);
+                    luai_vecdivs(L, ra, vb, nc);
                     VM_NEXT();
                 }
                 else
@@ -2261,14 +2255,7 @@ reentry:
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
                     LUA_VECTOR_TYPE vc = cast_to(LUA_VECTOR_TYPE, nvalue(kv));
-                    setvvalue(
-                        L,
-                        ra,
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[0], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[1], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[2], vc)),
-                        LUA_VECTOR_TYPE(luai_numidiv(vb[3], vc))
-                    );
+                    luai_vecidivs(L, ra, vb, vc);
                     VM_NEXT();
                 }
                 else
@@ -2433,7 +2420,7 @@ reentry:
                 else if (ttisvector(rb))
                 {
                     const LUA_VECTOR_TYPE* vb = vvalue(rb);
-                    setvvalue(L, ra, -vb[0], -vb[1], -vb[2], -vb[3]);
+                    luai_vecneg(L, ra, vb);
                     VM_NEXT();
                 }
                 else
@@ -3202,7 +3189,7 @@ reentry:
                 {
                     LUA_VECTOR_TYPE nb = cast_to(LUA_VECTOR_TYPE, nvalue(kv));
                     const LUA_VECTOR_TYPE* vc = vvalue(rc);
-                    setvvalue(L, ra, nb / vc[0], nb / vc[1], nb / vc[2], nb / vc[3]);
+                    luai_vecsdiv(L, ra, nb, vc);
                     VM_NEXT();
                 }
                 else
