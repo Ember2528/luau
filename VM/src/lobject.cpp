@@ -12,11 +12,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#if LUA_NANTAG
 #include <type_traits>
-#endif
 
-#if LUA_NANTAG
 static_assert(std::is_trivially_copyable<TValue>::value, "NaN-tagged TValue must remain trivially copyable");
 static_assert(std::is_standard_layout<TValue>::value, "NaN-tagged TValue must remain standard layout");
 static_assert(TValue{}.tt.bits == luai_encodenantag(LUA_TNIL), "Default-initialized TValue must be nil");
@@ -37,7 +34,7 @@ static_assert(luai_encodenantag(LUA_TVECTOR) >= LUA_NANTAG_COLLECTABLE_MIN, "Dou
 #endif
 const TValue luaO_nilobject_ = {};
 
-#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 4
 LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
 {
     float lanes[4] = {x, y, z, 0.0f};
@@ -45,9 +42,6 @@ LUAU_NOINLINE void luaO_setnanveccanon(TValue* dest, float x, float y, float z)
     memcpy(&lanes[3], &canon, sizeof(canon));
     memcpy(dest, lanes, sizeof(lanes));
 }
-#endif
-#else
-const TValue luaO_nilobject_ = {{NULL}, {0}, LUA_TNIL};
 #endif
 
 int luaO_log2(unsigned int x)
@@ -90,31 +84,6 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
             return gcvalue(t1) == gcvalue(t2);
         }
 }
-
-#if !LUA_NANTAG
-int luaO_rawequalKey(const TKey* t1, const TValue* t2)
-{
-    if (ttype(t1) != ttype(t2))
-        return 0;
-    else
-        switch (ttype(t1))
-        {
-        case LUA_TNIL:
-            return 1;
-        case LUA_TNUMBER:
-            return luai_numeq(nvalue(t1), nvalue(t2));
-        case LUA_TVECTOR:
-            return luai_veceq(vvalue(t1), vvalue(t2));
-        case LUA_TBOOLEAN:
-            return bvalue(t1) == bvalue(t2); // boolean true must be 1 !!
-        case LUA_TLIGHTUSERDATA:
-            return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
-        default:
-            LUAU_ASSERT(iscollectable(t1));
-            return gcvalue(t1) == gcvalue(t2);
-        }
-}
-#endif
 
 int luaO_str2d(const char* s, double* result)
 {

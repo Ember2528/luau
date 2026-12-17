@@ -14,6 +14,7 @@ namespace CodeGen
 
 constexpr unsigned kTValueSizeLog2 = 4;
 constexpr unsigned kLuaNodeSizeLog2 = 5;
+static_assert(sizeof(TValue) == (1u << kTValueSizeLog2) && sizeof(LuaNode) == (1u << kLuaNodeSizeLog2), "Unexpected TValue or LuaNode size");
 
 #if LUA_NANTAG
 inline constexpr int32_t encodeTagImm(uint8_t tag)
