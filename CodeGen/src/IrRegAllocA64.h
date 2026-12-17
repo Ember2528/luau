@@ -98,7 +98,7 @@ struct IrRegAllocA64
     void restore(const Spill& s, RegisterA64 reg);
 
     // Spills the selected register
-    void spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool keepLazyLocations);
+    void spill(Set& set, uint32_t index, uint32_t targetInstIdx, bool keepLazyLocations, uint32_t liveGpr = 0);
 
     uint32_t findInstructionWithFurthestNextUse(Set& set) const;
 
