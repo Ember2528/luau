@@ -878,8 +878,8 @@ static bool tryReplaceValueWithFullStore(
         }
         else if (
             prev.cmd == IrCmd::STORE_TVALUE && regInfo.knownTag != kUnknownTag && regInfo.knownTag != LUA_TBOOLEAN &&
-            regInfo.knownTag != LUA_TVECTOR && regInfo.knownTag != LUA_TFUNCTION && regInfo.tagInstIdx == kInvalidInstIdx &&
-            regInfo.valueInstIdx == kInvalidInstIdx
+            regInfo.knownTag != LUA_TVECTOR && regInfo.knownTag != LUA_TFUNCTION && regInfo.knownTag != LUA_TOBJECT &&
+            regInfo.tagInstIdx == kInvalidInstIdx && regInfo.valueInstIdx == kInvalidInstIdx
         )
         {
             IrOp prevTagOp = build.constTag(regInfo.knownTag);
@@ -1265,6 +1265,10 @@ static void markDeadStoresInInst(RemoveDeadStoreState& state, IrBuilder& build, 
     case IrCmd::CHECK_USERDATA_TAG:
         state.checkLiveIns(OP_C(inst), index, true);
         break;
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+        visitVmRegDefsUses(state, function, inst);
+        state.checkLiveIns(OP_C(inst), index, true);
+        break;
     case IrCmd::CHECK_CMP_NUM:
     case IrCmd::CHECK_CMP_INT:
     case IrCmd::CHECK_CMP_INT64:
@@ -1644,7 +1648,7 @@ static void generateVmExitBlocks(IrBuilder& build, const std::vector<uint32_t>& 
         for (auto& regStore : syncInfo.regStores)
         {
             if (FFlag::LuauCodegenExitSyncExpectedTag && regStore.expectedTag != kUnknownTag && regStore.expectedTag != LUA_TBOOLEAN &&
-                regStore.expectedTag != LUA_TVECTOR && regStore.expectedTag != LUA_TFUNCTION)
+                regStore.expectedTag != LUA_TVECTOR && regStore.expectedTag != LUA_TFUNCTION && regStore.expectedTag != LUA_TOBJECT)
             {
                 for (auto& record : regStore.stores)
                 {

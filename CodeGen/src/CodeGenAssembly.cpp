@@ -277,9 +277,7 @@ std::string getAssembly(lua_State* L, int idx, AssemblyOptions options, Lowering
 
     LogBuilder logger(options);
 
-    VmEnvironmentInfo envInfo;
-    envInfo.hasPcall = L->global->builtinPcall != nullptr;
-    envInfo.hasXpcall = L->global->builtinXpcall != nullptr;
+    VmEnvironmentInfo envInfo = populateVmEnvironmentInfo(L);
 
     switch (options.target)
     {

@@ -963,6 +963,24 @@ bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sorte
                 // Inline float STORE_VECTOR is invalid when LUA_TVECTOR is a heap GC LuauVector*
                 return false;
 #endif
+            case IrCmd::GET_OBJECT_MEMBER_ADDR:
+            {
+                if (OP_A(inst).kind != IrOpKind::Inst || OP_B(inst).kind != IrOpKind::Constant)
+                    return false;
+                const IrConst& c = function.constOp(OP_B(inst));
+                if (c.kind != IrConstKind::Int || c.valueInt < 0)
+                    return false;
+                break;
+            }
+            case IrCmd::CHECK_FAST_OBJECT_SLOT:
+            {
+                if (OP_A(inst).kind != IrOpKind::VmReg || OP_B(inst).kind != IrOpKind::Constant)
+                    return false;
+                const IrConst& c = function.constOp(OP_B(inst));
+                if (c.kind != IrConstKind::Int || unsigned(c.valueInt) >= LUA_OBJECT_FAST_SLOTS)
+                    return false;
+                break;
+            }
             default:
                 break;
             }

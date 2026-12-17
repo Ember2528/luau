@@ -501,6 +501,26 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.add(inst.regA64, cl, uint16_t(offsetof(Closure, l.uprefs) + sizeof(TValue) * vmUpvalueOp(OP_B(inst))));
         break;
     }
+    case IrCmd::GET_OBJECT_MEMBER_ADDR:
+    {
+        inst.regA64 = regs.allocReuse(KindA64::x, index, {OP_A(inst)});
+        build.ldr(inst.regA64, mem(regOp(OP_A(inst)), offsetof(LuauObject, members)));
+        int byteOffset = intOp(OP_B(inst)) * int(sizeof(TValue));
+        if (byteOffset == 0)
+        {
+        }
+        else if (unsigned(byteOffset) <= AssemblyBuilderA64::kMaxImmediate)
+        {
+            build.add(inst.regA64, inst.regA64, uint16_t(byteOffset));
+        }
+        else
+        {
+            RegisterA64 temp = regs.allocTemp(KindA64::x);
+            build.mov(temp, byteOffset);
+            build.add(inst.regA64, inst.regA64, temp);
+        }
+        break;
+    }
     case IrCmd::STORE_TAG:
     {
         uint8_t tag = tagOp(OP_B(inst));
@@ -1453,22 +1473,26 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             emitLoadTagA64(build, tempbX, tempAddr(OP_B(inst), kTagLoadOffset));
             build.cmp(tempa, tempb);
 
-#if LUA_VECTOR_DOUBLE == 0
             Label doCall;
             build.b(ConditionA64::Equal, doCall);
 
+#if LUA_VECTOR_DOUBLE == 0
+            Label checkObject;
             // Two vectors with different w lanes have different raw tt words and still need luaV_equalval (e.g. +0.0 vs -0.0).
             emitTestVectorTagA64(build, tempa);
-            build.b(ConditionA64::CarrySet, skip);
+            build.b(ConditionA64::CarrySet, checkObject);
 
             emitTestVectorTagA64(build, tempb);
-            build.b(ConditionA64::CarrySet, skip);
+            build.b(ConditionA64::CarryClear, doCall);
+
+            build.setLabel(checkObject);
+#endif
+            // Two LuauObject instances with distinct fast/generic class slots may share an inherited __eq metamethod.
+            emitJumpIfNotObjectTagA64(build, tempa, skip);
+            emitJumpIfObjectTagA64(build, tempb, doCall);
+            build.b(skip);
 
             build.setLabel(doCall);
-#else
-            // If the tags are not equal, skip the call and set result to 0
-            build.b(ConditionA64::NotEqual, skip);
-#endif
         }
 
         // We have reserved the result register, so we can free it now so it is not recorded in the spill sequence
@@ -1555,8 +1579,16 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             uint8_t ctag = OP_A(inst).kind == IrOpKind::Constant ? tagOp(OP_A(inst)) : tagOp(OP_B(inst));
             RegisterA64 r = OP_A(inst).kind == IrOpKind::Constant ? bReg : aReg;
-            ConditionA64 eqCond = emitTestConstTag(r, ctag);
-            build.cset(inst.regA64, cond == IrCondition::Equal ? eqCond : ConditionA64(int(eqCond) ^ 1));
+            if (ctag == LUA_TOBJECT)
+            {
+                RegisterA64 tmp = regs.allocTemp(KindA64::w);
+                emitCmpObjectTagA64(build, inst.regA64, tmp, r, cond == IrCondition::Equal);
+            }
+            else
+            {
+                ConditionA64 eqCond = emitTestConstTag(r, ctag);
+                build.cset(inst.regA64, cond == IrCondition::Equal ? eqCond : ConditionA64(int(eqCond) ^ 1));
+            }
         }
         else
         {
@@ -1726,8 +1758,24 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             uint8_t ctag = OP_A(inst).kind == IrOpKind::Constant ? tagOp(OP_A(inst)) : tagOp(OP_B(inst));
             RegisterA64 r = OP_A(inst).kind == IrOpKind::Constant ? bReg : aReg;
-            ConditionA64 eqCond = emitTestConstTag(r, ctag);
-            emitCondBranch(eqCond, OP_C(inst), OP_D(inst), next);
+            if (ctag == LUA_TOBJECT)
+            {
+                if (isFallthroughBlock(blockOp(OP_D(inst)), next))
+                {
+                    emitJumpIfObjectTagA64(build, r, labelOp(OP_C(inst)));
+                    jumpOrFallthrough(blockOp(OP_D(inst)), next);
+                }
+                else
+                {
+                    emitJumpIfNotObjectTagA64(build, r, labelOp(OP_D(inst)));
+                    jumpOrFallthrough(blockOp(OP_C(inst)), next);
+                }
+            }
+            else
+            {
+                ConditionA64 eqCond = emitTestConstTag(r, ctag);
+                emitCondBranch(eqCond, OP_C(inst), OP_D(inst), next);
+            }
         }
         else
         {
@@ -2507,6 +2555,11 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         Label& fail = getTargetLabel(OP_C(inst), index, fresh);
         uint8_t ctag = tagOp(OP_B(inst));
 
+        if (ctag == LUA_TOBJECT)
+        {
+            emitJumpIfNotObjectTagA64(build, regOp(OP_A(inst)), fail);
+        }
+        else
         {
             ConditionA64 eqCond = emitTestConstTag(regOp(OP_A(inst)), ctag);
             build.b(ConditionA64(int(eqCond) ^ 1), fail);
@@ -2799,6 +2852,21 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         RegisterA64 temp = regs.allocTemp(KindA64::w);
         build.ldrb(temp, mem(regOp(OP_A(inst)), offsetof(Udata, tag)));
         build.cmp(temp, uint16_t(intOp(OP_B(inst))));
+        build.b(ConditionA64::NotEqual, fail);
+        finalizeTargetLabel(OP_C(inst), index, fresh);
+        break;
+    }
+    case IrCmd::CHECK_FAST_OBJECT_SLOT:
+    {
+        int slot = intOp(OP_B(inst));
+        CODEGEN_ASSERT(unsigned(slot) < LUA_OBJECT_FAST_SLOTS);
+
+        Label fresh; // used when guard aborts execution or jumps to a VM exit
+        Label& fail = getTargetLabel(OP_C(inst), index, fresh);
+        RegisterA64 tempX = regs.allocTemp(KindA64::x);
+        RegisterA64 tempW = castReg(KindA64::w, tempX);
+        emitLoadTagA64(build, tempX, tempAddr(OP_A(inst), kTagLoadOffset));
+        build.cmn(tempW, uint16_t(0u - (LUA_NANTAG_FAST_OBJECT_BASE | uint32_t(slot))));
         build.b(ConditionA64::NotEqual, fail);
         finalizeTargetLabel(OP_C(inst), index, fresh);
         break;

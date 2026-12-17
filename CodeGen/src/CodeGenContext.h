@@ -103,6 +103,7 @@ public:
 
     virtual void onCloseState(lua_State* L) noexcept = 0;
     virtual void onDestroyFunction(void* execdata) noexcept = 0;
+    [[nodiscard]] virtual bool isShared() const noexcept = 0;
 
     CodeAllocator codeAllocator;
     std::unique_ptr<UnwindBuilder> unwindBuilder;
@@ -136,6 +137,10 @@ public:
 
     void onCloseState(lua_State* L) noexcept override;
     void onDestroyFunction(void* execdata) noexcept override;
+    [[nodiscard]] bool isShared() const noexcept override
+    {
+        return false;
+    }
 
 private:
     SharedCodeAllocator sharedAllocator;
@@ -164,6 +169,10 @@ public:
 
     void onCloseState(lua_State* L) noexcept override;
     void onDestroyFunction(void* execdata) noexcept override;
+    [[nodiscard]] bool isShared() const noexcept override
+    {
+        return true;
+    }
 
 private:
     SharedCodeAllocator sharedAllocator;

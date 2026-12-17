@@ -290,7 +290,7 @@ void callBarrierObject(IrRegAllocX64& regs, AssemblyBuilderX64& build, RegisterX
     {
         ScopedSpills spillGuard(regs);
 
-        IrCallWrapperX64 callWrap(regs, build);
+        IrCallWrapperX64 callWrap(regs, build, regs.currInstIdx);
         callWrap.addArgument(SizeX64::qword, rState);
         callWrap.addArgument(SizeX64::qword, object, objectOp);
         callWrap.addArgument(SizeX64::qword, tmp);
@@ -311,7 +311,7 @@ void callBarrierTableFast(IrRegAllocX64& regs, AssemblyBuilderX64& build, Regist
     {
         ScopedSpills spillGuard(regs);
 
-        IrCallWrapperX64 callWrap(regs, build);
+        IrCallWrapperX64 callWrap(regs, build, regs.currInstIdx);
         callWrap.addArgument(SizeX64::qword, rState);
         callWrap.addArgument(SizeX64::qword, table, tableOp);
         callWrap.addArgument(SizeX64::qword, addr[table + offsetof(LuaTable, gclist)]);
