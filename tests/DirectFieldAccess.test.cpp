@@ -9,6 +9,8 @@
 
 #include "doctest.h"
 
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -294,6 +296,100 @@ TEST_CASE("same_field_name_different_tags_dispatch_independently")
     CHECK(lua_tonumber(L, -2) == 3);
     CHECK(lua_tonumber(L, -1) == 999);
     CHECK(handlerHitCount == 2);
+}
+
+TEST_CASE("handler_setvector_result")
+{
+    for (bool codegen : {false, true})
+    {
+        if (codegen && !luau_codegen_supported())
+            continue;
+
+        std::unique_ptr<lua_State, void (*)(lua_State*)> state(luaL_newstate(), lua_close);
+        lua_State* L = state.get();
+        luaL_openlibs(L);
+
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
+        static uint32_t laneWBits = 0x40800000u; // 4.0f
+#endif
+        lua_registeruserdatadirectfieldget(
+            L,
+            kTagVec2,
+            "Vec",
+            [](void* ud, void* r)
+            {
+                Vec2* v = static_cast<Vec2*>(ud);
+#if LUA_VECTOR_SIZE == 4
+#if LUA_VECTOR_DOUBLE == 0
+                float w = 0.0f;
+                memcpy(&w, &laneWBits, sizeof(w));
+                lua_userdatadirectfield_setvector(r, float(v->x), float(v->y), 3.0f, w);
+#else
+                lua_userdatadirectfield_setvector(r, v->x, v->y, 3.0, 4.0);
+#endif
+#else
+                lua_userdatadirectfield_setvector(r, LUA_VECTOR_TYPE(v->x), LUA_VECTOR_TYPE(v->y), LUA_VECTOR_TYPE(3.0));
+#endif
+            }
+        );
+
+        lua_pushcfunction(L, lua_createVec2, "createVec2");
+        lua_setglobal(L, "createVec2");
+
+        const char* source = R"(
+            local function getVec(u)
+                return u.Vec
+            end
+            return getVec(createVec2(1.5, 2.5))
+        )";
+
+        Luau::CompileOptions copts;
+        copts.optimizationLevel = 2;
+        copts.vectorPrecision = LUA_VECTOR_DOUBLE;
+        std::string bytecode = Luau::compile(source, copts);
+
+        if (codegen)
+            luau_codegen_create(L);
+
+        auto runOnce = [&]() -> const LUA_VECTOR_TYPE*
+        {
+            lua_settop(L, 0);
+            REQUIRE(luau_load(L, "test", bytecode.data(), bytecode.size(), 0) == 0);
+            if (codegen)
+                luau_codegen_compile(L, -1);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == LUA_OK);
+            REQUIRE(lua_isvector(L, -1));
+            return lua_tovector(L, -1);
+        };
+
+#if LUA_VECTOR_SIZE == 4 && LUA_VECTOR_DOUBLE == 0
+        laneWBits = 0x40800000u; // 4.0f
+#endif
+        const LUA_VECTOR_TYPE* fv = runOnce();
+        REQUIRE(fv != nullptr);
+        CHECK(fv[0] == LUA_VECTOR_TYPE(1.5));
+        CHECK(fv[1] == LUA_VECTOR_TYPE(2.5));
+        CHECK(fv[2] == LUA_VECTOR_TYPE(3.0));
+#if LUA_VECTOR_SIZE == 4
+        CHECK(fv[3] == LUA_VECTOR_TYPE(4.0));
+#endif
+
+#if LUA_NANTAG_INLINE_VEC && LUA_VECTOR_SIZE == 4
+        // Colliding negative quiet-NaN lane-3 payloads must canonicalize to 0xffffff7f (never forge tags)
+        for (uint32_t badBits : {0xffffff7fu, 0xffffff80u, 0xffffffc5u, 0xffffffffu})
+        {
+            laneWBits = badBits;
+            const LUA_VECTOR_TYPE* nv = runOnce();
+            REQUIRE(nv != nullptr);
+            CHECK(nv[0] == 1.5f);
+            CHECK(nv[1] == 2.5f);
+            CHECK(nv[2] == 3.0f);
+            uint32_t observedW = 0;
+            memcpy(&observedW, &nv[3], sizeof(observedW));
+            CHECK(observedW == 0xffffff7fu);
+        }
+#endif
+    }
 }
 
 TEST_SUITE_END();
