@@ -62,6 +62,18 @@ struct ModuleHelpers
 
     // A64
     Label continueCall; // x0: closure
+
+#if LUA_VECTOR_DOUBLE == 1
+    // Fixed-frame unwind-safe owner-local double vector copy helpers
+    Label copyVec2Stack;
+    Label copyVec2TableArr;
+    Label copyVec2TableArrWithLanes;
+    Label copyVec2TableNode;
+    Label copyVec2TableGeneric;
+    Label copyVec2Closure;
+    Label copyVec2Object;
+    Label copyVec2Upval;
+#endif
 };
 
 } // namespace CodeGen

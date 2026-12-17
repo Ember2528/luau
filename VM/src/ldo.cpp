@@ -180,27 +180,75 @@ static void correctstack(lua_State* L, TValue* oldstack)
     L->base = (L->base - oldstack) + L->stack;
 }
 
+static l_noret throwStackReallocOom(lua_State* L, int fornewci)
+{
+    // reallocation was performed to setup a new CallInfo frame, which we have to remove
+    if (fornewci)
+    {
+        CallInfo* cip = L->ci - 1;
+
+        L->ci = cip;
+        L->base = cip->base;
+        L->top = cip->top;
+    }
+
+    luaD_throw(L, LUA_ERRMEM);
+}
+
 void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
 {
     // throw 'out of memory' error because space for a custom error message cannot be guaranteed here
     if (newsize > MAX_STACK_SIZE)
-    {
-        // reallocation was performed to setup a new CallInfo frame, which we have to remove
-        if (fornewci)
-        {
-            CallInfo* cip = L->ci - 1;
-
-            L->ci = cip;
-            L->base = cip->base;
-            L->top = cip->top;
-        }
-
-        luaD_throw(L, LUA_ERRMEM);
-    }
+        throwStackReallocOom(L, fornewci);
 
     TValue* oldstack = L->stack;
+    int oldstacksize = L->stacksize;
     int realsize = newsize + EXTRA_STACK;
     LUAU_ASSERT(L->stack_last - L->stack == L->stacksize - EXTRA_STACK);
+#if LUA_VECTOR_DOUBLE == 1
+    if (L->stacklanes != nullptr)
+    {
+        TValue* newstack = luaM_trynewarray(L, realsize, TValue, L->memcat);
+        if (newstack == nullptr)
+            throwStackReallocOom(L, fornewci);
+
+        DoubleVectorLanes* newlanes = luaM_trynewarray(L, realsize, DoubleVectorLanes, L->memcat);
+        if (newlanes == nullptr)
+        {
+            luaM_freearray(L, newstack, realsize, TValue, L->memcat);
+            throwStackReallocOom(L, fornewci);
+        }
+
+        DoubleVectorLanes* oldlanes = L->stacklanes;
+        int copycount = oldstacksize < realsize ? oldstacksize : realsize;
+        if (copycount > 0)
+        {
+            memcpy(newstack, oldstack, size_t(copycount) * sizeof(TValue));
+            memcpy(newlanes, oldlanes, size_t(copycount) * sizeof(DoubleVectorLanes));
+            for (int i = 0; i < copycount; i++)
+            {
+                if (ttisvector(&newstack[i]))
+                {
+                    LUAU_ASSERT(newstack[i].value.vptr == oldlanes[i].v);
+                    newstack[i].value.vptr = newlanes[i].v;
+                }
+            }
+        }
+        for (int i = oldstacksize; i < realsize; i++)
+            setnilvalue(newstack + i); // erase new segment
+
+        L->stack = newstack;
+        L->stacklanes = newlanes;
+        L->stacksize = realsize;
+        L->stack_last = newstack + newsize;
+        correctstack(L, oldstack);
+
+        luaM_freearray(L, oldstack, oldstacksize, TValue, L->memcat);
+        luaM_freearray(L, oldlanes, oldstacksize, DoubleVectorLanes, L->memcat);
+        return;
+    }
+#endif
+    (void)oldstacksize;
     luaM_reallocarray(L, L->stack, L->stacksize, realsize, TValue, L->memcat);
     TValue* newstack = L->stack;
     for (int i = L->stacksize; i < realsize; i++)

@@ -984,6 +984,17 @@ void AssemblyBuilderX64::vmovups(OperandX64 dst, OperandX64 src)
     placeAvx("vmovups", dst, src, 0x10, 0x11, false, AVX_0F, AVX_NP);
 }
 
+void AssemblyBuilderX64::vzeroupper()
+{
+    if (logText)
+        log("vzeroupper");
+
+    place(0xc5);
+    place(0xf8);
+    place(0x77);
+    commit();
+}
+
 void AssemblyBuilderX64::vmovq(OperandX64 dst, OperandX64 src)
 {
     if (dst.base.size == SizeX64::xmmword)

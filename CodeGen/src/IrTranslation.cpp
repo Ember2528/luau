@@ -135,13 +135,27 @@ void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp r
 void emitStoreNewDoubleVector(IrBuilder& build, int ra, IrOp rx, IrOp ry, IrOp rz, IrOp rw)
 {
 #if LUA_VECTOR_SIZE == 4
-    IrOp vec = rw.kind != IrOpKind::None ? build.inst(IrCmd::NEW_VECTOR, rx, ry, rz, rw) : build.inst(IrCmd::NEW_VECTOR, rx, ry, rz);
+    IrOp wOp = rw.kind != IrOpKind::None ? rw : build.constDouble(0.0);
 #else
     (void)rw;
-    IrOp vec = build.inst(IrCmd::NEW_VECTOR, rx, ry, rz);
+    IrOp wOp = build.constDouble(0.0);
 #endif
-    build.inst(IrCmd::STORE_POINTER, build.vmReg(ra), vec);
-    build.inst(IrCmd::STORE_TAG, build.vmReg(ra), build.constTag(LUA_TVECTOR));
+    build.inst(IrCmd::STORE_DOUBLE_VEC, build.vmReg(ra), rx, ry, rz, wOp);
+}
+
+void emitHeapStoreTValue(IrBuilder& build, IrOp dst, IrOp val, int offset, IrOp owner, StoreOwnerKind ownerKind, bool hasExplicitOffset)
+{
+#if LUA_VECTOR_DOUBLE == 1
+    (void)hasExplicitOffset;
+    build.inst(IrCmd::STORE_TVALUE, dst, val, build.constInt(offset), owner, build.constInt(int(ownerKind)));
+#else
+    (void)owner;
+    (void)ownerKind;
+    if (hasExplicitOffset || offset != 0)
+        build.inst(IrCmd::STORE_TVALUE, dst, val, build.constInt(offset));
+    else
+        build.inst(IrCmd::STORE_TVALUE, dst, val);
+#endif
 }
 
 static void checkArithOperandTag(IrBuilder& build, IrOp& fallback, int reg, uint8_t tag, uint8_t type, int pcpos)
@@ -1856,7 +1870,7 @@ void translateInstSetTableN(IrBuilder& build, const Instruction* pc, int pcpos)
     IrOp arrEl = build.inst(IrCmd::GET_ARR_ADDR, vb, build.constInt(0));
 
     IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-    build.inst(IrCmd::STORE_TVALUE, arrEl, tva, build.constInt(c * sizeof(TValue)));
+    emitHeapStoreTValue(build, arrEl, tva, int(c * sizeof(TValue)), vb, StoreOwnerKind::TableArr, /* hasExplicitOffset */ true);
 
     build.inst(IrCmd::BARRIER_TABLE_FORWARD, vb, build.vmReg(ra), build.undef());
 
@@ -1951,7 +1965,7 @@ void translateInstSetTable(IrBuilder& build, const Instruction* pc, int pcpos)
     IrOp arrEl = build.inst(IrCmd::GET_ARR_ADDR, vb, index);
 
     IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-    build.inst(IrCmd::STORE_TVALUE, arrEl, tva);
+    emitHeapStoreTValue(build, arrEl, tva, 0, vb, StoreOwnerKind::TableArr);
 
     build.inst(IrCmd::BARRIER_TABLE_FORWARD, vb, build.vmReg(ra), build.undef());
 
@@ -2387,7 +2401,7 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
                 IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
                 IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
                 IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-                build.inst(IrCmd::STORE_TVALUE, addr, tva);
+                emitHeapStoreTValue(build, addr, tva, 0, obj, StoreOwnerKind::Object);
                 build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
                 if (i + 1 < objectMatches.size())
                 {
@@ -2438,7 +2452,7 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::CHECK_READONLY, vb, fallback);
 
     IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-    build.inst(IrCmd::STORE_TVALUE, addrSlotEl, tva, build.constInt(offsetof(LuaNode, val)));
+    emitHeapStoreTValue(build, addrSlotEl, tva, int(offsetof(LuaNode, val)), vb, StoreOwnerKind::TableNode, /* hasExplicitOffset */ true);
 
     build.inst(IrCmd::BARRIER_TABLE_FORWARD, vb, build.vmReg(ra), build.undef());
 
@@ -2455,7 +2469,7 @@ void translateInstSetTableKS(IrBuilder& build, const Instruction* pc, int pcpos)
             IrOp obj = build.inst(IrCmd::LOAD_POINTER, build.vmReg(rb));
             IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(m.memberOffset)));
             IrOp tvaObj = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-            build.inst(IrCmd::STORE_TVALUE, addr, tvaObj);
+            emitHeapStoreTValue(build, addr, tvaObj, 0, obj, StoreOwnerKind::Object);
             build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
             build.inst(IrCmd::JUMP, next);
             build.beginBlock(failBlock);
@@ -2502,7 +2516,7 @@ void translateInstSetGlobal(IrBuilder& build, const Instruction* pc, int pcpos)
     build.inst(IrCmd::CHECK_READONLY, env, fallback);
 
     IrOp tva = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-    build.inst(IrCmd::STORE_TVALUE, addrSlotEl, tva, build.constInt(offsetof(LuaNode, val)));
+    emitHeapStoreTValue(build, addrSlotEl, tva, int(offsetof(LuaNode, val)), env, StoreOwnerKind::TableNode, /* hasExplicitOffset */ true);
 
     build.inst(IrCmd::BARRIER_TABLE_FORWARD, env, build.vmReg(ra), build.undef());
 
@@ -2870,7 +2884,7 @@ void translateInstNewClosure(IrBuilder& build, const Instruction* pc, int pcpos)
         {
             IrOp src = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(LUAU_INSN_B(uinsn)));
             IrOp dst = build.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, ncl, build.vmUpvalue(ui));
-            build.inst(IrCmd::STORE_TVALUE, dst, src);
+            emitHeapStoreTValue(build, dst, src, 0, ncl, StoreOwnerKind::Closure);
             break;
         }
 
@@ -2888,7 +2902,7 @@ void translateInstNewClosure(IrBuilder& build, const Instruction* pc, int pcpos)
             IrOp src = build.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, build.undef(), build.vmUpvalue(LUAU_INSN_B(uinsn)));
             IrOp dst = build.inst(IrCmd::GET_CLOSURE_UPVAL_ADDR, ncl, build.vmUpvalue(ui));
             IrOp load = build.inst(IrCmd::LOAD_TVALUE, src);
-            build.inst(IrCmd::STORE_TVALUE, dst, load);
+            emitHeapStoreTValue(build, dst, load, 0, ncl, StoreOwnerKind::Closure);
             break;
         }
 
@@ -3028,7 +3042,7 @@ void translateInstSetPrivateField(IrBuilder& build, const Instruction* pc, int p
     IrOp addr = build.inst(IrCmd::GET_OBJECT_MEMBER_ADDR, obj, build.constInt(int(pindex)), cls);
 
     IrOp val = build.inst(IrCmd::LOAD_TVALUE, build.vmReg(ra));
-    build.inst(IrCmd::STORE_TVALUE, addr, val);
+    emitHeapStoreTValue(build, addr, val, 0, obj, StoreOwnerKind::Object);
     build.inst(IrCmd::BARRIER_OBJ, obj, build.vmReg(ra), build.undef());
 
     FallbackStreamScope scope(build, fallback, next);

@@ -250,6 +250,11 @@ typedef struct global_State
 
     // lazily allocated opt-in extension tables (NULL until first opt-in registration); kept early for A64 ldr immediate range
     struct LuauExtState* ext;
+#if LUA_VECTOR_DOUBLE == 1
+    // 2-slot MRU cache for LuaTable -> TableLanes* lookups; kept early alongside ext for single-instruction A64 ldr immediate range
+    const struct LuaTable* lastlanetable[2];
+    struct TableLanes* lasttablelanes[2];
+#endif
 
     lua_CageAlloc cagealloc;
     void* cageud;
@@ -303,6 +308,9 @@ typedef struct global_State
     bool ptrencactive;
     bool hasimmutableudata;
     bool udatagenericstorelocked;
+#if LUA_VECTOR_DOUBLE == 1
+    uint8_t hasdoublevectors;
+#endif
 
     GCStats gcstats;
     uint32_t lastprotoid;
@@ -316,6 +324,12 @@ typedef struct global_State
     uint64_t udataallocatedmask[LUA_UTAG_MASK_WORDS];
     // per-tag mask of tags whose layout/caps were statically specialized in compiled native code
     uint64_t udatastaticbaked[LUA_UTAG_MASK_WORDS];
+
+#if LUA_VECTOR_DOUBLE == 1
+    // owner-local double vector backing storage (cold tail)
+    ObjLaneMap objlanes;
+    UpValLanePool upvallanepool;
+#endif
 } global_State;
 
 #define LUA_INLINE_FIELD_LIMIT 128
@@ -402,6 +416,10 @@ struct lua_State
     LuaTable* finalizers; // optional table of all the callbacks to run when this thread completes (see coroutine.finally)
 
     void* userdata;
+
+#if LUA_VECTOR_DOUBLE == 1
+    struct DoubleVectorLanes* stacklanes; // cold tail: lazily allocated (NULL for scalar threads); length == stacksize
+#endif
 };
 // clang-format on
 
@@ -421,7 +439,6 @@ union GCObject
     struct LuauBuffer buf;
     struct LuauClass lclass;
     struct LuauObject lobject;
-    struct LuauVector vec;
 };
 
 // macros to convert a GCObject into a specific value
@@ -435,7 +452,6 @@ union GCObject
 #define gco2buf(o) check_exp((o)->gch.tt == LUA_TBUFFER, &((o)->buf))
 #define gco2class(o) check_exp((o)->gch.tt == LUA_TCLASS, &((o)->lclass))
 #define gco2object(o) check_exp((o)->gch.tt == LUA_TOBJECT, &((o)->lobject))
-#define gco2vec(o) check_exp((o)->gch.tt == LUA_TVECTOR, &((o)->vec))
 
 // macro to convert any Lua object into a GCObject
 #define obj2gco(v) check_exp(iscollectable(v), cast_to(GCObject*, (v) + 0))

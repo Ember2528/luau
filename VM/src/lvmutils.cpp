@@ -256,7 +256,7 @@ void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
 void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
 {
     int loop;
-    TValue temp;
+    TValueTemp temp;
     for (loop = 0; loop < MAXTAGLOOP; loop++)
     {
         const TValue* tm;
@@ -277,7 +277,7 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
 
                 L->cachedslot = gval2slot(h, newval); // remember slot to accelerate future lookups
 
-                setobj2t(L, newval, val);
+                setobj2table(L, h, newval, val);
                 luaC_barriert(L, h, val);
                 return;
             }
@@ -294,7 +294,7 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
             LUAU_ASSERT(offsetnum < inst->lclass->numberofmembers);
             if (offsetnum >= inst->lclass->numberofinstancemembers)
                 luaG_indexerror(L, t, key);
-            setobj2class(L, &inst->members[offsetnum], val);
+            setobj2object(L, inst, &inst->members[offsetnum], val);
             luaC_barrier(L, inst, val);
             return;
         }
@@ -307,8 +307,8 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
             return;
         }
         // else repeat with `tm'
-        setobj(L, &temp, tm); // avoid pointing inside table (may rehash)
-        t = &temp;
+        setobj2temp(L, &temp, tm); // avoid pointing inside table (may rehash)
+        t = &temp.tv;
     }
     luaG_runerror(L, "'__newindex' chain too long; possible loop");
 }

@@ -19,8 +19,15 @@ Closure* callProlog(lua_State* L, TValue* ra, StkId argtop, int nresults);
 void callEpilogC(lua_State* L, int nresults, int n);
 
 Udata* newUserdata(lua_State* L, size_t s, int tag);
-#if LUA_VECTOR_SIZE == 3
-LuauVector* newVector(lua_State* L, double x, double y, double z);
+#if LUA_VECTOR_DOUBLE == 1
+DoubleVectorLanes* ensureStackLanes(lua_State* L);
+TableLanes* getTableArrLanes(lua_State* L, LuaTable* t);
+void copyVecPtr2Stack(lua_State* L, TValue* dst, const double* src);
+void copyVecPtr2Table(lua_State* L, LuaTable* t, TValue* dst, const double* src);
+void copyVecPtr2Upval(lua_State* L, UpVal* uv, const double* src);
+void copyVecPtr2Closure(lua_State* L, Closure* cl, TValue* dst, const double* src);
+void copyVecPtr2Object(lua_State* L, LuauObject* obj, TValue* dst, const double* src);
+void copyRange2TableArr(lua_State* L, LuaTable* t, TValue* dst, const TValue* src, int count);
 #endif
 
 void getImport(lua_State* L, StkId res, unsigned id, unsigned pc);

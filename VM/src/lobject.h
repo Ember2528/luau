@@ -5,6 +5,7 @@
 #include "lua.h"
 #include "lcommon.h"
 #include "lbytecode.h"
+#include "lowner.h"
 
 #include <string.h>
 
@@ -38,6 +39,9 @@ typedef union
     void* p;
     double n;
     int b;
+#if LUA_VECTOR_DOUBLE == 1
+    double* vptr; // points directly to owner-local DoubleVectorLanes::v[0]
+#endif
     float v[2]; // v[0], v[1] live here; v[2] lives in TValue::extra
 } Value;
 
@@ -58,7 +62,9 @@ typedef union
 //     The 128 colliding negative quiet-NaN lane-3 payloads (0xffffff80..0xffffffff) are canonicalized to
 //     LUA_NANTAG_MAX_INLINE_W (0xffffff7f, still a negative quiet NaN) when constructing or storing vectors.
 //   When LUA_VECTOR_DOUBLE == 1:
-//     Every tag (including collectable LUA_TVECTOR pointing to GC LuauVector) uses the split NaNTag encoding.
+//     Every tag uses the split NaNTag encoding; LUA_TVECTOR == 4 (< LUA_TSTRING) is a non-collectable
+//     value type encoded at LUA_NANTAG_DOUBLE_VEC (0xffffff84, -124) with value.vptr pointing to
+//     owner-local DoubleVectorLanes::v[0].
 #define LUA_NANTAG_BASE 0xffffff80u
 #define LUA_NANTAG_SUB_BIT 0x10u
 #define LUA_NANTAG_EXT_BIT 0x20u
@@ -71,6 +77,9 @@ typedef union
 #define LUA_NANTAG_FALSE (LUA_NANTAG_BASE | uint32_t(LUA_TBOOLEAN))
 #define LUA_NANTAG_TRUE (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT)
 #define LUA_NANTAG_LUD (LUA_NANTAG_BASE | uint32_t(LUA_TLIGHTUSERDATA))
+#if LUA_VECTOR_DOUBLE == 1
+#define LUA_NANTAG_DOUBLE_VEC (LUA_NANTAG_BASE | uint32_t(LUA_TVECTOR))
+#endif
 #define LUA_NANTAG_FAST_LUD_BASE (LUA_NANTAG_BASE | LUA_NANTAG_EXT_BIT)
 #define LUA_NANTAG_FAST_LUD_COUNT 32u
 #define LUA_NANTAG_LCLOSURE (LUA_NANTAG_GC_BASE | uint32_t(LUA_TFUNCTION))
@@ -88,11 +97,7 @@ typedef union
 // Reserved non-GC subtype slot (never assigned to any valid TValue) stored in LuauClass::fasttag for overflow classes.
 #define LUA_NANTAG_INVALID_FAST_OBJECT 0xffffff9fu
 
-#if LUA_VECTOR_DOUBLE == 0
-static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
-#else
-static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR >= LUA_TSTRING, "NaN-tag double vector layout assumes <= 16 base tags and LUA_TVECTOR >= LUA_TSTRING");
-#endif
+static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and non-collectable LUA_TVECTOR < LUA_TSTRING");
 
 constexpr uint32_t luai_encodenantag(int tag)
 {
@@ -268,10 +273,12 @@ inline bool luai_iscollectable(const T* o)
 inline float* luai_vectorptr(TValue* o);
 inline const float* luai_vectorptr(const TValue* o);
 inline const float* luai_vectorptr(const TKey* k);
-#define vvalue(o) check_exp(ttisvector(o), luai_vectorptr(o))
 #else
-#define vvalue(o) check_exp(ttisvector(o), (o)->value.gc->vec.v)
+inline double* luai_vectorptr(TValue* o);
+inline const double* luai_vectorptr(const TValue* o);
+inline const double* luai_vectorptr(const TKey* k);
 #endif
+#define vvalue(o) check_exp(ttisvector(o), luai_vectorptr(o))
 #define tsvalue(o) check_exp(ttisstring(o), &(o)->value.gc->ts)
 #define ttisfathandle(o) (uint32_t((o)->tt.bits - LUA_NANTAG_FATHANDLE_BASE) < LUA_NANTAG_FATHANDLE_COUNT)
 #define fathandlekind(o) check_exp(ttisfathandle(o), int((o)->tt.bits & (LUA_NANTAG_FATHANDLE_COUNT - 1u)))
@@ -351,14 +358,7 @@ inline bool luai_checktagmatch(const TKey* k);
     }
 
 #if LUA_VECTOR_DOUBLE == 1
-#define setvvalue(L, obj, x, y, z, w) \
-    { \
-        TValue* i_o = (obj); \
-        LuauVector* i_vec = luaM_newvector((L), double(x), double(y), double(z), condvector4(double(w), 0)); \
-        i_o->value.gc = cast_to(GCObject*, i_vec); \
-        i_o->tt = LUA_TVECTOR; \
-        checkliveness((L)->global, i_o); \
-    }
+#define setvvalue(L, obj, x, y, z, w) luaV_setstackvec((L), (obj), double(x), double(y), double(z), condvector4(double(w), 0.0))
 #elif LUA_VECTOR_SIZE == 4
 LUAI_FUNC void luaO_setnanveccanon(TValue* dest, float x, float y, float z);
 inline void luai_setnanvec(TValue* dest, float x, float y, float z, float w)
@@ -502,13 +502,35 @@ inline uint32_t luai_closurenantag(const Closure* cl);
         checkliveness(L->global, i_o); \
     }
 
+#if LUA_VECTOR_DOUBLE == 1
+#define setobj(L, obj1, obj2) \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        LUAU_ASSERT(!ttisvector(o2)); \
+        *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    }
+
+// Transfer a TValue within the same LuaTable (retaining its TableLanes pointer without copying lanes).
+#define setobj_sametable(L, obj1, obj2) \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    }
+#else
 #define setobj(L, obj1, obj2) \
     { \
         const TValue* o2 = (obj2); \
         TValue* o1 = (obj1); \
         *o1 = *o2; \
-        checkliveness(L->global, o1); \
+        checkliveness((L)->global, o1); \
     }
+
+#define setobj_sametable(L, obj1, obj2) setobj(L, obj1, obj2)
+#endif
 
 #define setclassvalue(L, obj, x) \
     { \
@@ -535,16 +557,285 @@ inline uint32_t luai_objectnantag(const LuauObject* o);
 ** different types of sets, according to destination
 */
 
+#if LUA_VECTOR_DOUBLE == 1
+// Stack-allocated temporary TValue with inline owner-local double lanes
+struct TValueTemp
+{
+    TValue tv;
+    DoubleVectorLanes lanes;
+};
+
+#define setobj2temp(L, tmp, obj2) \
+    do \
+    { \
+        TValueTemp* i_tmp = (tmp); \
+        const TValue* o2 = (obj2); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            memcpy(i_tmp->lanes.v, o2->value.vptr, sizeof(DoubleVectorLanes)); \
+            i_tmp->tv.value.vptr = i_tmp->lanes.v; \
+            i_tmp->tv.tt.bits = LUA_NANTAG_DOUBLE_VEC; \
+        } \
+        else \
+        { \
+            i_tmp->tv = *o2; \
+        } \
+        checkliveness((L)->global, &i_tmp->tv); \
+    } while (0)
+
+LUAU_FORCEINLINE bool luau_try_overwrite_vec(TValue* dst, const TValue* src)
+{
+    LUAU_ASSERT(ttisvector(src));
+#ifdef LUAU_ASSERTENABLED
+    (void)dst;
+    (void)src;
+    return false;
+#else
+    if (LUAU_LIKELY(ttisvector(dst)))
+    {
+        double* d = dst->value.vptr;
+        const double* s = src->value.vptr;
+        if (d != s)
+            memcpy(d, s, sizeof(DoubleVectorLanes));
+        return true;
+    }
+    return false;
+#endif
+}
+
 // to stack
-#define setobj2s setobj
-// from table to same table (no barrier)
-#define setobjt2t setobj
-// to table (needs barrier)
-#define setobj2t setobj
-// to new object (no barrier)
-#define setobj2n setobj
-// to class instance or static member (needs barrier)
-#define setobj2class setobj
+#define setobj2s(L, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        LUAU_ASSERT(o1 >= (L)->stack && o1 < (L)->stack + (L)->stacksize); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            if (!luau_try_overwrite_vec(o1, o2)) \
+                luaV_copyvec2stack((L), o1, o2); \
+        } \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// to stack when source is known non-vector (e.g. hoisted L->stacklanes == nullptr loops)
+#define setobj2s_novec(L, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        LUAU_ASSERT(o1 >= (L)->stack && o1 < (L)->stack + (L)->stacksize); \
+        LUAU_ASSERT(!ttisvector(o2)); \
+        *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// cross-thread stack copy where OOM throws on errl
+#define setobj2stack_err(errl, dstl, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        LUAU_ASSERT(o1 >= (dstl)->stack && o1 < (dstl)->stack + (dstl)->stacksize); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            if (!luau_try_overwrite_vec(o1, o2)) \
+                luaV_copyvec2stack_err((errl), (dstl), o1, o2); \
+        } \
+        else \
+            *o1 = *o2; \
+        checkliveness((dstl)->global, o1); \
+    } while (0)
+
+// to table (array or node slot)
+#define setobj2table(L, t, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            if (!luau_try_overwrite_vec(o1, o2)) \
+                luaV_copyvec2table((L), (t), o1, o2); \
+        } \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// to known table array slot
+#define setobj2tablearr(L, t, idx, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        int i_idx = (idx); \
+        LuaTable* i_t = (t); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            if (!luau_try_overwrite_vec(&i_t->array[i_idx], o2)) \
+                luaV_copyvec2tablearr((L), i_t, i_idx, o2); \
+        } \
+        else \
+            i_t->array[i_idx] = *o2; \
+        checkliveness((L)->global, &i_t->array[i_idx]); \
+    } while (0)
+
+// to known table hash node value slot
+#define setobj2tablenode(L, t, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+        { \
+            if (!luau_try_overwrite_vec(o1, o2)) \
+                luaV_copyvec2tablenode((L), (t), o1, o2); \
+        } \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// to upvalue (open or closed)
+#define setobj2upval(L, uv, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        UpVal* i_uv = (uv); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+            luaV_copyvec2upval((L), i_uv, o2); \
+        else \
+            *i_uv->v = *o2; \
+        checkliveness((L)->global, i_uv->v); \
+    } while (0)
+
+// to closure upref/upval slot
+#define setobj2closure(L, cl, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+            luaV_copyvec2closure((L), (cl), o1, o2); \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// to proto constant slot
+#define setobj2proto(L, p, idx, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        Proto* i_p = (p); \
+        int i_idx = (idx); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+            luaV_copyvec2proto((L), i_p, i_idx, o2); \
+        else \
+            i_p->k[i_idx] = *o2; \
+        checkliveness((L)->global, &i_p->k[i_idx]); \
+    } while (0)
+
+// to class static member slot
+#define setobj2class(L, cls, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+            luaV_copyvec2class((L), (cls), o1, o2); \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+
+// to class instance member slot
+#define setobj2object(L, obj, obj1, obj2) \
+    do \
+    { \
+        const TValue* o2 = (obj2); \
+        TValue* o1 = (obj1); \
+        if (LUAU_UNLIKELY(ttisvector(o2))) \
+            luaV_copyvec2object((L), (obj), o1, o2); \
+        else \
+            *o1 = *o2; \
+        checkliveness((L)->global, o1); \
+    } while (0)
+#else
+struct TValueTemp
+{
+    TValue tv;
+};
+
+#define setobj2temp(L, tmp, obj2) \
+    do \
+    { \
+        setobj((L), &(tmp)->tv, (obj2)); \
+    } while (0)
+#define setobj2s(L, obj1, obj2) \
+    do \
+    { \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2s_novec(L, obj1, obj2) \
+    do \
+    { \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2stack_err(errl, dstl, obj1, obj2) \
+    do \
+    { \
+        (void)(errl); \
+        setobj((dstl), (obj1), (obj2)); \
+    } while (0)
+#define setobj2table(L, t, obj1, obj2) \
+    do \
+    { \
+        (void)(t); \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2tablearr(L, t, idx, obj2) \
+    do \
+    { \
+        setobj((L), &(t)->array[(idx)], (obj2)); \
+    } while (0)
+#define setobj2tablenode(L, t, obj1, obj2) \
+    do \
+    { \
+        (void)(t); \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2upval(L, uv, obj2) \
+    do \
+    { \
+        setobj((L), (uv)->v, (obj2)); \
+    } while (0)
+#define setobj2closure(L, cl, obj1, obj2) \
+    do \
+    { \
+        (void)(cl); \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2proto(L, p, idx, obj2) \
+    do \
+    { \
+        setobj((L), &(p)->k[(idx)], (obj2)); \
+    } while (0)
+#define setobj2class(L, cls, obj1, obj2) \
+    do \
+    { \
+        (void)(cls); \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#define setobj2object(L, obj, obj1, obj2) \
+    do \
+    { \
+        (void)(obj); \
+        setobj((L), (obj1), (obj2)); \
+    } while (0)
+#endif
 
 #define setttype(obj, tt) (ttype(obj) = (tt))
 
@@ -610,14 +901,6 @@ typedef struct LuauBuffer
 
     alignas(8) char data[1];
 } Buffer;
-
-typedef struct LuauVector
-{
-    CommonHeader;
-    // 1 byte padding
-
-    LUA_VECTOR_TYPE v[LUA_VECTOR_SIZE];
-} LuauVector;
 
 enum FeedbackVectorSlotKind
 {
@@ -720,6 +1003,10 @@ typedef struct Proto
 
     // Set while the proto is a lazy-load stub (luau_loadlazy)
     struct LuauLazyChunk* lazychunk;
+
+#if LUA_VECTOR_DOUBLE == 1
+    struct DoubleVectorLanes* klanes; // lazily allocated (NULL if no double vector constants); length == sizek
+#endif
 } Proto;
 // clang-format on
 
@@ -766,12 +1053,22 @@ typedef struct UpVal
     CommonHeader;
     uint8_t markedopen; // set if reachable from an alive thread (only valid during atomic)
 
-    // 4 byte padding (x64)
+#if LUA_VECTOR_DOUBLE == 1
+    uint32_t laneslot; // slot index in u.closed.lanechunk when closed and (marked & MARK_UPVAL_LANE)
+#endif
 
     TValue* v; // points to stack or to its own value
     union
     {
+#if LUA_VECTOR_DOUBLE == 1
+        struct
+        {
+            TValue value; // the value (when closed)
+            struct UpValLaneChunk* lanechunk;
+        } closed;
+#else
         TValue value; // the value (when closed)
+#endif
         struct
         {
             // global double linked list (when open)
@@ -784,7 +1081,14 @@ typedef struct UpVal
     } u;
 } UpVal;
 
-#define upisopen(up) ((up)->v != &(up)->u.value)
+#if LUA_VECTOR_DOUBLE == 1
+static_assert(sizeof(void*) != 8 || sizeof(UpVal) == 40, "UpVal must remain 40 bytes on 64-bit");
+#define upvalvalue(up) (&(up)->u.closed.value)
+#else
+#define upvalvalue(up) (&(up)->u.value)
+#endif
+
+#define upisopen(up) ((up)->v != upvalvalue(up))
 
 /*
 ** Closures
@@ -867,11 +1171,7 @@ inline GCObject* luai_gcvalue(const TKey* k)
 
 inline bool issidecarkey(const TKey* k)
 {
-#if LUA_VECTOR_DOUBLE == 0
     return k->tt == LUA_TVECTOR || issidecarludkey(k) || issidecarfathandlekey(k);
-#else
-    return issidecarludkey(k) || issidecarfathandlekey(k);
-#endif
 }
 
 inline int luai_lightuserdatatag(const TKey* k)
@@ -882,13 +1182,21 @@ inline int luai_lightuserdatatag(const TKey* k)
 
 struct LuauVectorKeySlot
 {
+#if LUA_VECTOR_DOUBLE == 1
+    alignas(TValue) double v[4];
+#else
     alignas(TValue) float v[4];
+#endif
 };
+#if LUA_VECTOR_DOUBLE == 1
+static_assert(sizeof(LuauVectorKeySlot) == 32 && sizeof(LuauVectorKeySlot) >= sizeof(TValue), "Double LuauVectorKeySlot must be 32 bytes");
+#else
 static_assert(sizeof(LuauVectorKeySlot) == sizeof(TValue) && sizeof(LuauVectorKeySlot) == 16, "LuauVectorKeySlot must be 16 bytes");
+#endif
 
 // Table-only metadata bit stored in the upper unused bits of LuaTable::marked
 // (GC only uses bits 0..3: WHITE0BIT, WHITE1BIT, BLACKBIT, FIXEDBIT).
-// Used lazily when a table holds inline vector keys, 96-bit fast lightuserdata keys (extra != 0), or fat handle keys.
+// Used lazily when a table holds vector keys, 96-bit fast lightuserdata keys (extra != 0), or fat handle keys.
 #define VECKEYSIDECARBIT 4
 #define VECKEYSIDECARMASK (1u << VECKEYSIDECARBIT)
 
@@ -914,6 +1222,19 @@ inline const float* luai_vectorptr(const TKey* k)
 {
     return static_cast<const float*>(k->value.p);
 }
+#else
+inline double* luai_vectorptr(TValue* o)
+{
+    return o->value.vptr;
+}
+inline const double* luai_vectorptr(const TValue* o)
+{
+    return o->value.vptr;
+}
+inline const double* luai_vectorptr(const TKey* k)
+{
+    return static_cast<const double*>(k->value.p);
+}
 #endif
 
 inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
@@ -922,13 +1243,13 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
 }
 
 // copy a value into a key
-// Inline float vector keys, 96-bit fast lightuserdata keys (hi != 0), and fat handle keys live in the table's lazy key sidecar,
+// Vector keys, 96-bit fast lightuserdata keys (hi != 0), and fat handle keys live in the table's lazy key sidecar,
 // keeping sizeof(TKey) == 16 and sizeof(LuaNode) == 32; those insertions are handled directly in ltable.cpp.
 #define setnodekey(L, node, obj) \
     { \
         LuaNode* n_ = (node); \
         const TValue* i_o = (obj); \
-        LUAU_ASSERT(LUA_VECTOR_DOUBLE == 1 || !ttisvector(i_o)); \
+        LUAU_ASSERT(!ttisvector(i_o)); \
         LUAU_ASSERT(!luai_needslud96sidecar(i_o)); \
         LUAU_ASSERT(!ttisfathandle(i_o)); \
         n_->key.value = i_o->value; \
@@ -937,13 +1258,8 @@ inline size_t luai_nodestoragebytes(size_t count, bool sidecar = false)
         checkliveness(L->global, i_o); \
     }
 
-#if LUA_VECTOR_DOUBLE == 0
 #define LUA_TKEY_SPECIAL_MASK \
     ((1u << LUA_TBOOLEAN) | (1u << LUA_TLIGHTUSERDATA) | (1u << LUA_TVECTOR) | (1u << LUA_TFUNCTION) | (1u << LUA_TUSERDATA) | (1u << LUA_TOBJECT))
-#else
-#define LUA_TKEY_SPECIAL_MASK \
-    ((1u << LUA_TBOOLEAN) | (1u << LUA_TLIGHTUSERDATA) | (1u << LUA_TFUNCTION) | (1u << LUA_TUSERDATA) | (1u << LUA_TOBJECT))
-#endif
 
 LUAI_DATA const uint32_t luaO_keytt_fast_nantag[16];
 LUAI_FUNC void luaO_getspecialnodekey(lua_State* L, TValue* out, const LuaNode* node);
@@ -961,7 +1277,7 @@ LUAI_FUNC void luaO_getspecialnodekey(lua_State* L, TValue* out, const LuaNode* 
         } \
         else \
         { \
-            luaO_getspecialnodekey((L), i_o, n_); \
+            luaO_getspecialnodekey(L, i_o, n_); \
         } \
         checkliveness(L->global, i_o); \
     }

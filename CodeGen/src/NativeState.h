@@ -96,10 +96,15 @@ struct NativeContext
     Closure* (*callProlog)(lua_State* L, TValue* ra, StkId argtop, int nresults) = nullptr;
     void (*callEpilogC)(lua_State* L, int nresults, int n) = nullptr;
     Udata* (*newUserdata)(lua_State* L, size_t s, int tag) = nullptr;
-#if LUA_VECTOR_SIZE == 4
-    LuauVector* (*newVector)(lua_State* L, double x, double y, double z, double w) = nullptr;
-#else
-    LuauVector* (*newVector)(lua_State* L, double x, double y, double z) = nullptr;
+#if LUA_VECTOR_DOUBLE == 1
+    DoubleVectorLanes* (*ensureStackLanes)(lua_State* L) = nullptr;
+    TableLanes* (*getTableArrLanes)(lua_State* L, LuaTable* t) = nullptr;
+    void (*copyVecPtr2Stack)(lua_State* L, TValue* dst, const double* src) = nullptr;
+    void (*copyVecPtr2Table)(lua_State* L, LuaTable* t, TValue* dst, const double* src) = nullptr;
+    void (*copyVecPtr2Upval)(lua_State* L, UpVal* uv, const double* src) = nullptr;
+    void (*copyVecPtr2Closure)(lua_State* L, Closure* cl, TValue* dst, const double* src) = nullptr;
+    void (*copyVecPtr2Object)(lua_State* L, LuauObject* obj, TValue* dst, const double* src) = nullptr;
+    void (*copyRange2TableArr)(lua_State* L, LuaTable* t, TValue* dst, const TValue* src, int count) = nullptr;
 #endif
     void (*getImport)(lua_State* L, StkId res, unsigned id, unsigned pc) = nullptr;
 

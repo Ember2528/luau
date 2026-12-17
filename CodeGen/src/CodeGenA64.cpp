@@ -216,7 +216,7 @@ static EntryLocations buildEntryFunction(AssemblyBuilderA64& build, UnwindBuilde
     if (build.features & Feature_PtrAuthRet)
         build.pacibsp();
 
-    build.sub(sp, sp, uint16_t(kStackSize));
+    build.sub(sp, sp, uint16_t(kEntryStackSize));
     build.stp(x29, x30, mem(sp)); // fp, lr
 
     // stash non-volatile registers used for execution environment
@@ -257,7 +257,7 @@ static EntryLocations buildEntryFunction(AssemblyBuilderA64& build, UnwindBuilde
     build.ldp(x21, x22, mem(sp, 32));
     build.ldp(x19, x20, mem(sp, 16));
     build.ldp(x29, x30, mem(sp)); // fp, lr
-    build.add(sp, sp, uint16_t(kStackSize));
+    build.add(sp, sp, uint16_t(kEntryStackSize));
 
     if (build.features & Feature_PtrAuthRet)
         build.retab(); // Authenticate the LR signed by pacibsp in the prologue, then return
@@ -266,7 +266,7 @@ static EntryLocations buildEntryFunction(AssemblyBuilderA64& build, UnwindBuilde
 
     // Our entry function is special, it spans the whole remaining code area
     unwind.startFunction();
-    unwind.prologueA64(prologueSize, kStackSize, {x29, x30, x19, x20, x21, x22, x23, x24, x25});
+    unwind.prologueA64(prologueSize, kEntryStackSize, {x29, x30, x19, x20, x21, x22, x23, x24, x25});
     unwind.finishFunction(build.getLabelOffset(locations.start), kFullBlockFunction);
 
     return locations;
@@ -358,6 +358,223 @@ void assembleHelpers(LogBuilder* logger, AssemblyBuilderA64& build, ModuleHelper
         logger->append("; continueCall\n");
     build.setLabel(helpers.continueCall);
     emitContinueCall(build, helpers);
+
+#if LUA_VECTOR_DOUBLE == 1
+    // copyVec2Stack: x0 = TValue* dst, x1 = const double* srcPtr, x30 = lr
+    {
+        if (logger)
+            logger->append("; copyVec2Stack\n");
+        build.setLabel(helpers.copyVec2Stack);
+        Label notYetVec, slowCall;
+        emitLoadTagA64(build, x2, mem(x0, kTagLoadOffset));
+        emitCompareTagA64(build, w2, LUA_TVECTOR);
+        build.b(ConditionA64::NotEqual, notYetVec);
+
+        build.ldr(x2, mem(x0, offsetof(TValue, value)));
+        emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ldr(q0, mem(x1, 0));
+        build.ldr(q1, mem(x1, 16));
+        build.str(q0, mem(x2, 0));
+        build.str(q1, mem(x2, 16));
+        emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ret();
+
+        build.setLabel(notYetVec);
+        build.ldr(x2, mem(rState, offsetof(lua_State, stacklanes)));
+        build.cbz(x2, slowCall);
+
+        build.ldr(x3, mem(rState, offsetof(lua_State, stack)));
+        build.sub(x3, x0, x3);
+        build.add(x2, x2, x3, 1);
+        emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ldr(q0, mem(x1, 0));
+        build.ldr(q1, mem(x1, 16));
+        build.str(q0, mem(x2, 0));
+        build.str(q1, mem(x2, 16));
+        build.str(x2, mem(x0, offsetof(TValue, value)));
+        emitStoreTagImmA64(build, x3, mem(x0, kTagLoadOffset), LUA_TVECTOR);
+        emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ret();
+
+        build.setLabel(slowCall);
+        build.str(x30, sTemporary);
+        emitSaveColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+        build.mov(x2, x1);
+        build.mov(x1, x0);
+        build.mov(x0, rState);
+        build.ldr(x4, mem(rNativeContext, offsetof(NativeContext, copyVecPtr2Stack)));
+        build.blr(x4);
+        emitRestoreColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+        build.ldr(x30, sTemporary);
+        build.ret();
+    }
+
+    // copyVec2Upval: x0 = UpVal* uv, x1 = const double* srcPtr, x30 = lr
+    {
+        if (logger)
+            logger->append("; copyVec2Upval\n");
+        build.setLabel(helpers.copyVec2Upval);
+        Label slowCall;
+        build.ldr(x2, mem(x0, offsetof(UpVal, v)));
+        emitLoadTagA64(build, x3, mem(x2, kTagLoadOffset));
+        emitCompareTagA64(build, w3, LUA_TVECTOR);
+        build.b(ConditionA64::NotEqual, slowCall);
+
+        build.ldr(x2, mem(x2, offsetof(TValue, value)));
+        emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ldr(q0, mem(x1, 0));
+        build.ldr(q1, mem(x1, 16));
+        build.str(q0, mem(x2, 0));
+        build.str(q1, mem(x2, 16));
+        emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+        build.ret();
+
+        build.setLabel(slowCall);
+        build.str(x30, sTemporary);
+        emitSaveColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+        build.mov(x2, x1);
+        build.mov(x1, x0);
+        build.mov(x0, rState);
+        build.ldr(x4, mem(rNativeContext, offsetof(NativeContext, copyVecPtr2Upval)));
+        build.blr(x4);
+        emitRestoreColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+        build.ldr(x30, sTemporary);
+        build.ret();
+    }
+
+    // Shared heap & table tails: x0 = dst, x1 = owner, x2 = srcPtr, x3 = tl or helperOffset
+    Label copyVec2TableOverwrite, copyVec2TableMruCheck, checkSlot1, haveTlInX3, tableBumpMiss, tableBumpSlow;
+    Label copyVec2HeapCommon, copyVec2HeapSlowFromTemp, copyVec2HeapSlow;
+
+    // copyVec2Table{Generic,Node,Arr}: x0 = dst, x1 = owner, x2 = srcPtr, x30 = lr
+    if (logger)
+        logger->append("; copyVec2TableGeneric\n");
+    build.setLabel(helpers.copyVec2TableGeneric);
+    build.b(copyVec2TableMruCheck);
+
+    if (logger)
+        logger->append("; copyVec2TableNode\n");
+    build.setLabel(helpers.copyVec2TableNode);
+    build.b(copyVec2TableMruCheck);
+
+    if (logger)
+        logger->append("; copyVec2TableArr\n");
+    build.setLabel(helpers.copyVec2TableArr);
+
+    build.setLabel(copyVec2TableMruCheck);
+    emitLoadTagA64(build, x3, mem(x0, kTagLoadOffset));
+    emitCompareTagA64(build, w3, LUA_TVECTOR);
+    build.b(ConditionA64::Equal, copyVec2TableOverwrite);
+
+    build.ldr(x3, mem(rGlobalState, int32_t(offsetof(global_State, lastlanetable))));
+    build.cmp(x3, x1);
+    build.b(ConditionA64::NotEqual, checkSlot1);
+    build.ldr(x3, mem(rGlobalState, int32_t(offsetof(global_State, lasttablelanes))));
+    build.b(haveTlInX3);
+
+    build.setLabel(checkSlot1);
+    build.ldr(x3, mem(rGlobalState, int32_t(offsetof(global_State, lastlanetable) + sizeof(void*))));
+    build.cmp(x3, x1);
+    build.b(ConditionA64::NotEqual, tableBumpSlow);
+    build.ldr(x3, mem(rGlobalState, int32_t(offsetof(global_State, lasttablelanes) + sizeof(void*))));
+    build.b(haveTlInX3);
+
+    // copyVec2TableArrWithLanes: x0 = dst, x1 = owner, x2 = srcPtr, x3 = TableLanes* tl, x30 = lr
+    if (logger)
+        logger->append("; copyVec2TableArrWithLanes\n");
+    build.setLabel(helpers.copyVec2TableArrWithLanes);
+    build.str(x1, mem(sp, coldSimdSlotOffsetA64(2)));
+    emitLoadTagA64(build, x1, mem(x0, kTagLoadOffset));
+    emitCompareTagA64(build, w1, LUA_TVECTOR);
+    build.b(ConditionA64::Equal, copyVec2TableOverwrite);
+    build.ldr(x1, mem(sp, coldSimdSlotOffsetA64(2)));
+
+    build.setLabel(haveTlInX3);
+    build.cbz(x3, tableBumpSlow);
+    build.str(x1, mem(sp, coldSimdSlotOffsetA64(2)));
+    build.str(x2, mem(sp, coldSimdSlotOffsetA64(3)));
+    build.ldr(x1, mem(x3, offsetof(TableLanes, bumpcur)));
+    build.ldr(x2, mem(x3, offsetof(TableLanes, bumpend)));
+    build.cmp(x1, x2);
+    build.b(ConditionA64::UnsignedGreaterEqual, tableBumpMiss);
+
+    build.add(x2, x1, uint16_t(sizeof(DoubleVectorLanes)));
+    build.str(x2, mem(x3, offsetof(TableLanes, bumpcur)));
+    build.ldr(x2, mem(sp, coldSimdSlotOffsetA64(3)));
+    emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ldr(q0, mem(x2, 0));
+    build.ldr(q1, mem(x2, 16));
+    build.str(q0, mem(x1, 0));
+    build.str(q1, mem(x1, 16));
+    build.str(x1, mem(x0, offsetof(TValue, value)));
+    emitStoreTagImmA64(build, x3, mem(x0, kTagLoadOffset), LUA_TVECTOR);
+    emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ret();
+
+    build.setLabel(tableBumpMiss);
+    build.ldr(x1, mem(sp, coldSimdSlotOffsetA64(2)));
+    build.ldr(x2, mem(sp, coldSimdSlotOffsetA64(3)));
+    build.setLabel(tableBumpSlow);
+    build.mov(x3, int32_t(offsetof(NativeContext, copyVecPtr2Table)));
+    build.b(copyVec2HeapSlow);
+
+    build.setLabel(copyVec2TableOverwrite);
+    build.ldr(x3, mem(x0, offsetof(TValue, value)));
+    emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ldr(q0, mem(x2, 0));
+    build.ldr(q1, mem(x2, 16));
+    build.str(q0, mem(x3, 0));
+    build.str(q1, mem(x3, 16));
+    emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ret();
+
+    auto emitHeapKindHelper = [&](const char* name, Label& label, int32_t helperOffset)
+    {
+        if (logger)
+            logger->formatAppend("; %s\n", name);
+        build.setLabel(label);
+        build.mov(x3, helperOffset);
+        build.b(copyVec2HeapCommon);
+    };
+
+    emitHeapKindHelper("copyVec2Closure", helpers.copyVec2Closure, int32_t(offsetof(NativeContext, copyVecPtr2Closure)));
+    emitHeapKindHelper("copyVec2Object", helpers.copyVec2Object, int32_t(offsetof(NativeContext, copyVecPtr2Object)));
+
+    if (logger)
+        logger->append("; copyVec2HeapCommon\n");
+    build.setLabel(copyVec2HeapCommon);
+    build.str(x3, sTemporary);
+    emitLoadTagA64(build, x3, mem(x0, kTagLoadOffset));
+    emitCompareTagA64(build, w3, LUA_TVECTOR);
+    build.b(ConditionA64::NotEqual, copyVec2HeapSlowFromTemp);
+
+    build.ldr(x3, mem(x0, offsetof(TValue, value)));
+    emitSaveColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ldr(q0, mem(x2, 0));
+    build.ldr(q1, mem(x2, 16));
+    build.str(q0, mem(x3, 0));
+    build.str(q1, mem(x3, 16));
+    emitRestoreColdRegsA64(build, 0, kFastScratchSimdA64);
+    build.ret();
+
+    build.setLabel(copyVec2HeapSlowFromTemp);
+    build.ldr(x3, sTemporary);
+
+    if (logger)
+        logger->append("; copyVec2HeapSlow\n");
+    build.setLabel(copyVec2HeapSlow);
+    build.str(x30, sTemporary);
+    emitSaveColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+    build.add(x4, rNativeContext, x3);
+    build.ldr(x4, mem(x4, 0));
+    build.mov(x3, x2);
+    build.mov(x2, x0);
+    build.mov(x0, rState);
+    build.blr(x4);
+    emitRestoreColdRegsA64(build, kRemainingVolGprA64, kVolSimdMaskA64);
+    build.ldr(x30, sTemporary);
+    build.ret();
+#endif
 }
 
 } // namespace A64

@@ -200,6 +200,7 @@ public:
     void vdpps(OperandX64 dst, OperandX64 src1, OperandX64 src2, uint8_t mask);
     void vfmadd213ps(OperandX64 dst, OperandX64 src1, OperandX64 src2);
     void vfmadd213pd(OperandX64 dst, OperandX64 src1, OperandX64 src2);
+    void vzeroupper();
 
     // Run final checks
     bool finalize();
