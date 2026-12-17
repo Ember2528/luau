@@ -1081,6 +1081,154 @@ void luaV_clonetablelanes(lua_State* L, LuaTable* dst, const LuaTable* src)
     mruputtable(L->global, dst, dsttl);
 }
 
+void luaV_demotedensevectable(lua_State* L, LuaTable* t)
+{
+    LUAU_ASSERT(luai_isdensevecarray(t) && t->sizearray == 0);
+
+    DenseVecArrayHeader* hdr = luai_densevechdr(t);
+    int cap = hdr->capacity;
+    int oldboundary = hdr->boundary;
+    const DoubleVectorLanes* srclanes = reinterpret_cast<const DoubleVectorLanes*>(hdr + 1);
+
+    int livevecs = 0;
+    for (int i = 0; i < cap; ++i)
+    {
+        if (!luai_isdensehole(&srclanes[i]))
+            livevecs++;
+    }
+
+    TValue* newarray = luaM_newarray(L, cap, TValue, t->memcat);
+
+    if (livevecs == 0)
+    {
+        for (int i = 0; i < cap; ++i)
+            setnilvalue(&newarray[i]);
+
+        t->array = newarray;
+        t->sizearray = cap;
+        t->marked &= uint8_t(~MARK_VEC_DENSE_ARRAY);
+        if (t->node == &luaH_dummynode && t->aboundary <= 0)
+            t->aboundary = 0;
+
+        luaM_free_(L, hdr, luai_densevecarraybytes(cap), t->memcat);
+        return;
+    }
+
+    TableLaneChunk* newhead = nullptr;
+    TableLaneChunk* newtail = nullptr;
+    uint32_t newchunkcount = 0;
+    uint32_t rem = uint32_t(livevecs);
+
+    while (rem > 0)
+    {
+        uint32_t chunkcap = rem > uint32_t(TABLE_LANE_MAX_CHUNK_SLOTS) ? uint32_t(TABLE_LANE_MAX_CHUNK_SLOTS) : rem;
+        TableLaneChunk* chunk = static_cast<TableLaneChunk*>(luaM_trynew_(L, tablelanechunkbytes(chunkcap), t->memcat));
+        if (chunk == nullptr)
+        {
+            freechunkchain(L, t->memcat, newhead);
+            luaM_freearray(L, newarray, cap, TValue, t->memcat);
+            luaD_throw(L, LUA_ERRMEM);
+        }
+
+        chunk->next = newhead;
+        chunk->capacity = chunkcap;
+        chunk->pad = 0;
+        chunk->markbits = 0;
+        if (newtail == nullptr)
+            newtail = chunk;
+        newhead = chunk;
+        newchunkcount++;
+        rem -= chunkcap;
+    }
+
+    TableLanes* existingtl = (t->marked & MARK_VEC_TABLE_LANES) ? luaV_findtablelanes(L, t) : nullptr;
+    TableLanes* tl = existingtl;
+    uint32_t sizenodetbl = uint32_t(t->node != &luaH_dummynode ? sizenode(t) : 0);
+
+    if (existingtl == nullptr)
+    {
+        tl = static_cast<TableLanes*>(luaM_trynew_(L, sizeof(TableLanes), t->memcat));
+        if (tl == nullptr || !luaV_objlanemapinsert(L, L->global->objlanes, t, tl))
+        {
+            if (tl != nullptr)
+                luaM_free_(L, tl, sizeof(TableLanes), t->memcat);
+            freechunkchain(L, t->memcat, newhead);
+            luaM_freearray(L, newarray, cap, TValue, t->memcat);
+            luaD_throw(L, LUA_ERRMEM);
+        }
+
+        uint32_t initthresh = (uint32_t(cap) + sizenodetbl) / 2u;
+        if (initthresh < 64u)
+            initthresh = 64u;
+        if (uint32_t(livevecs) + 64u > initthresh)
+            initthresh = uint32_t(livevecs) + 64u;
+
+        tl->bumpcur = newhead->slots + newhead->capacity;
+        tl->bumpend = tl->bumpcur;
+        tl->freelist = nullptr;
+        tl->chunks = newhead;
+        tl->totalslots = uint32_t(livevecs);
+        tl->sweepthreshold = initthresh;
+        tl->chunkcount = newchunkcount;
+        tl->nextchunkslots = TABLE_LANE_MAX_CHUNK_SLOTS;
+        mruputtable(L->global, t, tl);
+    }
+    else
+    {
+        if (existingtl->chunks == nullptr)
+        {
+            existingtl->chunks = newhead;
+            existingtl->bumpcur = newhead->slots + newhead->capacity;
+            existingtl->bumpend = existingtl->bumpcur;
+        }
+        else
+        {
+            newtail->next = existingtl->chunks->next;
+            existingtl->chunks->next = newhead;
+        }
+        existingtl->totalslots += uint32_t(livevecs);
+        existingtl->chunkcount += newchunkcount;
+
+        uint32_t minthresh = existingtl->totalslots + (uint32_t(cap) + sizenodetbl) / 2u + 64u;
+        if (minthresh > existingtl->sweepthreshold)
+            existingtl->sweepthreshold = minthresh;
+    }
+
+    TableLaneChunk* fillchunk = newhead;
+    uint32_t fillidx = 0;
+
+    for (int i = 0; i < cap; ++i)
+    {
+        if (luai_isdensehole(&srclanes[i]))
+        {
+            setnilvalue(&newarray[i]);
+            continue;
+        }
+
+        if (fillidx >= fillchunk->capacity)
+        {
+            fillchunk = fillchunk->next;
+            fillidx = 0;
+        }
+
+        double* newptr = fillchunk->slots[fillidx++].v;
+        memcpy(newptr, srclanes[i].v, sizeof(DoubleVectorLanes));
+        newarray[i].value.vptr = newptr;
+        newarray[i].tt.bits = LUA_NANTAG_DOUBLE_VEC;
+    }
+
+    LUAU_ASSERT(fillchunk == newtail && fillidx == newtail->capacity);
+
+    t->array = newarray;
+    t->sizearray = cap;
+    t->marked = uint8_t((t->marked & ~MARK_VEC_DENSE_ARRAY) | MARK_VEC_TABLE_LANES);
+    if (t->node == &luaH_dummynode && t->aboundary <= 0)
+        t->aboundary = -int(oldboundary);
+
+    L->global->hasdoublevectors = 1;
+    luaM_free_(L, hdr, luai_densevecarraybytes(cap), t->memcat);
+}
+
 void luaV_freetablelanes(lua_State* L, LuaTable* t)
 {
     LUAU_ASSERT((t->marked & MARK_VEC_TABLE_LANES) != 0);

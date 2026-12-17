@@ -24,6 +24,19 @@ struct TValueTemp;
 // Bit 4 on LuaTable is already reserved by VECKEYSIDECARMASK (trailing contiguous vector/lud96/fathandle key sidecar).
 // Zero struct bloat on LuaTable, Closure, LuauClass, LuauObject, and UpVal; scalar containers never set these.
 #define MARK_VEC_TABLE_LANES (1u << 5)
+#define MARK_VEC_UNTYPED_ARRAY (1u << 6)
+#define MARK_VEC_DENSE_ARRAY (1u << 7)
+#define MARK_VEC_ARRAY_STATE (MARK_VEC_UNTYPED_ARRAY | MARK_VEC_DENSE_ARRAY)
+
+static const int DENSE_UNTYPED_MIN_SIZE = 16;
+static const uint64_t DENSE_DOUBLE_HOLE_BITS = 0xfff8000000000001ULL;
+
+struct DenseVecArrayHeader
+{
+    int capacity;
+    int boundary;
+    uint64_t pad[3];
+};
 
 // Closure / LuauClass / LuauObject owner-local lane presence bit.
 #define MARK_OBJ_LANES (1u << 5)
@@ -164,6 +177,7 @@ LUAI_FUNC void luaV_copyvec2tablearr(lua_State* L, LuaTable* t, int idx, const l
 LUAI_FUNC void luaV_copyvec2tablenode(lua_State* L, LuaTable* t, lua_TValue* dst, const lua_TValue* src);
 LUAI_FUNC void luaV_filltablearrvec(lua_State* L, LuaTable* t, int count, const lua_TValue* src);
 LUAI_FUNC void luaV_clonetablelanes(lua_State* L, LuaTable* dst, const LuaTable* src);
+LUAI_FUNC void luaV_demotedensevectable(lua_State* L, LuaTable* t);
 LUAI_FUNC void luaV_freetablelanes(lua_State* L, LuaTable* t);
 LUAI_FUNC size_t luaV_tablelanebytes(const global_State* g, const LuaTable* t);
 LUAI_FUNC void luaV_settabledoublevec(lua_State* L, LuaTable* t, const char* field, double x, double y, double z, double w);
