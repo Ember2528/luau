@@ -6,6 +6,7 @@
 #include "Luau/IrBuilder.h"
 
 #include "BitUtils.h"
+#include "EmitCommon.h"
 #include "Luau/IrData.h"
 #include "Luau/SmallVector.h"
 #include "NativeState.h"
@@ -2116,11 +2117,53 @@ bool isEntryBlock(const IrBlock& block)
     return block.useCount == 0 && block.kind != IrBlockKind::Dead;
 }
 
+bool isInlineVectorProducer(IrCmd cmd)
+{
+    switch (cmd)
+    {
+    case IrCmd::ADD_VEC:
+    case IrCmd::SUB_VEC:
+    case IrCmd::MUL_VEC:
+    case IrCmd::DIV_VEC:
+    case IrCmd::IDIV_VEC:
+    case IrCmd::MULADD_VEC:
+    case IrCmd::UNM_VEC:
+    case IrCmd::MIN_VEC:
+    case IrCmd::MAX_VEC:
+    case IrCmd::FLOOR_VEC:
+    case IrCmd::CEIL_VEC:
+    case IrCmd::ABS_VEC:
+    case IrCmd::SELECT_VEC:
+    case IrCmd::FLOAT_TO_VEC:
+    case IrCmd::TAG_VECTOR:
+    case IrCmd::BUFFER_READVECTOR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isLocallySafeInlineVector(IrFunction& function, const IrInst& inst)
+{
+    if (inst.cmd == IrCmd::TAG_VECTOR)
+        return true;
+
+#if LUA_NANTAG_INLINE_VEC
+    if (inst.cmd == IrCmd::ABS_VEC)
+        return true;
+
+    if (inst.cmd == IrCmd::BUFFER_READVECTOR)
+        return inst.ops.size() > 3 && inst.ops[3].kind == IrOpKind::Constant && function.intOp(inst.ops[3]) < 4;
+#endif
+
+    return false;
+}
+
 std::optional<uint8_t> tryGetOperandTag(IrFunction& function, IrOp op)
 {
     if (IrInst* arg = function.asInstOp(op))
     {
-        if (arg->cmd == IrCmd::TAG_VECTOR)
+        if (isLocallySafeInlineVector(function, *arg))
             return LUA_TVECTOR;
 
         if (arg->cmd == IrCmd::LOAD_TVALUE && HAS_OP_C(*arg))

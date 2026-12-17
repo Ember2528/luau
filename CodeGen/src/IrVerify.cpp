@@ -1,0 +1,103 @@
+// This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
+#include "CodeGenLower.h"
+
+#include "Luau/IrData.h"
+#include "Luau/IrUtils.h"
+
+#include "lobject.h"
+
+#include <vector>
+
+namespace Luau
+{
+namespace CodeGen
+{
+
+#if LUA_NANTAG
+
+// Mandatory pre-lowering safety verifier (always enforced in Debug and Release):
+// Under 16-byte NaN-tagging, every SSA value stored as a 16-byte TValue (STORE_TVALUE,
+// SET_UPVALUE) or inspected as a tagged TValue (SELECT_IF_TRUTHY) must come from a closed
+// whitelist of TValue-safe producers, and every constant-tag store must write an in-range
+// tag, so no optimization bug can forge a tag or GCO pointer.
+bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks)
+{
+    const size_t numInsts = function.instructions.size();
+    std::vector<uint8_t> safeTValue(numInsts, 0);
+
+    auto isSafeOp = [&](IrOp op) -> bool
+    {
+        return op.kind == IrOpKind::Inst && op.index < numInsts && safeTValue[op.index] != 0;
+    };
+
+    for (uint32_t blockIndex : sortedBlocks)
+    {
+        const IrBlock& block = function.blocks[blockIndex];
+        if (block.kind == IrBlockKind::Dead)
+            continue;
+
+        for (uint32_t index = block.start; index <= block.finish; ++index)
+        {
+            IrInst& inst = function.instructions[index];
+            if (isPseudo(inst.cmd))
+                continue;
+
+#if LUA_NANTAG_INLINE_VEC
+            if (isLocallySafeInlineVector(function, inst))
+            {
+                safeTValue[index] = 1;
+                continue;
+            }
+#endif
+
+            switch (inst.cmd)
+            {
+            case IrCmd::LOAD_TVALUE:
+            case IrCmd::GET_UPVALUE:
+                safeTValue[index] = 1;
+                break;
+            case IrCmd::SELECT_IF_TRUTHY:
+                if (!isSafeOp(OP_A(inst)) || !isSafeOp(OP_B(inst)) || !isSafeOp(OP_C(inst)))
+                    return false;
+                safeTValue[index] = 1;
+                break;
+            case IrCmd::STORE_TVALUE:
+            case IrCmd::SET_UPVALUE:
+                if (!isSafeOp(OP_B(inst)))
+                    return false;
+                break;
+            case IrCmd::STORE_TAG:
+            case IrCmd::STORE_SPLIT_TVALUE:
+            {
+                if (OP_B(inst).kind != IrOpKind::Constant || function.constOp(OP_B(inst)).kind != IrConstKind::Tag)
+                    return false;
+                uint8_t tag = function.constOp(OP_B(inst)).valueTag;
+                if (inst.cmd == IrCmd::STORE_SPLIT_TVALUE && LUA_NANTAG_INLINE_VEC && tag == LUA_TVECTOR)
+                    return false;
+                if (tag >= LUA_T_COUNT && !(tag == LUA_TUPVAL && OP_A(inst).kind == IrOpKind::Inst))
+                    return false;
+                break;
+            }
+            case IrCmd::STORE_VECTOR:
+#if LUA_NANTAG_INLINE_VEC
+                if (HAS_OP_E(inst) && (OP_E(inst).kind != IrOpKind::Constant || function.constOp(OP_E(inst)).kind != IrConstKind::Tag ||
+                                       function.constOp(OP_E(inst)).valueTag != LUA_TVECTOR))
+                    return false;
+                break;
+#else
+                // Inline float STORE_VECTOR is invalid when LUA_TVECTOR is a heap GC LuauVector*
+                return false;
+#endif
+            default:
+                break;
+            }
+        }
+    }
+
+    return true;
+}
+
+#endif
+
+} // namespace CodeGen
+} // namespace Luau
