@@ -106,6 +106,9 @@
 #define LUA_LUTAG_LIMIT 128
 #endif
 
+// number of fast NaNTag slots for user-defined LuauObject classes (0..LUA_OBJECT_FAST_SLOTS-1)
+#define LUA_OBJECT_FAST_SLOTS 8
+
 // upper bound for number of size classes used by page allocator
 #ifndef LUA_SIZECLASSES
 #define LUA_SIZECLASSES 40
