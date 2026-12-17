@@ -133,6 +133,7 @@ LuauExtState* luaE_ensureextstate(lua_State* L)
 
     void* mem = luaM_new_(L, sizeof(LuauExtState), 0);
     LuauExtState* ext = new (mem) LuauExtState();
+    memset(ext->udatafastslot, 0xff, sizeof(ext->udatafastslot));
     g->ext = ext;
     return ext;
 }

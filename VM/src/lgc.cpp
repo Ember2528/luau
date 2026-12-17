@@ -230,8 +230,10 @@ static void finishGcCycleMetrics(global_State* g)
 static void removeentry(LuaNode* n)
 {
     LUAU_ASSERT(ttisnil(gval(n)));
-    if (iscollectable(gkey(n)))
-        setttype(gkey(n), LUA_TDEADKEY); // dead key; remove it
+    if (ttisfathandle(gkey(n)))
+        gkey(n)->tt.bits = LUA_NANTAG_DEADFATHANDLE_BASE + uint32_t(fathandlekind(gkey(n)));
+    else if (iscollectable(gkey(n)))
+        gkey(n)->tt.bits = LUA_NANTAG_DEADKEY; // dead key; remove strong reference while preserving gc ptr for next()
 }
 
 static void reallymarkobject(global_State* g, GCObject* o)
@@ -368,9 +370,11 @@ static int traversetable(global_State* g, LuaTable* h)
     while (i--)
     {
         LuaNode* n = gnode(h, i);
-        LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
+        LUAU_ASSERT(!luai_isdeadkey(gkey(n)) || ttisnil(gval(n)));
         if (ttisnil(gval(n)))
-            removeentry(n); // remove empty entries
+        {
+            removeentry(n);
+        }
         else
         {
             LUAU_ASSERT(!ttisnil(gkey(n)));
@@ -929,6 +933,28 @@ static void marktaggetmt(global_State* g)
     {
         if (g->udatamt[i])
             markobject(g, g->udatamt[i]);
+    }
+    if (LUAU_UNLIKELY(g->ext != NULL))
+    {
+        LuauExtState* ext = g->ext;
+        for (int i = 0; i < LUA_LUTAG_FAST_LIMIT; i++)
+        {
+            if (ext->ludmt[i])
+                markobject(g, ext->ludmt[i]);
+            lua_UdataDirectAccessData& luddirect = ext->luddirect[i];
+            markvalue(g, &luddirect.indextm);
+            markvalue(g, &luddirect.newindextm);
+            markvalue(g, &luddirect.namecalltm);
+            if (ext->luddirectfields[i])
+                markobject(g, ext->luddirectfields[i]);
+        }
+        for (int i = 0; i < LUA_FATHANDLE_KIND_LIMIT; i++)
+        {
+            if (ext->fathandlemt[i])
+                markobject(g, ext->fathandlemt[i]);
+            if (ext->fathandledirectfields[i])
+                markobject(g, ext->fathandledirectfields[i]);
+        }
     }
 }
 

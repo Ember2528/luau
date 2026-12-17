@@ -123,6 +123,25 @@ static LuaNode* hashpointer(const LuaTable* t, const void* p)
     return hashpow2(t, h);
 }
 
+static LUAU_FORCEINLINE uint32_t hashpointer96bits(uint64_t lo, uint32_t hi)
+{
+    unsigned int h = unsigned(lo) ^ unsigned(lo >> 32) ^ (hi * 0x9e3779b1u);
+    if (!ALT_HASH_FUNCTION)
+    {
+        h ^= h >> 16;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        h *= 0xc2b2ae35u;
+        h ^= h >> 16;
+    }
+    return h;
+}
+
+static LUAU_FORCEINLINE LuaNode* hashpointer96(const LuaTable* t, uint64_t lo, uint32_t hi)
+{
+    return hashpow2(t, hashpointer96bits(lo, hi));
+}
+
 static LuaNode* hashnum(const LuaTable* t, double n)
 {
     static_assert(sizeof(double) == sizeof(unsigned int) * 2, "expected a 8-byte double");
@@ -229,8 +248,10 @@ static LuaNode* mainposition(const LuaTable* t, const TValue* key)
     case LUA_TBOOLEAN:
         return hashboolean(t, bvalue(key));
     case LUA_TLIGHTUSERDATA:
-        return hashpointer(t, pvalue(key));
+        return ttisfastlud(key) ? hashpointer96(t, luai_ludlo64(key), uint32_t(key->extra)) : hashpointer(t, pvalue(key));
     default:
+        if (LUAU_UNLIKELY(ttisfathandle(key)))
+            return hashpointer96(t, uint64_t(uintptr_t(gcvalue(key))), uint32_t(key->extra));
         return hashpointer(t, gcvalue(key));
     }
 }
@@ -295,14 +316,28 @@ LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, double rhs)
 
 struct LightUserdataVal
 {
-    void* p;
+    uint64_t lo;
     int extra;
+    uint32_t ttbits;
 };
 
 template<typename Obj>
 LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, LightUserdataVal rhs)
 {
-    return pvalue(lhs) == rhs.p && lightuserdatatag(lhs) == rhs.extra;
+    return lhs->tt.bits == rhs.ttbits && luai_ludlo64(lhs) == rhs.lo && lhs->extra == rhs.extra;
+}
+
+struct FatHandleVal
+{
+    GCObject* gc;
+    uint32_t subid;
+    uint32_t ttbits;
+};
+
+template<typename Obj>
+LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, FatHandleVal rhs)
+{
+    return lhs->tt.bits == rhs.ttbits && lhs->value.gc == rhs.gc && uint32_t(lhs->extra) == rhs.subid;
 }
 
 template<typename Obj>
@@ -314,7 +349,7 @@ LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, const LUA_VECTOR_TYPE* rhs)
 template<typename Obj>
 LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, GCObject* rhs)
 {
-    return gcvalue(lhs) == rhs;
+    return !ttisfathandle(lhs) && gcvalue(lhs) == rhs;
 }
 
 // Lookup a node in the main position of the key or look through the node chain
@@ -422,7 +457,14 @@ static int findindex(lua_State* L, LuaTable* t, StkId key)
                 const TKey* nk = gkey(cand);
                 if (luaO_rawequalObj(nk, key))
                     return true;
-                return nk->tt.bits == LUA_NANTAG_DEADKEY && iscollectable(key) && nk->value.gc == gcvalue(key);
+                if (luai_isdeadfathandlekey(nk))
+                {
+                    if (!ttisfathandle(key))
+                        return false;
+                    uint32_t deadkind = nk->tt.bits - LUA_NANTAG_DEADFATHANDLE_BASE;
+                    return deadkind == uint32_t(fathandlekind(key)) && nk->value.gc == key->value.gc && nk->extra == key->extra;
+                }
+                return nk->tt.bits == LUA_NANTAG_DEADKEY && iscollectable(key) && !ttisfathandle(key) && nk->value.gc == gcvalue(key);
             }
         );
         if (found != nullptr)
@@ -480,13 +522,19 @@ int luaH_rawfind(LuaTable* t, int startpos, StkId value)
         index = rawfindarray(t, startpos, bvalue(value), LUA_TBOOLEAN);
         break;
     case LUA_TLIGHTUSERDATA:
-        index = rawfindarray(t, startpos, LightUserdataVal{pvalue(value), lightuserdatatag(value)}, LUA_TLIGHTUSERDATA);
+        index = rawfindarray(t, startpos, LightUserdataVal{luai_ludlo64(value), value->extra, value->tt.bits}, LUA_TLIGHTUSERDATA);
         break;
     case LUA_TNUMBER:
         index = rawfindarray(t, startpos, nvalue(value), LUA_TNUMBER);
         break;
     case LUA_TVECTOR:
         index = rawfindarray(t, startpos, (const LUA_VECTOR_TYPE*)vvalue(value), LUA_TVECTOR);
+        break;
+    case LUA_TUSERDATA:
+        if (ttisfathandle(value))
+            index = rawfindarray(t, startpos, FatHandleVal{gcvalue(value), uint32_t(value->extra), value->tt.bits}, LUA_TUSERDATA);
+        else
+            index = rawfindarray(t, startpos, gcvalue(value), LUA_TUSERDATA);
         break;
     default:
         index = rawfindarray(t, startpos, gcvalue(value), ttype(value));
@@ -1058,6 +1106,51 @@ static TValue* reinsertkey(lua_State* L, LuaTable* t, const TValue* key, bool ch
     return gval(mp);
 }
 
+static LUAU_NOINLINE LuaNode* allocchainslot(lua_State* L, LuaTable* t, uint32_t h)
+{
+    LuaNode* mp = hashpow2(t, h);
+    if (!ttisnil(gval(mp)) || mp == dummynode)
+    {
+        LuaNode* n = getfreepos(t);
+        if (n == nullptr)
+        {
+            resize(L, t, t->sizearray, hashslotsused(t) + 1);
+            mp = hashpow2(t, h);
+            if (!ttisnil(gval(mp)))
+                mp = newcollidingkey(L, t, mp, getfreepos(t));
+        }
+        else
+        {
+            mp = newcollidingkey(L, t, mp, n);
+        }
+    }
+    return mp;
+}
+
+static LUAU_NOINLINE TValue* newfastludkey(lua_State* L, LuaTable* t, const TValue* key)
+{
+    LUAU_ASSERT(ttisfastlud(key));
+    TValue kcopy = *key;
+    uint32_t h = hashpointer96bits(luai_ludlo64(&kcopy), uint32_t(kcopy.extra));
+    LuaNode* mp = allocchainslot(L, t, h);
+    mp->key = kcopy;
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
+static LUAU_NOINLINE TValue* newfathandlekey(lua_State* L, LuaTable* t, const TValue* key)
+{
+    LUAU_ASSERT(ttisfathandle(key));
+    TValue kcopy = *key;
+    uint32_t h = hashpointer96bits(uint64_t(uintptr_t(kcopy.value.gc)), uint32_t(kcopy.extra));
+    LuaNode* mp = allocchainslot(L, t, h);
+    mp->key = kcopy;
+    checkliveness(L->global, &kcopy);
+    luaC_barriert(L, t, &kcopy);
+    LUAU_ASSERT(ttisnil(gval(mp)));
+    return gval(mp);
+}
+
 /*
 ** search function for integers
 */
@@ -1106,14 +1199,63 @@ const TValue* luaH_getstr(LuaTable* t, TString* key)
 */
 const TValue* luaH_getp(LuaTable* t, void* key, int tag)
 {
-    LuaNode* n = hashpointer(t, key);
+    if (unsigned(tag) < LUA_NANTAG_FAST_LUD_COUNT)
+    {
+        uint64_t lo = uint64_t(uintptr_t(key));
+        uint32_t expectedTt = LUA_NANTAG_FAST_LUD_BASE | uint32_t(tag);
+        LuaNode* found = chainfind(
+            t,
+            hashpointer96(t, lo, 0),
+            [&](const LuaNode* cand)
+            {
+                const TKey* nk = gkey(cand);
+                return nk->tt.bits == expectedTt && luai_ludlo64(nk) == lo && nk->extra == 0;
+            }
+        );
+        return found ? gval(found) : luaO_nilobject;
+    }
+
     LuaNode* found = chainfind(
         t,
-        n,
+        hashpointer(t, key),
         [&](const LuaNode* cand)
         {
             const TKey* nk = gkey(cand);
-            return ttislightuserdata(nk) && pvalue(nk) == key && lightuserdatatag(nk) == tag;
+            return nk->tt.bits == LUA_NANTAG_LUD && nk->value.p == key && nk->extra == tag;
+        }
+    );
+    return found ? gval(found) : luaO_nilobject;
+}
+
+static LUAU_FORCEINLINE const TValue* luaH_getfastlud(LuaTable* t, const TValue* key)
+{
+    uint64_t lo = luai_ludlo64(key);
+    int extra = key->extra;
+    uint32_t expectedTt = key->tt.bits;
+    LuaNode* found = chainfind(
+        t,
+        hashpointer96(t, lo, uint32_t(extra)),
+        [&](const LuaNode* cand)
+        {
+            const TKey* nk = gkey(cand);
+            return nk->tt.bits == expectedTt && luai_ludlo64(nk) == lo && nk->extra == extra;
+        }
+    );
+    return found ? gval(found) : luaO_nilobject;
+}
+
+static LUAU_FORCEINLINE const TValue* luaH_getfathandle(LuaTable* t, const TValue* key)
+{
+    GCObject* owner = gcvalue(key);
+    int extra = key->extra;
+    uint32_t expectedTt = key->tt.bits;
+    LuaNode* found = chainfind(
+        t,
+        hashpointer96(t, uint64_t(uintptr_t(owner)), uint32_t(extra)),
+        [&](const LuaNode* cand)
+        {
+            const TKey* nk = gkey(cand);
+            return nk->tt.bits == expectedTt && nk->value.gc == owner && nk->extra == extra;
         }
     );
     return found ? gval(found) : luaO_nilobject;
@@ -1146,7 +1288,9 @@ const TValue* luaH_get(LuaTable* t, const TValue* key)
     case LUA_TBOOLEAN:
         return chainsearchtagged<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
     case LUA_TLIGHTUSERDATA:
-        return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
+        if (LUAU_LIKELY(ttisfastlud(key)))
+            return luaH_getfastlud(t, key);
+        return luaH_getp(t, pvalue(key), key->extra);
     case LUA_TNUMBER:
     {
         int k;
@@ -1162,6 +1306,8 @@ const TValue* luaH_get(LuaTable* t, const TValue* key)
     case LUA_TSTRING:
         return luaH_getstr(t, tsvalue(key));
     default:
+        if (LUAU_UNLIKELY(ttisfathandle(key)))
+            return luaH_getfathandle(t, key);
         return chainsearchtagged<LUA_TGCO>(t, gcvalue(key), ttype(key));
     }
 }
@@ -1186,6 +1332,8 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
     case LUA_TBOOLEAN:
         return newkeytagged<LUA_TBOOLEAN, false>(L, t, key, bvalue(key), -1);
     case LUA_TLIGHTUSERDATA:
+        if (LUAU_LIKELY(ttisfastlud(key)))
+            return newfastludkey(L, t, key);
         return newkeytagged<LUA_TLIGHTUSERDATA, false>(L, t, key, pvalue(key), -1);
     case LUA_TNUMBER:
     {
@@ -1209,6 +1357,8 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
     case LUA_TSTRING:
         return newkeytagged<LUA_TSTRING, false>(L, t, key, tsvalue(key), -1);
     default:
+        if (LUAU_UNLIKELY(ttisfathandle(key)))
+            return newfathandlekey(L, t, key);
         return newkeytagged<LUA_TGCO, false>(L, t, key, gcvalue(key), -1);
     }
 }
@@ -1248,6 +1398,7 @@ TValue* luaH_setstr(lua_State* L, LuaTable* t, TString* key)
 
 TValue* luaH_setp(lua_State* L, LuaTable* t, void* key, int tag)
 {
+    LUAU_ASSERT(unsigned(tag) < LUA_LUTAG_LIMIT);
     const TValue* p = luaH_getp(t, key, tag);
     if (p != luaO_nilobject)
         return cast_to(TValue*, p);
@@ -1255,6 +1406,8 @@ TValue* luaH_setp(lua_State* L, LuaTable* t, void* key, int tag)
     {
         TValue k;
         setpvalue(&k, key, tag);
+        if (unsigned(tag) < LUA_NANTAG_FAST_LUD_COUNT)
+            return newfastludkey(L, t, &k);
         return newkeytagged<LUA_TLIGHTUSERDATA, false>(L, t, &k, key, -1);
     }
 }

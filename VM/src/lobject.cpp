@@ -16,6 +16,7 @@
 
 static_assert(std::is_trivially_copyable<TValue>::value, "NaN-tagged TValue must remain trivially copyable");
 static_assert(std::is_standard_layout<TValue>::value, "NaN-tagged TValue must remain standard layout");
+static_assert(offsetof(TValue, value) == 0 && offsetof(TValue, extra) == 8, "Inline 96-bit value types require contiguous 12-byte value+extra");
 static_assert(TValue{}.tt.bits == luai_encodenantag(LUA_TNIL), "Default-initialized TValue must be nil");
 static_assert(luai_encodenantag(LUA_TNUMBER) < LUA_NANTAG_COLLECTABLE_MIN, "Non-collectable tags must sit below LUA_NANTAG_COLLECTABLE_MIN");
 static_assert(luai_encodenantag(LUA_TSTRING) >= LUA_NANTAG_COLLECTABLE_MIN, "Collectable tags must sit at or above LUA_NANTAG_COLLECTABLE_MIN");
@@ -26,13 +27,22 @@ static_assert(luai_encodenantag(LUA_TDEADKEY) == LUA_NANTAG_DEADKEY, "Dead-key N
 static_assert(LUA_NANTAG_DEADKEY < LUA_NANTAG_COLLECTABLE_MIN, "Dead-key NaNTag must sit below LUA_NANTAG_COLLECTABLE_MIN");
 static_assert(luai_decodenantag(LUA_NANTAG_DEADKEY) == LUA_TDEADKEY, "Dead-key NaNTag must round-trip");
 static_assert(
-    LUA_NANTAG_FALSE == luai_encodenantag(LUA_TBOOLEAN) && LUA_NANTAG_TRUE == (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT),
-    "Split boolean NaNTag layout"
+    LUA_NANTAG_DEADFATHANDLE_BASE > LUA_NANTAG_TRUE && LUA_NANTAG_DEADFATHANDLE_BASE > LUA_NANTAG_DEADKEY &&
+        LUA_NANTAG_DEADFATHANDLE_BASE + LUA_NANTAG_FATHANDLE_COUNT <= LUA_NANTAG_FAST_LUD_BASE &&
+        LUA_NANTAG_DEADFATHANDLE_BASE + LUA_NANTAG_FATHANDLE_COUNT <= LUA_NANTAG_COLLECTABLE_MIN,
+    "Dead fat-handle NaNTag range must be non-collectable and disjoint from live tags"
 );
 static_assert(
-    LUA_NANTAG_FALSE < LUA_NANTAG_COLLECTABLE_MIN && LUA_NANTAG_TRUE < LUA_NANTAG_COLLECTABLE_MIN,
-    "Split boolean NaNTags must remain non-collectable"
+    luai_decodenantag(LUA_NANTAG_DEADFATHANDLE_BASE) == LUA_TDEADKEY &&
+        luai_decodenantag(LUA_NANTAG_DEADFATHANDLE_BASE + LUA_NANTAG_FATHANDLE_COUNT - 1u) == LUA_TDEADKEY,
+    "Dead fat-handle NaNTags must decode to LUA_TDEADKEY"
 );
+static_assert(!luai_hasuniquenantag(LUA_TDEADKEY), "LUA_TDEADKEY has multiple NaNTag encodings (deadkey + dead fat handles)");
+static_assert(
+    LUA_NANTAG_FALSE == (LUA_NANTAG_BASE | 1u) && LUA_NANTAG_TRUE == (LUA_NANTAG_FALSE | LUA_NANTAG_SUB_BIT),
+    "Split boolean NaNTag layout"
+);
+static_assert(LUA_NANTAG_TRUE < LUA_NANTAG_COLLECTABLE_MIN, "Boolean TRUE NaNTag must remain non-collectable");
 static_assert(
     luai_decodenantag(LUA_NANTAG_FALSE) == LUA_TBOOLEAN && luai_decodenantag(LUA_NANTAG_TRUE) == LUA_TBOOLEAN,
     "Split boolean NaNTags must decode to LUA_TBOOLEAN"
@@ -50,6 +60,26 @@ static_assert(
     "Split closure NaNTags must decode to LUA_TFUNCTION"
 );
 static_assert(
+    LUA_NANTAG_FAST_UDATA_BASE == 0xffffffe0u && LUA_NANTAG_FAST_UDATA_COUNT == LUA_UTAG_FAST_SLOTS,
+    "Dynamic fast immutable Udata NaNTag range must occupy 0xffffffe0..0xffffffef"
+);
+static_assert(LUA_NANTAG_FAST_UDATA_BASE >= LUA_NANTAG_COLLECTABLE_MIN, "Fast Udata NaNTags must remain collectable");
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FAST_UDATA_BASE) == LUA_TUSERDATA &&
+        luai_decodenantag(LUA_NANTAG_FAST_UDATA_BASE | (LUA_NANTAG_FAST_UDATA_COUNT - 1u)) == LUA_TUSERDATA,
+    "Fast Udata NaNTags must decode to LUA_TUSERDATA"
+);
+static_assert(
+    LUA_NANTAG_FATHANDLE_BASE == 0xfffffff0u && LUA_NANTAG_FATHANDLE_COUNT == LUA_FATHANDLE_KIND_LIMIT &&
+        LUA_NANTAG_FATHANDLE_BASE == LUA_NANTAG_FAST_UDATA_BASE + LUA_NANTAG_FAST_UDATA_COUNT,
+    "GC-rooted fat handle NaNTag range must occupy 0xfffffff0..0xfffffff7 contiguously after fast Udata"
+);
+static_assert(
+    LUA_NANTAG_FATHANDLE_BASE >= LUA_NANTAG_COLLECTABLE_MIN && luai_decodenantag(LUA_NANTAG_FATHANDLE_BASE) == LUA_TUSERDATA &&
+        luai_decodenantag(LUA_NANTAG_FATHANDLE_BASE | (LUA_NANTAG_FATHANDLE_COUNT - 1u)) == LUA_TUSERDATA,
+    "Fat handle NaNTags must remain collectable and decode to LUA_TUSERDATA"
+);
+static_assert(
     LUA_NANTAG_FAST_OBJECT_BASE == 0xfffffff8u && LUA_NANTAG_FAST_OBJECT_COUNT == LUA_OBJECT_FAST_SLOTS &&
         (LUA_NANTAG_FAST_OBJECT_BASE | (LUA_NANTAG_FAST_OBJECT_COUNT - 1u)) == 0xffffffffu,
     "Fast LuauObject class slots must occupy 0xfffffff8..0xffffffff"
@@ -58,6 +88,19 @@ static_assert(
     LUA_NANTAG_FAST_OBJECT_BASE >= LUA_NANTAG_COLLECTABLE_MIN && luai_decodenantag(LUA_NANTAG_FAST_OBJECT_BASE) == LUA_TOBJECT &&
         luai_decodenantag(LUA_NANTAG_FAST_OBJECT_BASE | (LUA_NANTAG_FAST_OBJECT_COUNT - 1u)) == LUA_TOBJECT,
     "Fast LuauObject NaNTags must remain collectable and decode to LUA_TOBJECT"
+);
+static_assert(
+    LUA_NANTAG_FAST_LUD_BASE == 0xffffffa0u && LUA_NANTAG_FAST_LUD_COUNT == LUA_LUTAG_FAST_LIMIT,
+    "Fast LightUserdata NaNTag range must occupy 0xffffffa0..0xffffffbf"
+);
+static_assert(
+    (LUA_NANTAG_FAST_LUD_BASE | (LUA_NANTAG_FAST_LUD_COUNT - 1u)) < LUA_NANTAG_COLLECTABLE_MIN,
+    "Fast LightUserdata NaNTags must remain non-collectable"
+);
+static_assert(
+    luai_decodenantag(LUA_NANTAG_FAST_LUD_BASE) == LUA_TLIGHTUSERDATA &&
+        luai_decodenantag(LUA_NANTAG_FAST_LUD_BASE | (LUA_NANTAG_FAST_LUD_COUNT - 1u)) == LUA_TLIGHTUSERDATA,
+    "Fast LightUserdata NaNTags must decode to LUA_TLIGHTUSERDATA"
 );
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
@@ -111,7 +154,11 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         case LUA_TVECTOR:
             return luai_veceq(vvalue(t1), vvalue(t2));
         case LUA_TLIGHTUSERDATA:
-            return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
+            return luai_ludlo64(t1) == luai_ludlo64(t2) && t1->extra == t2->extra;
+        case LUA_TUSERDATA:
+            if (ttisfathandle(t1))
+                return gcvalue(t1) == gcvalue(t2) && t1->extra == t2->extra;
+            return gcvalue(t1) == gcvalue(t2);
         default:
             LUAU_ASSERT(iscollectable(t1));
             return gcvalue(t1) == gcvalue(t2);
