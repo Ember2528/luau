@@ -22,7 +22,6 @@ extern bool codegen;
 
 TEST_SUITE_BEGIN("Conformance");
 
-#if LUA_NANTAG
 using LuauStatePtr = std::unique_ptr<lua_State, void (*)(lua_State*)>;
 
 static LuauStatePtr makeTestState(bool openLibs = true, lua_Alloc alloc = nullptr, void* ud = nullptr)
@@ -123,7 +122,7 @@ static void runNanTagScript(
     }
 }
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 TEST_CASE("NaNTagInlineVector")
 {
     ScopedFastFlag bufferVec{FFlag::LuauBufferVectorLibrary, true};
@@ -441,7 +440,6 @@ return 1
 
     runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, true);
 }
-#endif
 #endif
 
 TEST_SUITE_END();

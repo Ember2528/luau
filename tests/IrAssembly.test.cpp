@@ -15,7 +15,6 @@ using namespace Luau::CodeGen;
 
 LUAU_FASTFLAG(DebugCodegenLimitRegs)
 
-#if !LUA_NANTAG
 static void stripLinesContaining(std::string& text, const char* needle)
 {
     size_t pos = 0;
@@ -77,7 +76,6 @@ static void normalizeStateOffsets(std::string& text)
 
     text = std::move(result);
 }
-#endif
 
 class IrAssemblyFixture
 {
@@ -100,7 +98,6 @@ public:
         options.includeRegFlowInfo = IncludeRegFlowInfo::No;
     }
 
-#if !LUA_NANTAG
     std::string lower()
     {
         std::string text = getAssemblyFromIr(build, options);
@@ -109,9 +106,7 @@ public:
 
         return text;
     }
-#endif
 
-#if LUA_NANTAG
     template<typename EmitIr>
     std::string lowerForTarget(AssemblyOptions::Target target, EmitIr&& emitIr, bool expectError = false)
     {
@@ -136,7 +131,6 @@ public:
         }
         return assembly;
     }
-#endif
 
     HostIrHooks hooks;
     IrBuilder build;
@@ -156,7 +150,6 @@ public:
 
 TEST_SUITE_BEGIN("IrAssembly");
 
-#if !LUA_NANTAG
 TEST_CASE_FIXTURE(IrAssemblyFixture, "PreserveIntChainedFromDoubleVmReg")
 {
     IrOp entry = build.block(IrBlockKind::Internal);
@@ -190,7 +183,7 @@ bb_0:
  vcvttsd2si  eax,qword ptr [r14+010h]
  mov         dword ptr [r14],eax
   STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],1
+ mov         dword ptr [r14+0Ch],FFFFFF81h
   RETURN R0, 1i
  vmovups     xmm0,xmmword ptr [r14]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -237,12 +230,12 @@ bb_0:
  vcvttsd2si  eax,qword ptr [r14+020h]
  mov         dword ptr [r14],eax
   STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],1
+ mov         dword ptr [r14+0Ch],FFFFFF81h
   STORE_DOUBLE R1, %0
  vmovsd      xmm0,qword ptr [r14+020h]
  vmovsd      qword ptr [r14+010h],xmm0
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   RETURN R0, 2i
  lea         rdi,[r14-010h]
  vmovups     xmm0,xmmword ptr [r14]
@@ -344,12 +337,12 @@ bb_0:
   STORE_DOUBLE R1, %2
  vmovsd      qword ptr [r14+010h],xmm0
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   %5 = INT_TO_NUM %1
  vcvtsi2sd   xmm0,xmm0,eax
   INTERRUPT 0u
  vmovsd      qword ptr [r14+040h],xmm0
- mov         dword ptr [r14+04Ch],0
+ mov         dword ptr [r14+04Ch],FFFFFF80h
  mov         rax,qword ptr [r15+<offset>]
  cmp         qword ptr [rax+<offset>],0
  jne         .L12
@@ -358,7 +351,7 @@ bb_0:
  vmovsd      xmm0,qword ptr [r14+040h]
  vmovsd      qword ptr [r14+020h],xmm0
   STORE_TAG R2, tnumber
- mov         dword ptr [r14+02Ch],3
+ mov         dword ptr [r14+02Ch],FFFFFF83h
   RETURN R1, 2i
  lea         rdi,[r14-010h]
  vmovups     xmm0,xmmword ptr [r14+010h]
@@ -410,10 +403,10 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "DseHintCorruptsTagOnPartialValueKill")
 bb_0:
 .L11:
   CHECK_TAG R1, tnumber, exit(0)
- cmp         dword ptr [r14+01Ch],3
+ cmp         dword ptr [r14+01Ch],FFFFFF83h
  jne         .L12
   CHECK_TAG R2, tnumber, exit(0)
- cmp         dword ptr [r14+02Ch],3
+ cmp         dword ptr [r14+02Ch],FFFFFF83h
  jne         .L12
   %4 = LOAD_DOUBLE R1
  vmovsd      xmm0,qword ptr [r14+010h]
@@ -429,10 +422,10 @@ bb_0:
  vmovsd      xmm0,qword ptr [rsp+048h]
  vmovsd      qword ptr [r14+030h],xmm0
   STORE_TAG R3, tnumber
- mov         dword ptr [r14+03Ch],3
+ mov         dword ptr [r14+03Ch],FFFFFF83h
   CHECK_TAG R4, tnumber, bb_exit_1
    ; exit sync: R1, {%6}
- cmp         dword ptr [r14+04Ch],3
+ cmp         dword ptr [r14+04Ch],FFFFFF83h
  jne         .L15
   %14 = LOAD_DOUBLE R4
  vmovsd      xmm0,qword ptr [r14+040h]
@@ -497,7 +490,7 @@ bb_0:
   STORE_DOUBLE R1, %3
  vmovsd      qword ptr [r14+010h],xmm0
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   INTERRUPT 0u
  mov         dword ptr [rsp+048h],eax
  mov         dword ptr [rsp+04Ch],edx
@@ -511,7 +504,7 @@ bb_0:
   STORE_DOUBLE R2, %7
  vmovsd      qword ptr [r14+020h],xmm0
   STORE_TAG R2, tnumber
- mov         dword ptr [r14+02Ch],3
+ mov         dword ptr [r14+02Ch],FFFFFF83h
   %10 = UINT_TO_NUM %2
  mov         edx,dword ptr [rsp+04Ch]
  mov         eax,edx
@@ -519,7 +512,7 @@ bb_0:
   STORE_DOUBLE R3, %10
  vmovsd      qword ptr [r14+030h],xmm0
   STORE_TAG R3, tnumber
- mov         dword ptr [r14+03Ch],3
+ mov         dword ptr [r14+03Ch],FFFFFF83h
   RETURN R1, 3i
  lea         rdi,[r14-010h]
  vmovups     xmm0,xmmword ptr [r14+010h]
@@ -581,12 +574,12 @@ bb_0:
   STORE_DOUBLE R1, %2
  vmovsd      qword ptr [r14+010h],xmm0
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   %5 = INT_TO_NUM %1
  vcvtsi2sd   xmm0,xmm0,eax
   INTERRUPT 0u
  vmovsd      qword ptr [r14+050h],xmm0
- mov         dword ptr [r14+05Ch],0
+ mov         dword ptr [r14+05Ch],FFFFFF80h
  mov         rax,qword ptr [r15+<offset>]
  cmp         qword ptr [rax+<offset>],0
  jne         .L12
@@ -595,7 +588,7 @@ bb_0:
  vmovsd      xmm0,qword ptr [r14+050h]
  vmovsd      qword ptr [r14+020h],xmm0
   STORE_TAG R2, tnumber
- mov         dword ptr [r14+02Ch],3
+ mov         dword ptr [r14+02Ch],FFFFFF83h
   RETURN R1, 2i
  lea         rdi,[r14-010h]
  vmovups     xmm0,xmmword ptr [r14+010h]
@@ -649,9 +642,9 @@ bb_0:
  vcvttsd2si  eax,xmm0
   ; %1 can be restored from R1 as int
   JUMP_IF_TRUTHY R2, bb_1, bb_2
- cmp         dword ptr [r14+02Ch],0
+ cmp         dword ptr [r14+02Ch],FFFFFF80h
  je          .L12
- cmp         dword ptr [r14+02Ch],1
+ cmp         dword ptr [r14+02Ch],FFFFFF81h
  jne         .L13
  cmp         dword ptr [r14+020h],0
  jne         .L13
@@ -670,7 +663,7 @@ bb_1:
   ; restore %1 (int eax) from slot 0
  mov         dword ptr [r14],eax
   STORE_TAG R0, tboolean
- mov         dword ptr [r14+0Ch],1
+ mov         dword ptr [r14+0Ch],FFFFFF81h
   RETURN R0, 1i
  vmovups     xmm0,xmmword ptr [r14]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -739,7 +732,7 @@ bb_exit_1:
  vmovsd      xmm1,qword ptr [.start-8]
  vmovsd      qword ptr [r14+030h],xmm1
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   STORE_DOUBLE R1, %2
  vmovsd      qword ptr [r14+010h],xmm0
   JUMP exit(0)
@@ -822,11 +815,11 @@ bb_exit_1:
  vmovsd      xmm1,qword ptr [.start-8]
  vmovsd      qword ptr [r14+030h],xmm1
   STORE_TAG R2, tnumber
- mov         dword ptr [r14+02Ch],3
+ mov         dword ptr [r14+02Ch],FFFFFF83h
   STORE_DOUBLE R2, %2
  vmovsd      qword ptr [r14+020h],xmm0
   STORE_TAG R1, tboolean
- mov         dword ptr [r14+01Ch],1
+ mov         dword ptr [r14+01Ch],FFFFFF81h
   STORE_INT R1, %3
  mov         dword ptr [r14+010h],eax
   JUMP exit(0)
@@ -897,7 +890,7 @@ bb_0:
   ; %1 can no longer be restored from R1 as int
  vmovsd      qword ptr [r14+010h],xmm0
   STORE_TAG R1, tnumber
- mov         dword ptr [r14+01Ch],3
+ mov         dword ptr [r14+01Ch],FFFFFF83h
   %5 = INT_TO_NUM %1
  vcvtsi2sd   xmm0,xmm0,eax
   ; %5 has a lazy restore location R4
@@ -909,7 +902,7 @@ bb_0:
  mov         rcx,r15
  mov         edx,1
  vmovsd      qword ptr [r14+040h],xmm0
- mov         dword ptr [r14+04Ch],0
+ mov         dword ptr [r14+04Ch],FFFFFF80h
   ; evict %5 (double xmm0) into R4 [lazy]
  call        qword ptr [r13+<offset>]
  mov         r14,qword ptr [r15+<offset>]
@@ -918,7 +911,7 @@ bb_0:
 .L12:
   INTERRUPT 0u
  vmovsd      qword ptr [r14+040h],xmm0
- mov         dword ptr [r14+04Ch],0
+ mov         dword ptr [r14+04Ch],FFFFFF80h
   ; evict %5 (double xmm0) into R4 [lazy]
  mov         rax,qword ptr [r15+<offset>]
  cmp         qword ptr [rax+<offset>],0
@@ -929,7 +922,7 @@ bb_0:
   ; restore %5 (double xmm0) from R4
  vmovsd      qword ptr [r14+020h],xmm0
   STORE_TAG R2, tnumber
- mov         dword ptr [r14+02Ch],3
+ mov         dword ptr [r14+02Ch],FFFFFF83h
   RETURN R1, 2i
  lea         rdi,[r14-010h]
  vmovups     xmm0,xmmword ptr [r14+010h]
@@ -991,8 +984,8 @@ bb_0:
   STORE_POINTER R5, %5
  str         x0,[x25,#80]
   STORE_TAG R5, tvector
- movz        w6,#12
- str         w6,[x25,#92]
+ movn        x6,#51 LSL #32
+ str         x6,[x25,#88]
   %8 = ADD_NUM %1, %2
  ldr         d4,[x25,#16]
  ldr         d3,[x25,#32]
@@ -1000,8 +993,8 @@ bb_0:
   STORE_DOUBLE R6, %8
  str         d5,[x25,#96]
   STORE_TAG R6, tnumber
- movz        w6,#3
- str         w6,[x25,#108]
+ movn        x6,#124 LSL #32
+ str         x6,[x25,#104]
   RETURN R5, 2i
  sub         x1,x25,#16
  ldr         q0,[x25,#80]
@@ -1054,7 +1047,7 @@ bb_0:
   STORE_POINTER R4, %4
  mov         qword ptr [r14+040h],rax
   STORE_TAG R4, tvector
- mov         dword ptr [r14+04Ch],Ch
+ mov         dword ptr [r14+04Ch],FFFFFFCCh
   RETURN R4, 1i
  vmovups     xmm0,xmmword ptr [r14+040h]
  vmovups     xmmword ptr [r14-010h],xmm0
@@ -1108,8 +1101,8 @@ bb_0:
   STORE_POINTER R4, %4
  str         x0,[x25,#64]
   STORE_TAG R4, tvector
- movz        w6,#12
- str         w6,[x25,#76]
+ movn        x6,#51 LSL #32
+ str         x6,[x25,#72]
   RETURN R4, 1i
  ldr         q0,[x25,#64]
  str         q0,[x25,#-16]
@@ -1122,9 +1115,7 @@ bb_0:
 }
 #endif
 
-#endif
-
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
 TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatLoweringX64AndA64")
 {
     auto emitVec = [&](IrBuilder& b)
@@ -1154,7 +1145,6 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagFloatLoweringX64AndA64")
 }
 #endif
 
-#if LUA_NANTAG
 TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
 {
     auto expectReject = [&](auto&& emitIr)
@@ -1163,7 +1153,7 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
             lowerForTarget(target, emitIr, true);
     };
 
-#if LUA_NANTAG_INLINE_VEC
+#if LUA_VECTOR_DOUBLE == 0
     // Untagged ADD_VEC store
     expectReject(
         [&](IrBuilder& b)
@@ -1320,6 +1310,5 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
     );
 #endif
 }
-#endif
 
 TEST_SUITE_END();
