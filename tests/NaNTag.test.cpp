@@ -355,6 +355,66 @@ return 1
     runNanTagScript(L, "=NaNTagClosureSplit", source);
 }
 
+TEST_CASE("SetupvalueClosedUpvalBarrier")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    // Create a closure holding a closed mutable upvalue plus enough reachable objects to pause in GCSpropagate
+    loadNanTagScript(
+        L,
+        "=SetupvalueBarrier",
+        "local keep = {}\n"
+        "for i = 1, 512 do keep[i] = { i } end\n"
+        "_G.keep = keep\n"
+        "local u = { tag = 1 }\n"
+        "return function(nv)\n"
+        "    if nv then u = nv end\n"
+        "    return u\n"
+        "end\n",
+        /*enableCodegen=*/false
+    );
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    Closure* cl1 = clvalue(L->top - 1);
+    REQUIRE(!cl1->isC);
+    REQUIRE(cl1->nupvalues == 1);
+    REQUIRE(ttisupval(&cl1->l.uprefs[0]));
+    UpVal* uv = upvalue(&cl1->l.uprefs[0]);
+    REQUIRE(!upisopen(uv));
+    // Store f1 in registry (marked after _G in markroot LIFO order) so f1/uv mark black before _G.keep
+    lua_setfield(L, LUA_REGISTRYINDEX, "setupval_f1");
+
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    for (int s = 0; s < 512 && (L->global->gcstate != GCSpropagate || !isblack(obj2gco(uv))); ++s)
+        lua_gc(L, LUA_GCSTEP, 0);
+    REQUIRE_EQ(L->global->gcstate, GCSpropagate);
+    REQUIRE(isblack(obj2gco(uv)));
+
+    // Clone produces a white closure sharing the already-black closed UpVal*; lua_setupvalue must barrier uv, not f2
+    lua_getfield(L, LUA_REGISTRYINDEX, "setupval_f1");
+    lua_clonefunction(L, -1);
+    REQUIRE(iswhite(obj2gco(clvalue(L->top - 1))));
+    lua_createtable(L, 0, 1);
+    REQUIRE(iswhite(obj2gco(hvalue(L->top - 1))));
+    lua_pushinteger(L, 4242);
+    lua_setfield(L, -2, "tag");
+
+    const char* upname = lua_setupvalue(L, -2, 1);
+    REQUIRE(upname != nullptr);
+    lua_pop(L, 2); // pop f2 and f1 while f1 stays anchored in registry
+    luaC_validate(L);
+
+    while (L->global->gcstate != GCSpause)
+        lua_gc(L, LUA_GCSTEP, 1);
+    luaC_validate(L);
+
+    lua_getfield(L, LUA_REGISTRYINDEX, "setupval_f1");
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    lua_getfield(L, -1, "tag");
+    CHECK_EQ(lua_tointeger(L, -1), 4242);
+    lua_pop(L, 2);
+}
+
 TEST_CASE("NaNTagFastUserdataAndCaps")
 {
     {
@@ -2975,7 +3035,82 @@ TEST_CASE("NaNTagHostApiReleaseGuardsAndLudVectorTm")
 
 #if LUA_VECTOR_DOUBLE == 1
     static constexpr int kLudTag = 5;
-    // Verify userdata direct-field vector setter OOM unwinds cleanly (interp & CodeGen)
+    for (bool enableCodegen : {false, true})
+    {
+        if (enableCodegen && !Luau::CodeGen::isSupported())
+            continue;
+
+        LuauStatePtr ludState = makeTestState();
+        lua_State* L2 = ludState.get();
+        registerVectorHelpers(L2);
+
+        lua_newtable(L2);
+        lua_pushvector3(L2, 1.0, 2.0, 3.0);
+        lua_setfield(L2, -2, "__index");
+        lua_pushvector3(L2, 4.0, 5.0, 6.0);
+        lua_setfield(L2, -2, "__newindex");
+        lua_pushvector3(L2, 7.0, 8.0, 9.0);
+        lua_setfield(L2, -2, "__namecall");
+        lua_pushvalue(L2, -1);
+        lua_setglobal(L2, "ludmt");
+        lua_setlightuserdatametatable(L2, kLudTag);
+
+        auto directAccess = [](lua_State*, void* data, int, uint16_t*, int)
+        {
+            int* calls = nullptr;
+            memcpy(&calls, data, sizeof(calls));
+            (*calls)++;
+        };
+        auto directNamecall = [](lua_State*, void* data, int, uint16_t*, int) -> int
+        {
+            int* calls = nullptr;
+            memcpy(&calls, data, sizeof(calls));
+            (*calls)++;
+            return 0;
+        };
+        REQUIRE(lua_registerlightuserdatadirectaccess(L2, kLudTag, directAccess, directAccess, directNamecall) == 1);
+
+        CHECK(ttisnil(&L2->global->ext->luddirect[kLudTag].indextm));
+        CHECK((L2->global->ext->luddirect[kLudTag].index == nullptr));
+        CHECK(ttisnil(&L2->global->ext->luddirect[kLudTag].newindextm));
+        CHECK((L2->global->ext->luddirect[kLudTag].newindex == nullptr));
+        CHECK(ttisnil(&L2->global->ext->luddirect[kLudTag].namecalltm));
+        CHECK((L2->global->ext->luddirect[kLudTag].namecall == nullptr));
+
+        int ludCalls = 0;
+        int* ludCallsPtr = &ludCalls;
+        lua_pushvaluetype(L2, &ludCallsPtr, sizeof(ludCallsPtr), kLudTag);
+        lua_setglobal(L2, "myval");
+
+        const char* ludSrc = R"(
+local function runChecks(v, mt)
+    for i = 1, 200 do
+        mt.__index = vector.create(i, i + 1, i + 2)
+        mt.__newindex = vector.create(i + 3, i + 4, i + 5)
+        mt.__namecall = vector.create(i + 6, i + 7, i + 8)
+    end
+    mt.__index = nil
+    mt.__newindex = nil
+    mt.__namecall = nil
+    collectgarbage()
+
+    local ok1 = pcall(function() return v.x end)
+    local ok2 = pcall(function() v.x = 1 end)
+    local ok3 = pcall(function() return v:foo() end)
+    assert(not ok1 and not ok2 and not ok3)
+end
+runChecks(myval, ludmt)
+return 1
+)";
+        loadNanTagScript(L2, "=LudDirectVecTm", ludSrc, enableCodegen);
+        REQUIRE(lua_pcall(L2, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L2, -1), 1.0);
+        lua_pop(L2, 1);
+        CHECK_EQ(ludCalls, 0);
+        luaC_validate(L2);
+    }
+
+    // Verify userdata direct-field vector setter OOM unwinds cleanly with stacklanes == nullptr (interp & CodeGen)
     for (bool enableCodegen : {false, true})
     {
         if (enableCodegen && !Luau::CodeGen::isSupported())
@@ -3003,14 +3138,11 @@ TEST_CASE("NaNTagHostApiReleaseGuardsAndLudVectorTm")
 
             lua_newuserdatatagged(L2, sizeof(int), kLudTag);
             lua_setglobal(L2, "u");
+            REQUIRE((L2->stacklanes == nullptr));
 
             const char* src = R"(
 local function getPos(u)
-    local last
-    for i = 1, 2048 do
-        last = u.pos
-    end
-    return last
+    return u.pos
 end
 return getPos
 )";
@@ -3018,7 +3150,6 @@ return getPos
             loadNanTagBytecode(L2, "=DirectFieldVecOom", bc, enableCodegen);
             REQUIRE(lua_pcall(L2, 0, 1, 0) == 0); // returns getPos
             lua_getglobal(L2, "u");
-            lua_gc(L2, LUA_GCSTOP, 0);
 
             st.allocCalls = 0;
             st.failAt = 1;
@@ -3031,6 +3162,7 @@ return getPos
 
             CHECK_EQ(status, LUA_ERRMEM);
             CHECK(st.triggered);
+            CHECK((L2->stacklanes == nullptr));
             luaC_validate(L2);
         }
         CHECK_EQ(st.liveBytes, 0u);
@@ -4073,7 +4205,7 @@ return 1
 #endif
 
 #if LUA_VECTOR_DOUBLE == 1
-TEST_CASE("NaNTagDoubleVectorGc")
+TEST_CASE("NaNTagDoubleVectorOwnerLocal")
 {
     LuauStatePtr state = makeTestState();
     lua_State* L = state.get();
@@ -4137,7 +4269,2893 @@ end
 return 1
 )";
 
-    runNanTagScript(L, "=NaNTagDoubleVectorGc", source, codegen, 2, true, true);
+    runNanTagScript(L, "=NaNTagDoubleVectorOwnerLocal", source, codegen, 2, true, true);
+}
+
+TEST_CASE("OwnerLocalDoublesInvariantsAndScalarZeroCost")
+{
+    static_assert(sizeof(TValue) == 16, "Owner-local double TValue must remain 16 bytes");
+    static_assert(sizeof(LuaNode) == 32, "Owner-local double LuaNode must remain 32 bytes");
+    static_assert(sizeof(LuaTable) == 48, "Owner-local double LuaTable must remain 48 bytes");
+    static_assert(sizeof(UpVal) == 40, "Owner-local double UpVal must remain 40 bytes");
+    static_assert(LUA_TVECTOR == 4 && LUA_TVECTOR < LUA_TSTRING, "Owner-local double LUA_TVECTOR must be non-collectable tag 4");
+    static_assert(LUA_NANTAG_DOUBLE_VEC == 0xffffff84u, "Double vector NaN-tag must be 0xffffff84");
+
+    LuauStatePtr state = makeTestState(/*openLibs=*/false);
+    lua_State* L = state.get();
+    CHECK_EQ(L->stacklanes, nullptr);
+    CHECK_EQ(L->global->hasdoublevectors, 0u);
+    CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+    CHECK_EQ(L->global->objlanes.count, 0u);
+
+    luaL_openlibs(L);
+    // luaopen_vector registers vector.zero/vector.one without allocating L->stacklanes or latching hasdoublevectors
+    CHECK_EQ(L->stacklanes, nullptr);
+    CHECK_EQ(L->global->hasdoublevectors, 0u);
+    uint32_t baseObjLanes = L->global->objlanes.count;
+    CHECK_EQ(baseObjLanes, 1u);
+
+    luaL_sandbox(L);
+    luaL_sandboxthread(L);
+    CHECK_EQ(L->stacklanes, nullptr);
+    CHECK_EQ(L->global->hasdoublevectors, 0u);
+    CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+    CHECK_EQ(L->global->objlanes.count, baseObjLanes);
+
+    const char* scalarSrc = R"(
+local function makeAdder(base: number)
+    local acc = base
+    return function(x: number)
+        acc += x
+        return acc
+    end
+end
+local f = makeAdder(10)
+local t = {}
+for i = 1, 64 do
+    t[i] = f(i)
+end
+table.sort(t, function(a, b) return a > b end)
+table.move(t, 1, 32, 17)
+local co = coroutine.create(function(n)
+    local s = 0
+    for i = 1, n do
+        s += coroutine.yield(i)
+    end
+    return s
+end)
+local ok, v = coroutine.resume(co, 3)
+assert(ok and v == 1)
+ok, v = coroutine.resume(co, 10)
+assert(ok and v == 2)
+ok, v = coroutine.resume(co, 20)
+assert(ok and v == 3)
+ok, v = coroutine.resume(co, 30)
+assert(ok and v == 60)
+return t[1]
+)";
+    loadNanTagScript(L, "=ScalarZeroCost", scalarSrc, codegen);
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    CHECK_EQ(L->stacklanes, nullptr);
+    CHECK_EQ(L->global->hasdoublevectors, 0u);
+    CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+    CHECK_EQ(L->global->upvallanereserve.freecount, 0u);
+    CHECK_EQ(L->global->objlanes.count, baseObjLanes);
+
+    lua_State* co = lua_newthread(L);
+    CHECK_EQ(co->stacklanes, nullptr);
+    lua_pushvector3(co, 1.25, -2.5, 3.75);
+    CHECK_EQ(L->global->hasdoublevectors, 1u);
+    CHECK(co->stacklanes != nullptr);
+    CHECK_EQ(L->stacklanes, nullptr);
+#if LUA_VECTOR_SIZE == 3
+    CHECK_EQ(vvalue(co->top - 1)[3], 0.0);
+#endif
+    lua_resetthread(co);
+    CHECK_EQ(co->stacklanes, nullptr);
+    CHECK_EQ(L->stacklanes, nullptr);
+
+    luaC_validate(L);
+}
+
+TEST_CASE("OwnerLocalDoublesOomInjection")
+{
+    const char* scenarios[] = {
+        // 1. ensureStackLanes with live open upvalue
+        R"(
+local x = 42
+local function getX() return x end
+local v = vector.create(1, 2, 3)
+return v.x + getX()
+)",
+        // 2. luaF_findupval reserve allocation (> UPVAL_LANE_KEEP_FREE)
+        R"(
+local fns = {}
+for i = 1, 22 do
+    local v = vector.create(i, i + 1, i + 2)
+    fns[i] = function() return v end
+end
+return fns[22]().x
+)",
+        // 3. luaV_prepareResizeTableLanes across array & hash vector values and vector keys
+        R"(
+local t = {}
+for i = 1, 36 do
+    t[i] = vector.create(i, i * 2, i * 3)
+    t[vector.create(i, -i, 1)] = vector.create(0, i, 2)
+end
+return t[36].z
+)",
+        // 4. luaD_reallocstack with active stacklanes and live open vector upvalues
+        R"(
+local function rec(n, v)
+    local cap = v + vector.create(1, 2, 3)
+    local function readCap() return cap end
+    if n <= 0 then
+        return readCap().x
+    end
+    return rec(n - 1, cap) + readCap().y
+end
+return rec(32, vector.create(1, 1, 1))
+)",
+        // 5. luaV_clonetablelanes on array + hash double-vector table
+        R"(
+local src = {}
+for i = 1, 16 do
+    src[i] = vector.create(i, i + 0.5, i + 0.25)
+    src[vector.create(i, 1, 2)] = vector.create(3, 4, i)
+end
+local dst = table.clone(src)
+return dst[16].x
+)",
+        // 6. Closed upvalue first vector write
+        R"(
+local function makeBox()
+    local u: any = 1
+    return function(v)
+        u = v
+        return u
+    end
+end
+local box = makeBox()
+return box(vector.create(9, 8, 7)).x
+)",
+    };
+
+    for (const char* src : scenarios)
+    {
+        std::string bc = compileNanTagScript(src);
+        bool sawSuccess = false;
+
+        for (int failAt = 1; failAt <= 64; ++failAt)
+        {
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                loadNanTagBytecode(L, "=OomScenario", bc, codegen);
+
+                st.active = true;
+                st.failAt = failAt;
+                int status = lua_pcall(L, 0, 1, 0);
+                st.active = false;
+
+                if (status == LUA_OK)
+                {
+                    sawSuccess = true;
+                }
+                else
+                {
+                    CHECK_EQ(status, LUA_ERRMEM);
+                    CHECK(st.triggered);
+                }
+
+                luaC_validate(L);
+                lua_gc(L, LUA_GCCOLLECT, 0);
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+
+            if (sawSuccess)
+                break;
+        }
+        CHECK(sawSuccess);
+    }
+
+    // Full UpValLaneReserve and ObjLaneMap reclamation on clean GC sweep
+    {
+        OomAllocState st;
+        {
+            LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+            lua_State* L = state.get();
+            uint32_t baseObjLanes = L->global->objlanes.count;
+            const char* cleanupSrc = R"(
+do
+    local fns = {}
+    local tbls = {}
+    for i = 1, 24 do
+        local v = vector.create(i, i + 1, i + 2)
+        fns[i] = function() return v end
+        tbls[i] = { v, [v] = v }
+    end
+    assert(fns[24]().x == 24 and tbls[24][1].z == 26)
+end
+)";
+            loadNanTagScript(L, "=Cleanup", cleanupSrc, /*enableCodegen=*/false);
+            REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+            CHECK(L->global->upvallanereserve.freecount <= UPVAL_LANE_KEEP_FREE);
+            CHECK_EQ(L->global->objlanes.count, baseObjLanes);
+        }
+        CHECK_EQ(st.liveBytes, 0u);
+    }
+}
+
+TEST_CASE("OwnerLocalDoublesOwnershipAndCodeGenStress")
+{
+    ScopedFastFlag sffClasses{FFlag::DebugLuauUserDefinedClasses, true};
+    ScopedFastFlag sffClassesRt{FFlag::DebugLuauUserDefinedClassesRuntime, true};
+
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    lua_setlightuserdataname(L, 3, "Lud96_3");
+    lua_setfathandlename(L, 1, "FatSlice1");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t words[3];
+            words[0] = uint32_t(luaL_checkunsigned(L, 1));
+            words[1] = 0x12345678u;
+            words[2] = uint32_t(luaL_checkunsigned(L, 2));
+            lua_pushvaluetype(L, words, sizeof(words), 3);
+            return 1;
+        },
+        "makeLud96"
+    );
+    lua_setglobal(L, "makeLud96");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            uint32_t sub = uint32_t(luaL_checkunsigned(L, 2));
+            lua_pushfathandle(L, 1, sub, 1);
+            return 1;
+        },
+        "makeFat"
+    );
+    lua_setglobal(L, "makeFat");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            int n = luaL_checkinteger(L, 1);
+            if (n == 0)
+                return 0;
+            for (int i = 0; i < n; ++i)
+            {
+#if LUA_VECTOR_SIZE == 4
+                lua_pushvector(L, double(i + 1), double(i + 10), double(i + 100), double(i + 1000));
+#else
+                lua_pushvector(L, double(i + 1), double(i + 10), double(i + 100));
+#endif
+            }
+            return n;
+        },
+        "cReturnVecs"
+    );
+    lua_setglobal(L, "cReturnVecs");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            const double* v = lua_tovector(L, 1);
+            if (!v)
+                luaL_error(L, "expected vector");
+#if LUA_VECTOR_SIZE == 3
+            lua_pushboolean(L, v[3] == 0.0);
+#else
+            lua_pushboolean(L, true);
+#endif
+            return 1;
+        },
+        "checkHiddenWZero"
+    );
+    lua_setglobal(L, "checkHiddenWZero");
+
+    lua_pushcfunction(
+        L,
+        [](lua_State* L) -> int
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            luaC_validate(L);
+            return 0;
+        },
+        "gcAndValidate"
+    );
+    lua_setglobal(L, "gcAndValidate");
+
+    const char* source = R"(
+local big = 1099511627776 -- 2^40
+
+-- 1. Loop-carried STORE_DOUBLE_VEC in-place overwrite must not alias copied locals
+local function loopAliasing(n: number)
+    local a = vector.create(1, 2, 3, 4)
+    local b = a
+    local step = vector.create(1, 2, 3, 4)
+    for i = 1, n do
+        a = a + step
+    end
+    return a, b
+end
+local a1, b1 = loopAliasing(200)
+assert(b1 == vector.create(1, 2, 3, 4))
+assert(a1 == vector.create(201, 402, 603, 804))
+assert(checkHiddenWZero(a1) and checkHiddenWZero(b1))
+
+-- 2. GETIMPORT constant safety (vector.zero / vector.one)
+local function useImports()
+    local z = vector.zero
+    local o = vector.one
+    z = z + vector.create(5, 6, 7)
+    o = o * 10
+    return z, o, vector.zero, vector.one
+end
+local iz, io, rz, ro = useImports()
+assert(iz == vector.create(5, 6, 7) and io.x == 10 and io.y == 10 and io.z == 10)
+assert(rz == vector.zero and rz.x == 0 and rz.y == 0 and rz.z == 0)
+assert(ro == vector.one and ro.x == 1 and ro.y == 1 and ro.z == 1)
+
+-- 3. FASTCALL3 aliased destination (vector.lerp / vector.clamp)
+local function fastcallAlias()
+    local a = vector.create(10, 20, 30)
+    local b = vector.create(2, 4, 6)
+    local savedA = a
+    a = vector.lerp(b, a, 0.5)
+    assert(savedA == vector.create(10, 20, 30))
+    assert(a == vector.create(6, 12, 18))
+    a = vector.clamp(a, vector.create(7, 0, 0), vector.create(100, 10, 100))
+    assert(a == vector.create(7, 10, 18))
+    a = vector.lerp(a, a, 0.25)
+    assert(a == vector.create(7, 10, 18))
+end
+fastcallAlias()
+
+-- 4. C-function 0, 1, and multi-result vector returns (tests C-epilog nresults==1 & callEpilogC)
+local function testCCalls()
+    local r0 = cReturnVecs(0)
+    assert(r0 == nil)
+    local r1 = cReturnVecs(1)
+    assert(r1 == vector.create(1, 10, 100, 1000))
+    local m1, m2, m3 = cReturnVecs(3)
+    assert(m1 == vector.create(1, 10, 100, 1000))
+    assert(m2 == vector.create(2, 11, 101, 1001))
+    assert(m3 == vector.create(3, 12, 102, 1002))
+end
+testCCalls()
+
+-- 5. SETLIST (fixed & MULTRET), FORGLOOP array iteration, table.move/sort/clone/clear/unpack/pack/select/varargs
+local function multiVecs()
+    return vector.create(10, 20, 30), vector.create(40, 50, 60), vector.create(70, 80, 90)
+end
+local fixedList = {
+    vector.create(1, 2, 3),
+    vector.create(4, 5, 6),
+    vector.create(7, 8, 9),
+    vector.create(10, 11, 12),
+    vector.create(13, 14, 15),
+    vector.create(16, 17, 18),
+}
+local multList = { vector.create(0, 0, 0), multiVecs() }
+assert(#fixedList == 6 and fixedList[6] == vector.create(16, 17, 18))
+assert(#multList == 4 and multList[4] == vector.create(70, 80, 90))
+
+local sumX = 0
+for i, v in pairs(fixedList) do
+    sumX += v.x
+    v = v + vector.create(999, 999, 999)
+end
+assert(sumX == 1 + 4 + 7 + 10 + 13 + 16)
+assert(fixedList[1] == vector.create(1, 2, 3) and fixedList[6] == vector.create(16, 17, 18))
+
+local arr = {}
+for i = 1, 32 do
+    arr[i] = vector.create(33 - i, big + i, i * 0.5)
+end
+local cloned = table.clone(arr)
+table.move(arr, 1, 20, 5)
+assert(arr[5] == cloned[1] and arr[24] == cloned[20])
+table.move(arr, 5, 24, 1)
+assert(arr[1] == cloned[1] and arr[20] == cloned[20])
+table.sort(cloned, function(u, v) return u.x < v.x end)
+for i = 1, 32 do
+    assert(cloned[i].x == i and checkHiddenWZero(cloned[i]))
+end
+local u1, u2, u3 = table.unpack(cloned, 1, 3)
+assert(u1.x == 1 and u2.x == 2 and u3.x == 3)
+local packed = table.pack(u3, u2, u1)
+assert(packed.n == 3 and packed[1].x == 3 and packed[3].x == 1)
+assert(select(2, u1, u2, u3) == u2)
+local function varargBounce(...)
+    local t = { ... }
+    return t[2], ...
+end
+local vb1, vb2, vb3 = varargBounce(u1, u2, u3)
+assert(vb1 == u2 and vb2 == u1 and vb3 == u2)
+table.clear(arr)
+assert(#arr == 0 and arr[1] == nil)
+
+-- 6. pcall / xpcall and coroutine yield/resume passing double vectors
+local okP, pv = pcall(function(v) return v + vector.create(1, 2, 3) end, vector.create(10, 20, 30))
+assert(okP and pv == vector.create(11, 22, 33))
+local okX, xv = xpcall(function() return vector.create(5, 6, 7) end, function(e) return e end)
+assert(okX and xv == vector.create(5, 6, 7))
+
+-- 7. GC atomic() closing a dead coroutine's open vector upvalues
+local escapedRead, escapedWrite
+do
+    local co = coroutine.create(function()
+        local uv = vector.create(big + 7, 11, 13)
+        escapedRead = function() return uv end
+        escapedWrite = function(nv) uv = nv end
+        coroutine.yield(uv)
+        return uv
+    end)
+    local ok, yv = coroutine.resume(co)
+    assert(ok and yv == vector.create(big + 7, 11, 13))
+end
+gcAndValidate()
+assert(escapedRead() == vector.create(big + 7, 11, 13))
+escapedWrite(vector.create(big + 99, 22, 33))
+gcAndValidate()
+assert(escapedRead() == vector.create(big + 99, 22, 33))
+
+-- 8. Cross-coroutine open-upvalue vector writes (main -> co1 and co2 -> co1)
+local writeToCo1
+local co1 = coroutine.create(function()
+    local uv = vector.create(1, 2, 3)
+    writeToCo1 = function(nv) uv = nv end
+    coroutine.yield(uv)
+    local mid = uv
+    coroutine.yield(mid)
+    return uv
+end)
+local ok1, first1 = coroutine.resume(co1)
+assert(ok1 and first1 == vector.create(1, 2, 3))
+writeToCo1(vector.create(100, 200, 300))
+local ok2, mid1 = coroutine.resume(co1)
+assert(ok2 and mid1 == vector.create(100, 200, 300))
+local co2 = coroutine.create(function()
+    writeToCo1(vector.create(400, 500, 600))
+    return true
+end)
+local ok3 = coroutine.resume(co2)
+assert(ok3)
+local ok4, final1 = coroutine.resume(co1)
+assert(ok4 and final1 == vector.create(400, 500, 600))
+
+-- 9. Inline 16B double-vector keys (TableLanes) + 96-bit fastlud + fat-handle coexistence in the same hash table across rehashes & clone
+local ownerBuf = buffer.create(64)
+local mixed = {}
+local vecKeys = {}
+local ludKeys = {}
+local fatKeys = {}
+for i = 1, 48 do
+    local vk = vector.create(big + i, i * 1.5, -i)
+    local lk = makeLud96(i * 17, i * 31)
+    local fk = makeFat(ownerBuf, i)
+    vecKeys[i] = vk
+    ludKeys[i] = lk
+    fatKeys[i] = fk
+    mixed[vk] = vector.create(i, i + 1, i + 2)
+    mixed[lk] = vector.create(i + 10, i + 20, i + 30)
+    mixed[fk] = vector.create(i + 100, i + 200, i + 300)
+end
+gcAndValidate()
+local mixedClone = table.clone(mixed)
+for i = 1, 48 do
+    assert(mixed[vecKeys[i]] == vector.create(i, i + 1, i + 2))
+    assert(mixed[ludKeys[i]] == vector.create(i + 10, i + 20, i + 30))
+    assert(mixed[fatKeys[i]] == vector.create(i + 100, i + 200, i + 300))
+    assert(mixedClone[vecKeys[i]] == vector.create(i, i + 1, i + 2))
+    assert(mixedClone[ludKeys[i]] == vector.create(i + 10, i + 20, i + 30))
+    assert(mixedClone[fatKeys[i]] == vector.create(i + 100, i + 200, i + 300))
+end
+local countMixed = 0
+for k, v in pairs(mixed) do
+    countMixed += 1
+    assert(type(v) == "vector" and checkHiddenWZero(v))
+end
+assert(countMixed == 48 * 3)
+table.clear(mixed)
+assert(next(mixed) == nil)
+gcAndValidate()
+
+-- 10. LuauClass / LuauObject private and public double-vector fields
+class VecBody
+    public pos: vector
+    private _vel: vector
+
+    public function __init(self, p: vector, v: vector)
+        self.pos = p
+        self._vel = v
+    end
+
+    public function step(self, dt: number)
+        self.pos = self.pos + self._vel * dt
+        self._vel = self._vel + vector.create(0, -1, 0) * dt
+    end
+
+    public function getVel(self): vector
+        return self._vel
+    end
+
+    public function setVel(self, v: vector)
+        self._vel = v
+    end
+end
+
+local body = VecBody(vector.create(big + 1, 2, 3), vector.create(4, 5, 6))
+for i = 1, 10 do
+    body:step(0.5)
+    if i == 5 then gcAndValidate() end
+end
+local finalVel = body:getVel()
+assert(finalVel == vector.create(4, 0, 6))
+body:setVel(vector.create(big + 50, 60, 70))
+gcAndValidate()
+assert(body:getVel() == vector.create(big + 50, 60, 70))
+assert(checkHiddenWZero(body.pos) and checkHiddenWZero(body:getVel()))
+
+-- 11. Zero-result MULTRET calls and generic FORGLOOP tail clobbers before vector overwrites
+local function tailClobberVectors(t, n)
+    local v = vector.create(1, 2, 3)
+    local saved = v
+    local packed = { vector.create(4, 5, 6), cReturnVecs(n) }
+    v = vector.create(big + 7, 8, 9)
+    for k, elem in next, t do
+        if type(elem) == "vector" then
+            packed[k] = elem + vector.create(1, 1, 1)
+        end
+    end
+    local after = vector.create(10, 11, 12)
+    return v, saved, after, packed
+end
+local tcSrc = { a = vector.create(2, 3, 4), b = 123 }
+local tv1, tsaved, tafter, tpacked = tailClobberVectors(tcSrc, 0)
+assert(tsaved == vector.create(1, 2, 3))
+assert(tv1 == vector.create(big + 7, 8, 9) and tafter == vector.create(10, 11, 12))
+assert(tpacked[1] == vector.create(4, 5, 6) and tpacked.a == vector.create(3, 4, 5))
+gcAndValidate()
+
+return 1
+)";
+
+    runNanTagScript(L, "=OwnerLocalDoublesStress", source, codegen, 2, true, false, false);
+
+    if (codegen)
+    {
+        ScopedFastFlag limitRegs{FFlag::DebugCodegenLimitRegs, true};
+        const char* fastcall3Stress = R"(
+local bxor = bit32.bxor
+local sub = string.sub
+local lerp = vector.lerp
+
+local function testFastcall3Spill(s: string, x: number, a: vector, b: vector): (string, number, vector, vector)
+    local k1 = bxor(x, 0x11)
+    local k2 = bxor(x, 0x22)
+    local k3 = bxor(x, 0x33)
+    local k4 = bxor(x, 0x44)
+    local k5 = bxor(x, 0x55)
+    local k6 = bxor(x, 0x66)
+    local part = sub(s, 2, 4)
+    local tbl = {}
+    rawset(tbl, 1, a)
+    local mixed = lerp(tbl[1], b, 0.5)
+    return part, k1 + k2 + k3 + k4 + k5 + k6, mixed, tbl[1]
+end
+
+local p, sum, v, stored = testFastcall3Spill("abcdef", 7, vector.create(1, 3, 5), vector.create(3, 5, 7))
+assert(p == "bcd")
+assert(sum == (0x16 + 0x25 + 0x34 + 0x43 + 0x52 + 0x61))
+assert(v == vector.create(2, 4, 6) and stored == vector.create(1, 3, 5))
+return 1
+)";
+        runNanTagScript(L, "=OwnerLocalDoublesFastcall3Spill", fastcall3Stress, true, 2, true, true, false);
+    }
+
+    luaC_validate(L);
+}
+
+TEST_CASE("DualModeDoubleVectorLatch")
+{
+    auto runVectorCase = [&](const char* src, double expected, bool expectPreLoadLatch = false, bool constFolder = false)
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        loadNanTagScript(L, "=DualModeLatch", src, codegen, 2, false, constFolder);
+        CHECK_EQ(L->global->hasdoublevectors, expectPreLoadLatch ? 1u : 0u);
+        int status = lua_pcall(L, 0, 1, 0);
+        if (status != 0)
+            FAIL_CHECK(std::string(lua_tostring(L, -1)));
+        REQUIRE(status == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(expected));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    };
+
+    // 1. vector.zero / vector.one read transitions across all direct-table and hash-node interpreter fast paths
+    runVectorCase(
+        "local function getZero(t) return t.zero end\n"
+        "local v = getZero(vector)\n"
+        "return v.x + v.y + v.z + (vector.one.x * 2)\n",
+        2.0
+    );
+    runVectorCase(
+        "local function sum(u, ...)\n"
+        "    return u.x + u.y + u.z\n"
+        "end\n"
+        "local v = vector.one\n"
+        "return sum(v)\n",
+        3.0
+    );
+    runVectorCase(
+        "local function args(...)\n"
+        "    return ...\n"
+        "end\n"
+        "local k = args('one')\n"
+        "local v = vector[k]\n"
+        "return v.x + v.y + v.z\n",
+        3.0
+    );
+    runVectorCase(
+        "local v = rawget(vector, 'one')\n"
+        "return v.x + v.y + v.z\n",
+        3.0
+    );
+    runVectorCase(
+        "local sum = 0\n"
+        "for _, v in pairs(vector) do\n"
+        "    if type(v) == 'vector' then\n"
+        "        sum += v.x + v.y + v.z + 1\n"
+        "    end\n"
+        "end\n"
+        "return sum\n",
+        5.0
+    );
+    runVectorCase(
+        "local t = table.clone(vector)\n"
+        "local v = t.one\n"
+        "return v.x + v.y\n",
+        2.0
+    );
+    runVectorCase(
+        "local function f() return zero + one end\n"
+        "setfenv(f, vector)\n"
+        "local v = f()\n"
+        "return v.x + v.y + v.z\n",
+        3.0
+    );
+    runVectorCase(
+        "local t = { m = vector.one }\n"
+        "local ok = pcall(function() return t:m() end)\n"
+        "assert(not ok)\n"
+        "return (t.m + vector.one).x\n",
+        2.0
+    );
+
+    // 2. vector.create paths: FASTCALL3, indirect C call, pcall (FASTPCALL)
+    runVectorCase(
+        "local function args(...)\n"
+        "    return ...\n"
+        "end\n"
+        "local x, y, z = args(1.5, 2.5, 3.5)\n"
+        "return vector.create(x, y, z).y\n",
+        2.5
+    );
+    runVectorCase(
+        "local function args(...)\n"
+        "    return ...\n"
+        "end\n"
+        "local c = args(vector.create)\n"
+        "local x, y, z = args(4, 5, 6)\n"
+        "local v = c(x, y, z)\n"
+        "return v.z\n",
+        6.0
+    );
+    runVectorCase(
+        "local ok, v = pcall(vector.create, 7, 8, 9)\n"
+        "assert(ok and type(v) == 'vector')\n"
+        "return v.x + v.z\n",
+        16.0
+    );
+
+    // 3. Bytecode vector constant sets hasdoublevectors at load time via luaV_setprotovec
+    runVectorCase(
+        "local function sumXZ(v, ...)\n"
+        "    return v.x + v.z\n"
+        "end\n"
+        "local v = vector.create(10, 20, 30) + vector.create(1, 2, 3)\n"
+        "return sumXZ(v)\n",
+        44.0,
+        /*expectPreLoadLatch=*/true,
+        /*constFolder=*/true
+    );
+
+    // 4. C lua_pushvector: before luau_execute AND inside a C callback invoked from scalar interpreter
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        lua_pushvector3(L, 2.0, 4.0, 6.0);
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        lua_setglobal(L, "cvec");
+        loadNanTagScript(L, "=DualModeLatch", "return cvec.x + cvec.y + cvec.z\n", codegen);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(12.0));
+        luaC_validate(L);
+    }
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushvector3(L, 3.0, 5.0, 7.0);
+                return 1;
+            },
+            "makeVec"
+        );
+        lua_setglobal(L, "makeVec");
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        loadNanTagScript(L, "=DualModeLatch", "local v = makeVec(); return v.x + v.y + v.z\n", codegen);
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(15.0));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    }
+
+    // 5. Userdata and inline valuetype direct __index returning a vector (LOP_GETUDATAKS)
+    for (bool isValuetype : {false, true})
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        lua_callbacks(L)->useratom = [](lua_State* L, const char* s, size_t l) -> int16_t
+        {
+            if (l == 3 && memcmp(s, "Vec", 3) == 0)
+                return 21;
+            return -1;
+        };
+        const int kTag = 3;
+        lua_newtable(L);
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                return 1;
+            },
+            "ud_index"
+        );
+        lua_setfield(L, -2, "__index");
+        auto directGet = [](lua_State* L, void* data, int atom, uint16_t* cachedslot, int utag)
+        {
+            if (atom == 21)
+            {
+                *cachedslot = 1;
+                lua_pushvector3(L, 9.0, 10.0, 11.0);
+            }
+            else
+            {
+                lua_pushnil(L);
+            }
+        };
+        if (isValuetype)
+        {
+            lua_setlightuserdatametatable(L, kTag);
+            REQUIRE(lua_registerlightuserdatadirectaccess(L, kTag, directGet, nullptr, nullptr) == 1);
+            int payload = 1234;
+            lua_pushvaluetype(L, &payload, sizeof(payload), kTag);
+        }
+        else
+        {
+            lua_setuserdatametatable(L, kTag);
+            REQUIRE(lua_registeruserdatadirectaccess(L, kTag, directGet, nullptr, nullptr) == 1);
+            lua_newuserdatatagged(L, sizeof(int), kTag);
+        }
+        lua_setglobal(L, "myud");
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        loadNanTagScript(
+            L,
+            "=DualModeLatch",
+            "local function readVec(u)\n"
+            "    local s = 0\n"
+            "    for i = 1, 3 do s += u.Vec.z end\n"
+            "    return s\n"
+            "end\n"
+            "return readVec(myud)\n",
+            codegen
+        );
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(33.0));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    }
+
+    // 6. cb.interrupt pushing a vector mid-scalar-execution triggers seamless latch switch
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        static int intHits = 0;
+        intHits = 0;
+        lua_callbacks(L)->interrupt = [](lua_State* L, int gc)
+        {
+            if (gc < 0 && ++intHits == 3)
+            {
+                lua_pushvector3(L, 2.0, 3.0, 4.0);
+                lua_pop(L, 1);
+            }
+        };
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        loadNanTagScript(
+            L,
+            "=DualModeLatch",
+            "local function limit(...)\n"
+            "    return ...\n"
+            "end\n"
+            "local s = 0\n"
+            "local n = limit(8)\n"
+            "for i = 1, n do s += i end\n"
+            "local v = vector.create(s, 1, 2)\n"
+            "return v.x + v.y + v.z\n",
+            codegen
+        );
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK(intHits >= 3);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(39.0));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    }
+
+    // 7. LOP_BREAK debugbreak callback pushing a vector switches cleanly without firing debugbreak twice
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        static int breakHits = 0;
+        breakHits = 0;
+        lua_callbacks(L)->debugbreak = [](lua_State* L, lua_Debug* ar)
+        {
+            ++breakHits;
+            lua_pushvector3(L, 5.0, 6.0, 7.0);
+            lua_pop(L, 1);
+        };
+        loadNanTagScript(
+            L,
+            "=DualModeLatch",
+            "local a = 10\n"
+            "local b = 20\n"
+            "local v = vector.create(a, b, 3)\n"
+            "return v.x + v.y + v.z\n",
+            /*enableCodegen=*/false
+        );
+        lua_breakpoint(L, -1, 2, true);
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(breakHits, 1);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(33.0));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    }
+
+    // 7b. LOP_BREAK debugbreak latch must clear initialop before subsequent CALL reentry
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        static int breakHits = 0;
+        breakHits = 0;
+        lua_callbacks(L)->debugbreak = [](lua_State* L, lua_Debug* ar)
+        {
+            ++breakHits;
+            lua_pushvector3(L, 5.0, 6.0, 7.0);
+            lua_pop(L, 1);
+        };
+        loadNanTagScript(
+            L,
+            "=DualModeLatchReentry",
+            "local function callee(x)\n"
+            "    return x + 1\n"
+            "end\n"
+            "local y = 10\n"
+            "return callee(y)\n",
+            /*enableCodegen=*/false,
+            /*optimizationLevel=*/1
+        );
+        CHECK_EQ(lua_breakpoint(L, -1, 5, true), 5);
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(breakHits, 1);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(11.0));
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        luaC_validate(L);
+    }
+
+    // 8. Native-to-interpreter reentry transition while caller started with hasdoublevectors == 0
+    if (Luau::CodeGen::isSupported())
+    {
+        const char* nativeCalleeSrc = R"(
+return function(flag: any)
+    local base = flag and 10 or 0
+    local v = vector.create(base, base * 2, base * 3)
+    if flag == true then
+        return v + vector.create(base / 10, base / 5, base * 0.3)
+    end
+    return v + flag
+end
+)";
+        std::string calleeBc = compileNanTagScript(nativeCalleeSrc);
+
+        {
+            LuauStatePtr state = makeTestState();
+            lua_State* L = state.get();
+            CHECK_EQ(L->global->hasdoublevectors, 0u);
+            loadNanTagBytecode(L, "=NativeCallee", calleeBc, /*enableCodegen=*/true);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+            lua_setglobal(L, "nativeCallee");
+            CHECK_EQ(L->global->hasdoublevectors, 0u);
+
+            loadNanTagScript(
+                L,
+                "=DualModeLatch",
+                "local x = 0\n"
+                "for i = 1, 4 do x += i end\n"
+                "local r = nativeCallee(true)\n"
+                "return x + r.x + r.y + r.z\n",
+                /*enableCodegen=*/false
+            );
+            CHECK_EQ(L->global->hasdoublevectors, 0u);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+            CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(76.0));
+            CHECK_EQ(L->global->hasdoublevectors, 1u);
+            luaC_validate(L);
+        }
+
+        {
+            LuauStatePtr state = makeTestState();
+            lua_State* L = state.get();
+            loadNanTagBytecode(L, "=NativeCallee", calleeBc, /*enableCodegen=*/true);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+            lua_setglobal(L, "nativeCallee");
+            loadNanTagScript(
+                L,
+                "=DualModeLatch",
+                "local tbl = setmetatable({}, {\n"
+                "    __add = function(a, b)\n"
+                "        return a * 2\n"
+                "    end\n"
+                "})\n"
+                "local x = 0\n"
+                "for i = 1, 4 do x += i end\n"
+                "local r = nativeCallee(tbl)\n"
+                "return x + r.x + r.y + r.z\n",
+                /*enableCodegen=*/false
+            );
+            CHECK_EQ(L->global->hasdoublevectors, 0u);
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+            CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(130.0));
+            CHECK_EQ(L->global->hasdoublevectors, 1u);
+            luaC_validate(L);
+        }
+    }
+
+    // SingleStep debugstep hook latching hasdoublevectors 0 -> 1 mid-chunk
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+
+        int stepCount = 0;
+        lua_callbacks(L)->userdata = &stepCount;
+        lua_callbacks(L)->debugstep = [](lua_State* cbL, lua_Debug*)
+        {
+            int* count = static_cast<int*>(lua_callbacks(cbL)->userdata);
+            (*count)++;
+            if (*count == 2)
+            {
+                lua_checkstack(cbL, 2);
+#if LUA_VECTOR_SIZE == 4
+                lua_pushvector(cbL, 1.5, 2.5, 3.5, 4.5);
+#else
+                lua_pushvector(cbL, 1.5, 2.5, 3.5);
+#endif
+                lua_setglobal(cbL, "injected");
+            }
+        };
+        lua_singlestep(L, 1);
+
+        loadNanTagScript(
+            L,
+            "=DualModeSingleStep",
+            "local x = 1 + 2\n"
+            "local y = x + 3\n"
+            "local u = _G.injected\n"
+            "local v = u + u\n"
+            "return x + y, v\n",
+            /*enableCodegen=*/false,
+            /*optLevel=*/2,
+            /*nativeRun=*/false,
+            /*constFolder=*/false
+        );
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 2, 0) == 0);
+        CHECK(stepCount > 2);
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        CHECK_EQ(lua_tonumber(L, -2), doctest::Approx(9.0));
+        const LUA_VECTOR_TYPE* v = lua_tovector(L, -1);
+        REQUIRE(v != nullptr);
+        CHECK_EQ(v[0], doctest::Approx(3.0));
+        CHECK_EQ(v[1], doctest::Approx(5.0));
+        CHECK_EQ(v[2], doctest::Approx(7.0));
+#if LUA_VECTOR_SIZE == 4
+        CHECK_EQ(v[3], doctest::Approx(9.0));
+#endif
+        luaC_validate(L);
+    }
+
+    // 9. Single-fire cb.interrupt(L, -1) across latch transitions on every interruptible opcode
+    {
+        auto hasOpcode = [](auto& self, const Proto* p, LuauOpcode op) -> bool
+        {
+            for (int i = 0; i < p->sizecode; ++i)
+            {
+                if (LUAU_INSN_OP(p->code[i]) == op)
+                    return true;
+            }
+            for (int i = 0; i < p->sizep; ++i)
+            {
+                if (self(self, p->p[i], op))
+                    return true;
+            }
+            return false;
+        };
+
+        auto verifyInterruptLatch = [&](const char* name,
+                                        const char* src,
+                                        int optLevel,
+                                        double baseExpected,
+                                        double latchedExpected,
+                                        std::initializer_list<LuauOpcode> requiredOps)
+        {
+            std::string bc = compileNanTagScript(src, optLevel, /*vectorConstFolder=*/false);
+
+            int baseHits = 0;
+            {
+                LuauStatePtr state = makeTestState();
+                lua_State* L = state.get();
+                luaL_sandbox(L);
+                luaL_sandboxthread(L);
+                lua_pushvalue(L, LUA_GLOBALSINDEX);
+                lua_setglobal(L, "_G");
+                loadNanTagBytecode(L, name, bc, /*enableCodegen=*/false);
+
+                const Proto* root = clvalue(L->top - 1)->l.p;
+                for (LuauOpcode op : requiredOps)
+                    REQUIRE(hasOpcode(hasOpcode, root, op));
+
+                lua_callbacks(L)->userdata = &baseHits;
+                lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+                {
+                    if (gc < 0)
+                        (*static_cast<int*>(lua_callbacks(cbL)->userdata))++;
+                };
+
+                CHECK_EQ(L->global->hasdoublevectors, 0u);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+                REQUIRE(baseHits > 0);
+                CHECK_EQ(L->global->hasdoublevectors, 0u);
+                CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(baseExpected));
+                lua_pop(L, 1);
+                luaC_validate(L);
+            }
+
+            struct InterruptCtx
+            {
+                int hits = 0;
+                int injectAt = 0;
+            };
+
+            for (int targetHit = 1; targetHit <= baseHits; ++targetHit)
+            {
+                LuauStatePtr state = makeTestState();
+                lua_State* L = state.get();
+                luaL_sandbox(L);
+                luaL_sandboxthread(L);
+                lua_pushvalue(L, LUA_GLOBALSINDEX);
+                lua_setglobal(L, "_G");
+                loadNanTagBytecode(L, name, bc, /*enableCodegen=*/false);
+
+                InterruptCtx ctx{0, targetHit};
+                lua_callbacks(L)->userdata = &ctx;
+                lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+                {
+                    if (gc >= 0)
+                        return;
+                    InterruptCtx* c = static_cast<InterruptCtx*>(lua_callbacks(cbL)->userdata);
+                    c->hits++;
+                    if (c->hits == c->injectAt)
+                    {
+                        lua_checkstack(cbL, 2);
+                        lua_pushvector3(cbL, 1.5, 2.5, 3.5);
+                        lua_setglobal(cbL, "inj");
+                    }
+                };
+
+                CHECK_EQ(L->global->hasdoublevectors, 0u);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+                CHECK_EQ(ctx.hits, baseHits);
+                CHECK_EQ(L->global->hasdoublevectors, 1u);
+                double expected = targetHit < baseHits ? latchedExpected : baseExpected;
+                CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(expected));
+                lua_pop(L, 1);
+
+                lua_getglobal(L, "inj");
+                CHECK(lua_isvector(L, -1));
+                lua_pop(L, 1);
+                luaC_validate(L);
+            }
+        };
+
+        verifyInterruptLatch(
+            "=LatchCallRetFastpcall",
+            "local function f(x)\n"
+            "    return x + 1\n"
+            "end\n"
+            "local ok, a = pcall(f, 4)\n"
+            "local b = f(5)\n"
+            "local k = 'in' .. 'j'\n"
+            "local v = _G[k]\n"
+            "return (ok and a or 0) + b + (v and v.x + v.y + v.z or 0)\n",
+            /*optLevel=*/2,
+            11.0,
+            18.5,
+            {LOP_CALL, LOP_RETURN, LOP_FASTPCALL}
+        );
+
+        verifyInterruptLatch(
+            "=LatchLoops",
+            "local s = 0\n"
+            "for i = 1, 5 do\n"
+            "    s += i\n"
+            "end\n"
+            "local t = {10, 20}\n"
+            "for _, x in ipairs(t) do\n"
+            "    s += x\n"
+            "end\n"
+            "local n = 0\n"
+            "while n < 5 do\n"
+            "    n += 1\n"
+            "    s += n\n"
+            "end\n"
+            "local k = 'in' .. 'j'\n"
+            "local v = _G[k]\n"
+            "return s + (v and v.x + v.y + v.z or 0)\n",
+            /*optLevel=*/1,
+            60.0,
+            67.5,
+            {LOP_FORNLOOP, LOP_FORGLOOP, LOP_JUMPBACK}
+        );
+
+        std::string jumpxSrc = "local s = 0\nlocal n = 0\nwhile n < 2 do\n    n += 1\n";
+        for (int i = 0; i < 12000; ++i)
+            jumpxSrc += "    if n < 0 then s += 1 end\n";
+        jumpxSrc += "    s += n\nend\nlocal k = 'in' .. 'j'\nlocal v = _G[k]\nreturn s + (v and v.x + v.y + v.z or 0)\n";
+        verifyInterruptLatch("=LatchJumpX", jumpxSrc.c_str(), /*optLevel=*/0, 3.0, 10.5, {LOP_JUMPX});
+    }
+
+    // 10. VM_CHECK_GC(L) GC-interrupt (gc >= 0) latch inside LOP_FORGLOOP without double-interrupt
+    {
+        struct GcLatchCtx
+        {
+            int negHits = 0;
+            int gcHits = 0;
+            bool injected = false;
+        };
+
+        const char* src = "gcTbl = {10, 20}\n"
+                          "local sum = 0\n"
+                          "armGc()\n"
+                          "for i, v in ipairs(gcTbl) do\n"
+                          "    if type(v) == 'vector' then\n"
+                          "        sum += v.x + v.y + v.z\n"
+                          "    else\n"
+                          "        sum += v\n"
+                          "    end\n"
+                          "end\n"
+                          "return sum\n";
+        std::string bc = compileNanTagScript(src, /*optimizationLevel=*/2, /*vectorConstFolder=*/false);
+
+        auto registerArmGc = [](lua_State* L)
+        {
+            lua_pushcfunction(
+                L,
+                [](lua_State* cL) -> int
+                {
+                    cL->global->GCthreshold = cL->global->totalbytes;
+                    return 0;
+                },
+                "armGc"
+            );
+            lua_setglobal(L, "armGc");
+        };
+
+        int baseNeg = 0;
+        {
+            LuauStatePtr state = makeTestState();
+            lua_State* L = state.get();
+            luaL_sandbox(L);
+            luaL_sandboxthread(L);
+            lua_pushcfunction(
+                L,
+                [](lua_State*) -> int
+                {
+                    return 0;
+                },
+                "armGc"
+            );
+            lua_setglobal(L, "armGc");
+            loadNanTagBytecode(L, "=GcLatchBaseline", bc, /*enableCodegen=*/false);
+            lua_callbacks(L)->userdata = &baseNeg;
+            lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+            {
+                if (gc < 0)
+                    (*static_cast<int*>(lua_callbacks(cbL)->userdata))++;
+            };
+            REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+            CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(30.0));
+            lua_pop(L, 1);
+            luaC_validate(L);
+        }
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        luaL_sandbox(L);
+        luaL_sandboxthread(L);
+        registerArmGc(L);
+        loadNanTagBytecode(L, "=GcLatchForgloop", bc, /*enableCodegen=*/false);
+
+        GcLatchCtx ctx;
+        lua_callbacks(L)->userdata = &ctx;
+        lua_callbacks(L)->interrupt = [](lua_State* cbL, int gc)
+        {
+            GcLatchCtx* c = static_cast<GcLatchCtx*>(lua_callbacks(cbL)->userdata);
+            if (gc < 0)
+            {
+                c->negHits++;
+                return;
+            }
+            c->gcHits++;
+            if (!c->injected)
+            {
+                c->injected = true;
+                lua_checkstack(cbL, 3);
+                lua_getglobal(cbL, "gcTbl");
+                lua_pushvector3(cbL, 2.0, 4.0, 6.0);
+                lua_rawseti(cbL, -2, 1);
+                lua_pop(cbL, 1);
+            }
+        };
+
+        CHECK_EQ(L->global->hasdoublevectors, 0u);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK(ctx.injected);
+        CHECK(ctx.gcHits >= 1);
+        CHECK_EQ(ctx.negHits, baseNeg);
+        CHECK_EQ(L->global->hasdoublevectors, 1u);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(32.0));
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+}
+
+TEST_CASE("OwnerLocalDoublesFreshSlotInit")
+{
+    // Part 1: C closure upvalues from lua_pushcclosurek + lua_setupvalue on freshly allocated CClosure slots
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        lua_pushvector3(L, 1.25, -2.5, 3.75);
+        lua_pushvector3(L, -4.5, 5.125, -6.25);
+        lua_pushvector3(L, 7.0, 8.5, 9.25);
+        lua_pushcclosure(
+            L,
+            [](lua_State* L) -> int
+            {
+                const double* v1 = lua_tovector(L, lua_upvalueindex(1));
+                const double* v2 = lua_tovector(L, lua_upvalueindex(2));
+                const double* v3 = lua_tovector(L, lua_upvalueindex(3));
+                REQUIRE(v1 != nullptr);
+                REQUIRE(v2 != nullptr);
+                REQUIRE(v3 != nullptr);
+                lua_pushnumber(L, v1[0] + v2[1] + v3[2]);
+                lua_pushnumber(L, v2[0]);
+                return 2;
+            },
+            "vec_cclosure",
+            3
+        );
+
+        lua_pushvalue(L, -1);
+        REQUIRE(lua_pcall(L, 0, 2, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -2), doctest::Approx(1.25 + 5.125 + 9.25));
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(-4.5));
+        lua_pop(L, 2);
+
+        lua_pushvector3(L, 100.5, -20.25, 3.5);
+        REQUIRE(lua_setupvalue(L, -2, 2) != nullptr);
+        luaC_fullgc(L);
+        luaC_validate(L);
+
+        REQUIRE(lua_pcall(L, 0, 2, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -2), doctest::Approx(1.25 - 20.25 + 9.25));
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(100.5));
+        lua_pop(L, 2);
+        CHECK_EQ(lua_gettop(L), 0);
+    }
+
+    // Part 2: Inherited class + CONSTRUCT object partial initialization from double-vector shape constants
+    {
+        ScopedFastFlag sffs[] = {
+            {FFlag::DebugLuauUserDefinedClasses, true},
+            {FFlag::DebugLuauUserDefinedClassesRuntime, true},
+        };
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* source = R"(
+open class Base
+    public v: any
+    public function getBase(self)
+        return self.v
+    end
+end
+
+class Child extends Base
+    public extra: any
+end
+
+local c = Child {
+    v = vector.create(10.5, 20.25, -30.125),
+    extra = vector.create(1.5, -2.5, 3.25),
+}
+local bv = c:getBase()
+local ev = c.extra
+c.v = vector.create(-1.25, 2.5, -3.75)
+return bv, ev, c
+)";
+        loadNanTagScript(L, "=FreshClassSlots", source, Luau::CodeGen::isSupported(), /*optimizationLevel=*/2, false, /*vectorConstFolder=*/true);
+        REQUIRE(lua_pcall(L, 0, 3, 0) == 0);
+
+        luaC_fullgc(L);
+        luaC_validate(L);
+
+        const double* bv = lua_tovector(L, -3);
+        const double* ev = lua_tovector(L, -2);
+        REQUIRE(bv != nullptr);
+        REQUIRE(ev != nullptr);
+        CHECK_EQ(bv[0], 10.5);
+        CHECK_EQ(bv[1], 20.25);
+        CHECK_EQ(bv[2], -30.125);
+        CHECK_EQ(ev[0], 1.5);
+        CHECK_EQ(ev[1], -2.5);
+        CHECK_EQ(ev[2], 3.25);
+#if LUA_VECTOR_SIZE == 4
+        CHECK_EQ(bv[3], 0.0);
+        CHECK_EQ(ev[3], 0.0);
+#endif
+
+        lua_getfield(L, -1, "v");
+        const double* uv = lua_tovector(L, -1);
+        REQUIRE(uv != nullptr);
+        CHECK_EQ(uv[0], -1.25);
+        CHECK_EQ(uv[1], 2.5);
+        CHECK_EQ(uv[2], -3.75);
+        lua_pop(L, 4);
+        CHECK_EQ(lua_gettop(L), 0);
+    }
+}
+
+TEST_CASE("PackedTableLanesSweep")
+{
+    LuauStatePtr state = makeTestState();
+    lua_State* L = state.get();
+
+    const char* src = R"(
+local t = {}
+for iter = 1, 100000 do
+    local k = (iter % 17) + 1
+    local hk = "h" .. tostring(iter % 7)
+    if iter % 3 == 0 then
+        t[k] = vector.create(iter, -iter, 0.5, iter + 1)
+        t[hk] = vector.create(iter * 2, 1, 2, 3)
+    elseif iter % 3 == 1 then
+        t[k] = nil
+        t[hk] = nil
+    else
+        t[k] = iter * 0.25
+        t[hk] = "str"
+    end
+end
+t[1] = vector.create(7, 8, 9, 10)
+return t
+)";
+
+    loadNanTagScript(L, "=PackedSweep", src, Luau::CodeGen::isSupported());
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    REQUIRE(lua_istable(L, -1));
+    const LuaTable* h = hvalue(L->top - 1);
+    size_t laneBytes = luaV_tablelanebytes(L->global, h);
+    CHECK(laneBytes <= 8192u);
+    luaC_validate(L);
+}
+
+TEST_CASE("OwnerLocalDoublesSelectAliasAndResetOom")
+{
+    const char* src = R"(
+local function selectAndMutate(gate1, gate2, flag, v, a, b)
+    local old1 = (gate1 and v) or a
+    v = -v
+    local res1 = flag and old1.x or old1.y
+
+    local old2 = gate2 and a or b
+    a = -a
+    b = -b
+    local res2 = flag and old2.x or old2.z
+
+    local old3 = (gate1 and (gate2 and v or b)) or a
+    v = -v
+    b = -b
+    a = -a
+    local res3 = old3.x + old3.y + old3.z
+    return res1 + res2 + res3 + v.x + a.y + b.z
+end
+
+local function directAlias(v, flag)
+    local old = v
+    v = -v
+    if flag then
+        return old.x * 10 + v.x
+    end
+    return old.y * 10 + v.y
+end
+
+local function checkTagExit(n, x, v)
+    local old = (n > 0) and v or vector.create(1, 2, 3)
+    v = -v
+    local inc = x + 1
+    return inc + old.x * 10 + v.x
+end
+
+local function capturedAndUpvalAlias(gate, flag)
+    local cap = vector.create(7, 8, 9)
+    local function readCap()
+        return cap
+    end
+
+    local s1 = gate and cap
+    cap = -cap
+    local a = flag and s1.x or s1.y
+
+    local function inner(g)
+        local s2 = cap
+        cap = vector.create(11, 12, 13)
+        if g then
+            return s2.x + cap.x + readCap().x
+        end
+        return s2.y + cap.y + readCap().y
+    end
+
+    local b = inner(flag)
+    return a + b + readCap().z
+end
+
+local function fieldCopySelectMutate(cond, t, other)
+    local copy = t.f
+    local picked = (cond and copy) or other
+    t.f = -copy
+    return picked.x * 10 + t.f.x
+end
+
+local function copySelectMutate(cond, v, other)
+    local copy = v
+    local picked = (cond and copy) or other
+    v = -v
+    return picked.x * 10 + v.x
+end
+
+local function tableCopySelectMutate(cond, t, other)
+    local copy = t[1]
+    local picked = (cond and copy) or other
+    t[1] = -copy
+    return picked.x * 10 + t[1].x
+end
+
+local v = vector.create(10, 20, 30)
+local a = vector.create(1, 2, 3)
+local b = vector.create(4, 5, 6)
+assert(selectAndMutate(true, true, true, v, a, b) == 10 + 1 + (-60) + 10 + 2 + 6)
+assert(selectAndMutate(true, false, false, v, a, b) == 20 + 6 + (-15) + 10 + 2 + 6)
+assert(selectAndMutate(false, false, false, v, a, b) == 2 + 6 + (-6) + 10 + 2 + 6)
+assert(directAlias(vector.create(3, 5, 7), true) == 27)
+assert(directAlias(vector.create(3, 5, 7), false) == 45)
+assert(checkTagExit(1, 10, vector.create(5, 6, 7)) == 11 + 50 - 5)
+local mtNum = setmetatable({v = 10}, {
+    __add = function(lhs, rhs)
+        return lhs.v + rhs
+    end,
+})
+assert(checkTagExit(1, mtNum, vector.create(5, 6, 7)) == 11 + 50 - 5)
+assert(capturedAndUpvalAlias(true, true) == 7 + (-7 + 11 + 11) + 13)
+assert(capturedAndUpvalAlias(true, false) == 8 + (-8 + 12 + 12) + 13)
+assert(copySelectMutate(true, vector.create(3, 5, 7), vector.create(1, 2, 3)) == 30 - 3)
+assert(copySelectMutate(false, vector.create(3, 5, 7), vector.create(1, 2, 3)) == 10 - 3)
+local vt = { vector.create(4, 5, 6) }
+assert(tableCopySelectMutate(true, vt, vector.create(2, 3, 4)) == 40 - 4)
+vt[1] = vector.create(4, 5, 6)
+assert(tableCopySelectMutate(false, vt, vector.create(2, 3, 4)) == 20 - 4)
+local ft = { f = vector.create(4, 5, 6) }
+assert(fieldCopySelectMutate(true, ft, vector.create(2, 3, 4)) == 40 - 4)
+ft.f = vector.create(4, 5, 6)
+assert(fieldCopySelectMutate(false, ft, vector.create(2, 3, 4)) == 20 - 4)
+return 1
+)";
+
+    for (bool enableCodegen : {false, true})
+    {
+        if (enableCodegen && !Luau::CodeGen::isSupported())
+            continue;
+        LuauStatePtr state = makeTestState();
+        runNanTagScript(state.get(), "=SelectAlias", src, enableCodegen);
+        luaC_validate(state.get());
+    }
+
+    OomAllocState st;
+    {
+        LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+        lua_State* L = state.get();
+        lua_State* co = lua_newthread(L);
+        lua_checkstack(co, 128);
+        REQUIRE(co->stacksize > BASIC_STACK_SIZE + EXTRA_STACK);
+        for (int i = 0; i < 64; ++i)
+            lua_pushvector3(co, i + 1.0, i + 2.0, i + 3.0);
+
+        // Drain the cached BASIC_STACK_SIZE + EXTRA_STACK size-class pages so shrinking calls oomAlloc.
+        std::vector<TValue*> heldStackBlocks;
+        st.active = true;
+        st.failAt = 0;
+        st.allocCalls = 0;
+        while (st.allocCalls == 0)
+            heldStackBlocks.push_back(luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK, TValue, 0));
+        int perPageRemainder = 0;
+        while (st.allocCalls == 1)
+        {
+            heldStackBlocks.push_back(luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK, TValue, 0));
+            ++perPageRemainder;
+        }
+        --perPageRemainder; // exclude the call that triggered allocCalls == 2
+        for (int i = 0; i < perPageRemainder; ++i)
+            heldStackBlocks.push_back(luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK, TValue, 0));
+        REQUIRE_EQ(st.allocCalls, 2);
+
+        st.allocCalls = 0;
+        st.failAt = 1;
+        int status = luaD_rawrunprotected(
+            co,
+            [](lua_State* T, void*)
+            {
+                lua_resetthread(T);
+            },
+            nullptr
+        );
+        st.active = false;
+        CHECK_EQ(status, LUA_ERRMEM);
+        CHECK(st.triggered);
+        CHECK_EQ(co->stacklanes, nullptr);
+        for (TValue* blk : heldStackBlocks)
+            luaM_freearray(L, blk, BASIC_STACK_SIZE + EXTRA_STACK, TValue, 0);
+        luaC_validate(L);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        luaC_validate(L);
+    }
+    CHECK_EQ(st.liveBytes, 0u);
+}
+
+TEST_CASE("OwnerLocalDoublesDirectAccessVectorTm")
+{
+    const int kTag = 12;
+    for (bool enableCodegen : {false, true})
+    {
+        if (enableCodegen && !Luau::CodeGen::isSupported())
+            continue;
+
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        registerVectorHelpers(L);
+
+        lua_newtable(L);
+        lua_pushvector3(L, 1.0, 2.0, 3.0);
+        lua_setfield(L, -2, "__index");
+        lua_pushvector3(L, 4.0, 5.0, 6.0);
+        lua_setfield(L, -2, "__newindex");
+        lua_pushvector3(L, 7.0, 8.0, 9.0);
+        lua_setfield(L, -2, "__namecall");
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "udmt");
+        lua_setuserdatametatable(L, kTag);
+
+        auto directAccess = [](lua_State*, void* data, int, uint16_t*, int)
+        {
+            (*static_cast<int*>(data))++;
+        };
+        auto directNamecall = [](lua_State*, void* data, int, uint16_t*, int) -> int
+        {
+            (*static_cast<int*>(data))++;
+            return 0;
+        };
+        REQUIRE(lua_registeruserdatadirectaccess(L, kTag, directAccess, directAccess, directNamecall) == 1);
+
+        CHECK(ttisnil(&L->global->udatadirect[kTag].indextm));
+        CHECK((L->global->udatadirect[kTag].index == nullptr));
+        CHECK(ttisnil(&L->global->udatadirect[kTag].newindextm));
+        CHECK((L->global->udatadirect[kTag].newindex == nullptr));
+        CHECK(ttisnil(&L->global->udatadirect[kTag].namecalltm));
+        CHECK((L->global->udatadirect[kTag].namecall == nullptr));
+
+        int* directCalls = static_cast<int*>(lua_newuserdatataggedwithmetatable(L, sizeof(int), kTag));
+        *directCalls = 0;
+        lua_setglobal(L, "myud");
+
+        const char* src = R"(
+local function runChecks(u, mt)
+    for i = 1, 200 do
+        mt.__index = vector.create(i, i + 1, i + 2)
+        mt.__newindex = vector.create(i + 3, i + 4, i + 5)
+        mt.__namecall = vector.create(i + 6, i + 7, i + 8)
+    end
+    mt.__index = nil
+    mt.__newindex = nil
+    mt.__namecall = nil
+    collectgarbage()
+
+    local ok1 = pcall(function() return u.x end)
+    local ok2 = pcall(function() u.x = 1 end)
+    local ok3 = pcall(function() return u:foo() end)
+    assert(not ok1 and not ok2 and not ok3)
+end
+runChecks(myud, udmt)
+return 1
+)";
+        loadNanTagScript(L, "=OwnerLocalDirectVecTm", src, enableCodegen);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), 1.0);
+        lua_pop(L, 1);
+        CHECK_EQ(*directCalls, 0);
+        luaC_validate(L);
+    }
+}
+
+TEST_CASE("OwnerLocalDoublesColdTableRegsBarrierAndXmoveOom")
+{
+    // 1. x64 live GPR (r10/r11) preservation across cold copyVec2Table (MRU-hit + MRU-miss)
+    if (Luau::CodeGen::isSupported())
+    {
+        const char* src = R"(
+local t1 = { flag = 1, 0, 0 }
+local t2 = { flag = 2, 0, 0 }
+local t3 = { flag = 3, 0, 0 }
+
+local function storeMixed(iter, k1, k2, k3, k4, k5, k6, k7, k8, k9)
+    local b1 = iter + k1
+    local b2 = iter + k2
+    local b3 = iter + k3
+    local b4 = iter + k4
+    local b5 = iter + k5
+    local b6 = iter + k6
+    local b7 = iter + k7
+    local b8 = iter + k8
+    local b9 = iter + k9
+
+    -- First pass initializes non-vector array/hash slots via copyVec2Table while
+    -- cycling >2 distinct tables so both MRU-hit and tableBumpMiss execute under high GPR pressure.
+    t1[1] = vector.create(b1, b2, b3)
+    t2[1] = vector.create(b4, b5, b6)
+    t3[1] = vector.create(b7, b8, b9)
+    t1.h = vector.create(b1 + 1, b2 + 1, b3 + 1)
+    t2.h = vector.create(b4 + 1, b5 + 1, b6 + 1)
+    t3.h = vector.create(b7 + 1, b8 + 1, b9 + 1)
+
+    return b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9
+end
+
+local total = 0
+for i = 1, 6 do
+    -- Reset slot 1 back to number before each iteration to re-enter copyVec2Table / tableBumpMiss.
+    t1[1] = 0
+    t2[1] = 0
+    t3[1] = 0
+    t1.h = nil
+    t2.h = nil
+    t3.h = nil
+    total += storeMixed(i, 10, 20, 30, 40, 50, 60, 70, 80, 90)
+    assert(t1[1].x == i + 10 and t1[1].y == i + 20 and t1[1].z == i + 30)
+    assert(t2[1].x == i + 40 and t2[1].y == i + 50 and t2[1].z == i + 60)
+    assert(t3[1].x == i + 70 and t3[1].y == i + 80 and t3[1].z == i + 90)
+    assert(t1.h.x == i + 11 and t2.h.y == i + 51 and t3.h.z == i + 91)
+end
+return total
+)";
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        loadNanTagScript(L, "=ColdTableGprPreserve", src, /*enableCodegen=*/true);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        // sum_{i=1..6}(9*i + 450) = 9*21 + 2700 = 2889
+        CHECK_EQ(lua_tonumber(L, -1), 2889.0);
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 1b. STORE_DOUBLE_VEC doubleVecComp forwarding must not survive across CALL
+    if (Luau::CodeGen::isSupported())
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                volatile double scrub = 123.5;
+                lua_pushnumber(L, scrub * 2.0);
+                lua_pop(L, 1);
+                return 0;
+            },
+            "clobberCall"
+        );
+        lua_setglobal(L, "clobberCall");
+
+        const char* src = R"(
+local function compute(g: () -> (), a: number, b: number, c: number): number
+    local v = vector.create(a + 1, b + 2, c + 3)
+    g()
+    return v.x + v.y + v.z
+end
+return compute(clobberCall, 10, 20, 30)
+)";
+        loadNanTagScript(L, "=DoubleVecCompCall", src, /*enableCodegen=*/true);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(66.0));
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 1c. Stack-backed vector pointers and open-upvalue caches must invalidate across CHECK_GC stack shrink
+    if (Luau::CodeGen::isSupported())
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        struct ShrinkState
+        {
+            int prevStep = 0;
+            int grownSize = 0;
+            bool armed = false;
+        };
+        ShrinkState shrink;
+
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                lua_pushinteger(L, L->stacksize);
+                return 1;
+            },
+            "stackSize"
+        );
+        lua_setglobal(L, "stackSize");
+
+        lua_pushlightuserdata(L, &shrink);
+        lua_pushcclosure(
+            L,
+            [](lua_State* L) -> int
+            {
+                ShrinkState* st = static_cast<ShrinkState*>(lua_touserdata(L, lua_upvalueindex(1)));
+                REQUIRE((L->stacklanes != nullptr));
+                REQUIRE_GT(L->stacksize, 2 * (BASIC_STACK_SIZE + EXTRA_STACK));
+                st->grownSize = L->stacksize;
+                L->global->GCthreshold = L->global->totalbytes;
+                luaC_step(L, true);
+                REQUIRE_EQ(L->global->gcstate, GCSpropagate);
+                REQUIRE_EQ(L->stacksize, st->grownSize);
+                st->prevStep = lua_gc(L, LUA_GCSETSTEPSIZE, 64);
+                st->armed = true;
+                L->global->GCthreshold = 0;
+                return 0;
+            },
+            "armShrink",
+            1
+        );
+        lua_setglobal(L, "armShrink");
+
+        const char* src = R"(
+local u: vector = vector.create(100, 200, 300)
+local function touchU(delta: number)
+    u = vector.create(u.x + delta, u.y + delta, u.z + delta)
+end
+local function grow(n: number): number
+    if n > 0 then
+        local a, b, c, d = n, n + 1, n + 2, n + 3
+        return grow(n - 1) + a - d + 3
+    end
+    return stackSize()
+end
+local function probe(v: vector): (number, vector, any)
+    local x = v.x
+    local ux = u.x
+    local t = {}
+    local y = v.y
+    local z = v.z
+    local vcopy = v
+    local ucopy = u
+    return x + y + z + vcopy.z + ux + ucopy.y + u.z, vcopy, t
+end
+local grown = grow(120)
+armShrink()
+local sum, vcopy = probe(vector.create(10, 20, 30))
+assert(vcopy == vector.create(10, 20, 30))
+touchU(0)
+return grown, stackSize(), sum
+)";
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_gc(L, LUA_GCSTOP, 0);
+        loadNanTagScript(L, "=CheckGcStackShrinkUaf", src, /*enableCodegen=*/true);
+        int status = lua_pcall(L, 0, 3, 0);
+        if (shrink.armed)
+            lua_gc(L, LUA_GCSETSTEPSIZE, shrink.prevStep);
+        REQUIRE(status == 0);
+        CHECK_EQ(lua_tointeger(L, -3), shrink.grownSize);
+        CHECK_LT(lua_tointeger(L, -2), shrink.grownSize);
+        CHECK_EQ(lua_tonumber(L, -1), doctest::Approx(690.0));
+        lua_pop(L, 3);
+        luaC_validate(L);
+    }
+
+    // 2. Black-table OOM GC barrier survival in table.move and LOP_SETLIST / executeSETLIST
+    {
+        auto driveBlack = +[](lua_State* L, LuaTable* target)
+        {
+            lua_gc(L, LUA_GCRESTART, 0);
+            lua_gc(L, LUA_GCCOLLECT, 0);
+            for (int step = 0; step < 5000 && !(L->global->gcstate == GCSpropagate && isblack(obj2gco(target))); ++step)
+            {
+                if (L->global->gcstate != GCSpropagate && step > 0)
+                    lua_gc(L, LUA_GCCOLLECT, 0);
+                lua_gc(L, LUA_GCSTEP, 0);
+            }
+            REQUIRE(L->global->gcstate == GCSpropagate);
+            REQUIRE(isblack(obj2gco(target)));
+            lua_gc(L, LUA_GCSTOP, 0);
+        };
+
+        auto finishCycleAndValidate = +[](lua_State* L)
+        {
+            luaC_validate(L);
+            for (int step = 0; step < 5000 && L->global->gcstate != GCSpause; ++step)
+                lua_gc(L, LUA_GCSTEP, 64);
+            REQUIRE(L->global->gcstate == GCSpause);
+            luaC_validate(L);
+        };
+
+        auto drainTableLanesSlab = +[](lua_State* L, OomAllocState& st, std::vector<void*>& held)
+        {
+            st.active = true;
+            st.failAt = 0;
+            st.allocCalls = 0;
+            while (st.allocCalls == 0)
+                held.push_back(luaM_trynew_(L, sizeof(TableLanes), 0));
+            int perPageRemainder = 0;
+            while (st.allocCalls == 1)
+            {
+                held.push_back(luaM_trynew_(L, sizeof(TableLanes), 0));
+                ++perPageRemainder;
+            }
+            --perPageRemainder;
+            for (int i = 0; i < perPageRemainder; ++i)
+                held.push_back(luaM_trynew_(L, sizeof(TableLanes), 0));
+            REQUIRE_EQ(st.allocCalls, 2);
+            st.active = false;
+        };
+
+        auto freeTableLanesSlab = +[](lua_State* L, std::vector<void*>& held)
+        {
+            for (void* p : held)
+                luaM_free_(L, p, sizeof(TableLanes), 0);
+            held.clear();
+        };
+
+        // 2a. table.move black dst + white elem + TableLanes OOM
+        {
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                std::vector<void*> held;
+
+                const char* setupSrc = R"(
+keepalive = {}
+for i = 1, 2048 do
+    keepalive[i] = { i, { i + 1 } }
+end
+dst = { 1, 2 }
+return 1
+)";
+                loadNanTagScript(L, "=MoveSetup", setupSrc, /*enableCodegen=*/false);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+                lua_pop(L, 1);
+
+                lua_getglobal(L, "dst");
+                LuaTable* dstTbl = hvalue(L->top - 1);
+                lua_pop(L, 1);
+                REQUIRE((dstTbl->marked & MARK_VEC_TABLE_LANES) == 0);
+
+                driveBlack(L, dstTbl);
+
+                const char* movePrepSrc = R"(
+src = { { marker = 12345 }, vector.create(1, 2, 3) }
+return table.move, src, dst
+)";
+                loadNanTagScript(L, "=MovePrep", movePrepSrc, /*enableCodegen=*/false);
+                REQUIRE(lua_pcall(L, 0, 3, 0) == 0); // stack: table.move, src, dst
+                // Rearrange to: table.move(src, 1, 2, 1, dst)
+                lua_pushvalue(L, -3); // table.move
+                lua_pushvalue(L, -3); // src
+                lua_pushinteger(L, 1);
+                lua_pushinteger(L, 2);
+                lua_pushinteger(L, 1);
+                lua_pushvalue(L, -6); // dst
+
+                drainTableLanesSlab(L, st, held);
+                st.allocCalls = 0;
+                st.failAt = 1;
+                st.triggered = false;
+                st.active = true;
+                int status = lua_pcall(L, 5, 0, 0);
+                st.active = false;
+                if (status != LUA_OK)
+                    lua_pop(L, 1);
+
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                lua_pop(L, 3); // pop initial table.move, src, dst
+
+                finishCycleAndValidate(L);
+
+                lua_getglobal(L, "dst");
+                lua_rawgeti(L, -1, 1);
+                REQUIRE(lua_istable(L, -1));
+                lua_getfield(L, -1, "marker");
+                CHECK_EQ(lua_tonumber(L, -1), 12345.0);
+                lua_pop(L, 3);
+                freeTableLanesSlab(L, held);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        }
+
+        // 2b. LOP_SETLIST (interp) and executeSETLIST (codegen) black table + white elem + TableLanes OOM
+        for (bool enableCodegen : {false, true})
+        {
+            if (enableCodegen && !Luau::CodeGen::isSupported())
+                continue;
+
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                std::vector<void*> held;
+
+                const char* setupSrc = R"(
+keepalive = {}
+for i = 1, 2048 do
+    keepalive[i] = { i, { i + 1 } }
+end
+return vector.create(7, 8, 9)
+)";
+                loadNanTagScript(L, "=SetlistSetup", setupSrc, /*enableCodegen=*/false);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+                REQUIRE((L->stacklanes != nullptr));
+
+                struct SetlistCtx
+                {
+                    OomAllocState* st;
+                    void (*driveFn)(lua_State*, LuaTable*);
+                    void (*drainFn)(lua_State*, OomAllocState&, std::vector<void*>&);
+                    std::vector<void*>* held;
+                };
+                SetlistCtx ctx{&st, driveBlack, drainTableLanesSlab, &held};
+
+                lua_pushlightuserdata(L, &ctx);
+                lua_pushcclosure(
+                    L,
+                    [](lua_State* L) -> int
+                    {
+                        SetlistCtx* ctx = static_cast<SetlistCtx*>(lua_touserdata(L, lua_upvalueindex(1)));
+                        LuaTable* found = nullptr;
+                        for (StkId p = L->stack; p < L->top; ++p)
+                        {
+                            if (ttistable(p))
+                            {
+                                LuaTable* t = hvalue(p);
+                                if (t->sizearray >= 18 && ttisnumber(&t->array[0]) && nvalue(&t->array[0]) == 987654321.0)
+                                    found = t;
+                            }
+                        }
+                        REQUIRE(found != nullptr);
+                        REQUIRE((found->marked & MARK_VEC_TABLE_LANES) == 0);
+
+                        lua_pushnil(L);
+                        sethvalue(L, L->top - 1, found);
+                        lua_setglobal(L, "captured_setlist_tbl");
+
+                        (*ctx->driveFn)(L, found);
+
+                        lua_newtable(L);
+                        lua_pushinteger(L, 54321);
+                        lua_setfield(L, -2, "marker");
+                        return 1;
+                    },
+                    "blackenAndMakeWhite",
+                    1
+                );
+                lua_setglobal(L, "blackenAndMakeWhite");
+
+                // Upvalues for armOomAndReturnVec: [1] = preallocated vector, [2] = &ctx (zero allocation when invoked)
+                lua_pushvalue(L, -1); // prealloc vector
+                lua_pushlightuserdata(L, &ctx);
+                lua_pushcclosure(
+                    L,
+                    [](lua_State* L) -> int
+                    {
+                        SetlistCtx* c = static_cast<SetlistCtx*>(lua_touserdata(L, lua_upvalueindex(2)));
+                        lua_pushvalue(L, lua_upvalueindex(1));
+                        (*c->drainFn)(L, *c->st, *c->held);
+                        c->st->allocCalls = 0;
+                        c->st->failAt = 1;
+                        c->st->triggered = false;
+                        c->st->active = true;
+                        return 1;
+                    },
+                    "armOomAndReturnVec",
+                    2
+                );
+                lua_setglobal(L, "armOomAndReturnVec");
+                lua_pop(L, 1); // pop prealloc vector
+
+                const char* setlistSrc = R"(
+local function build(sentinel, mkWhite, mkVec)
+    return {
+        sentinel, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+        mkWhite(),
+        mkVec()
+    }
+end
+return build(987654321, blackenAndMakeWhite, armOomAndReturnVec)
+)";
+                loadNanTagScript(L, "=SetlistOom", setlistSrc, enableCodegen);
+                int status = lua_pcall(L, 0, 1, 0);
+                st.active = false;
+                if (status != LUA_OK)
+                    lua_pop(L, 1);
+
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+
+                finishCycleAndValidate(L);
+
+                lua_getglobal(L, "captured_setlist_tbl");
+                lua_rawgeti(L, -1, 17);
+                REQUIRE(lua_istable(L, -1));
+                lua_getfield(L, -1, "marker");
+                CHECK_EQ(lua_tonumber(L, -1), 54321.0);
+                lua_pop(L, 3);
+                freeTableLanesSlab(L, held);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        }
+    }
+
+    // 3. Cross-thread lua_xmove and lua_xpush double-vector OOM throws on active caller L
+    {
+        // 3a. coroutine.resume -> auxresumefinish -> lua_xmove(co, L, 1) when L->stacklanes == nullptr
+        {
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                REQUIRE((L->stacklanes == nullptr));
+
+                lua_pushlightuserdata(L, &st);
+                lua_pushcclosure(
+                    L,
+                    [](lua_State* C) -> int
+                    {
+                        REQUIRE((C->stacklanes != nullptr));
+                        OomAllocState* stp = static_cast<OomAllocState*>(lua_touserdata(C, lua_upvalueindex(1)));
+                        stp->allocCalls = 0;
+                        stp->failAt = 1;
+                        stp->triggered = false;
+                        stp->active = true;
+                        return 0;
+                    },
+                    "armOom",
+                    1
+                );
+                lua_setglobal(L, "armOom");
+
+                const char* src = R"(
+local co = coroutine.create(function(x)
+    local v = vector.create(x, 2, 3)
+    armOom(v)
+    error(v)
+end)
+return coroutine.resume(co, 1)
+)";
+                loadNanTagScript(L, "=XmoveOom", src, /*enableCodegen=*/false);
+                int status = lua_pcall(L, 0, LUA_MULTRET, 0);
+                st.active = false;
+                if (status != LUA_OK)
+                    lua_pop(L, 1);
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                CHECK((L->stacklanes == nullptr));
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        }
+
+        // 3b. Direct lua_xpush(co, L, -1) with inactive co (having vector) and active L (stacklanes == nullptr)
+        {
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                REQUIRE((L->stacklanes == nullptr));
+
+                lua_State* co = lua_newthread(L);
+                lua_pushvector3(co, 4.0, 5.0, 6.0);
+                REQUIRE((co->stacklanes != nullptr));
+                REQUIRE(!co->isactive);
+
+                struct XpushCtx
+                {
+                    lua_State* co;
+                    OomAllocState* st;
+                };
+                XpushCtx ctx{co, &st};
+                lua_pushlightuserdata(L, &ctx);
+                lua_pushcclosure(
+                    L,
+                    [](lua_State* dst) -> int
+                    {
+                        XpushCtx* c = static_cast<XpushCtx*>(lua_touserdata(dst, lua_upvalueindex(1)));
+                        REQUIRE(dst->isactive);
+                        REQUIRE(!c->co->isactive);
+                        c->st->allocCalls = 0;
+                        c->st->failAt = 1;
+                        c->st->triggered = false;
+                        c->st->active = true;
+                        lua_xpush(c->co, dst, -1);
+                        return 1;
+                    },
+                    "xpushOom",
+                    1
+                );
+                lua_setglobal(L, "xpushOom");
+                loadNanTagScript(L, "=XpushCaller", "return xpushOom()", /*enableCodegen=*/false);
+                int status = lua_pcall(L, 0, 1, 0);
+                st.active = false;
+                if (status != LUA_OK)
+                    lua_pop(L, 1);
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                CHECK((L->stacklanes == nullptr));
+                lua_pop(L, 1); // pop co thread
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        }
+    }
+
+    // 4. Native cold vector stubs and FORGLOOP must refresh L->ci->savedpc before throwing OOM
+    if (Luau::CodeGen::isSupported())
+    {
+        struct SavedPcCtx
+        {
+            OomAllocState* st = nullptr;
+            int line = -1;
+            bool wasNative = false;
+        };
+
+        enum class SavedPcTableMode
+        {
+            None,
+            VecArray,
+            VecIterMt,
+        };
+
+        auto runSavedPcOomCheck = [&](const char* chunkName, const char* src, SavedPcTableMode tableMode)
+        {
+            std::string bc = compileNanTagScript(src, /*optimizationLevel=*/2, /*vectorConstFolder=*/true);
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                luaL_sandbox(L);
+                luaL_sandboxthread(L);
+                loadNanTagBytecode(L, chunkName, bc, /*enableCodegen=*/true);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // returns target closure `fn` on L's stack
+
+                lua_State* co = lua_newthread(L);
+                REQUIRE((co->stacklanes == nullptr));
+                lua_insert(L, -2); // move `fn` to top above `co`
+
+                SavedPcCtx errCtx{&st, -1, false};
+                lua_pushlightuserdata(co, &errCtx);
+                lua_pushcclosure(
+                    co,
+                    [](lua_State* L1) -> int
+                    {
+                        SavedPcCtx* ctx = static_cast<SavedPcCtx*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                        ctx->st->active = false;
+                        ctx->wasNative = (L1->ci[-1].flags & LUA_CALLINFO_NATIVE) != 0;
+                        lua_Debug ar = {};
+                        if (lua_getinfo(L1, 1, "l", &ar))
+                            ctx->line = ar.currentline;
+                        return 1;
+                    },
+                    "oomErrHandler",
+                    1
+                ); // co[1] = errfunc
+
+                lua_xmove(L, co, 1); // co[2] = fn
+
+                int nargs = 0;
+                if (tableMode != SavedPcTableMode::None)
+                {
+                    if (tableMode == SavedPcTableMode::VecArray)
+                    {
+                        lua_createtable(L, 1, 0);
+                        lua_pushvector3(L, 1.0, 2.0, 3.0);
+                        lua_rawseti(L, -2, 1);
+                    }
+                    else
+                    {
+                        lua_createtable(L, 0, 0);
+                        lua_createtable(L, 0, 1);
+                        lua_pushvector3(L, 1.0, 2.0, 3.0);
+                        lua_setfield(L, -2, "__iter");
+                        lua_setmetatable(L, -2);
+                    }
+                    lua_xmove(L, co, 1); // co[3] = t (vector allocated on L, co still has stacklanes == nullptr)
+                    nargs++;
+                }
+
+                lua_pushlightuserdata(co, &st);
+                lua_pushcclosure(
+                    co,
+                    [](lua_State* L1) -> int
+                    {
+                        OomAllocState* oom = static_cast<OomAllocState*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                        oom->allocCalls = 0;
+                        oom->failAt = 1;
+                        oom->triggered = false;
+                        oom->active = true;
+                        return 0;
+                    },
+                    "armOom",
+                    1
+                );
+                nargs++;
+
+                if (tableMode == SavedPcTableMode::None)
+                {
+                    lua_pushnumber(co, 1.0);
+                    nargs++;
+                }
+
+                REQUIRE((co->stacklanes == nullptr));
+                int status = lua_pcall(co, nargs, 1, 1);
+                st.active = false;
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                CHECK(errCtx.wasNative);
+                CHECK_EQ(errCtx.line, 5);
+                CHECK((co->stacklanes == nullptr));
+                lua_pop(L, 1); // pop co thread
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        };
+
+        const char* srcVector = "return function(arm, n: number)\n"
+                                "    arm()\n"
+                                "    local a = n + 1\n"
+                                "    local b = a + 2\n"
+                                "    local v = vector.create(a, b, 3)\n"
+                                "    return v\n"
+                                "end\n";
+        runSavedPcOomCheck("=SavedPcEnsureStackLanesOom", srcVector, SavedPcTableMode::None);
+
+        const char* srcForG = "return function(t, arm)\n"
+                              "    arm()\n"
+                              "    local s = 0\n"
+                              "    s += 1\n"
+                              "    for k, v in t do\n"
+                              "        s += k\n"
+                              "    end\n"
+                              "    return s\n"
+                              "end\n";
+        runSavedPcOomCheck("=SavedPcForgLoopOom", srcForG, SavedPcTableMode::VecArray);
+
+        const char* srcForGPrep = "return function(t, arm)\n"
+                                  "    arm()\n"
+                                  "    local s = 0\n"
+                                  "    s += 1\n"
+                                  "    for k, v in t do\n"
+                                  "        s += 1\n"
+                                  "    end\n"
+                                  "    return s\n"
+                                  "end\n";
+        runSavedPcOomCheck("=SavedPcForgPrepIterVecOom", srcForGPrep, SavedPcTableMode::VecIterMt);
+    }
+
+    // 5. Interpreter fast paths must lazily save L->ci->savedpc before throwing OOM on lane allocation
+    {
+        struct InterpSavedPcCtx
+        {
+            OomAllocState* st = nullptr;
+            int line = -1;
+            bool wasNative = false;
+        };
+
+        auto makeErrHandler = [](lua_State* co, InterpSavedPcCtx& errCtx)
+        {
+            lua_pushlightuserdata(co, &errCtx);
+            lua_pushcclosure(
+                co,
+                [](lua_State* L1) -> int
+                {
+                    InterpSavedPcCtx* ctx = static_cast<InterpSavedPcCtx*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                    ctx->st->active = false;
+                    ctx->wasNative = (L1->ci[-1].flags & LUA_CALLINFO_NATIVE) != 0;
+                    lua_Debug ar = {};
+                    if (lua_getinfo(L1, 1, "l", &ar))
+                        ctx->line = ar.currentline;
+                    return 1;
+                },
+                "interpOomErrHandler",
+                1
+            );
+        };
+
+        auto pushArmClosure = [](lua_State* targetL, OomAllocState& st)
+        {
+            lua_pushlightuserdata(targetL, &st);
+            lua_pushcclosure(
+                targetL,
+                [](lua_State* L1) -> int
+                {
+                    OomAllocState* oom = static_cast<OomAllocState*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                    oom->allocCalls = 0;
+                    oom->failAt = 1;
+                    oom->triggered = false;
+                    oom->active = true;
+                    return 0;
+                },
+                "armInterpOom",
+                1
+            );
+        };
+
+        auto hasOpcode = [](auto& self, const Proto* p, LuauOpcode op) -> bool
+        {
+            for (int i = 0; i < p->sizecode; ++i)
+            {
+                if (LUAU_INSN_OP(p->code[i]) == op)
+                    return true;
+            }
+            for (int i = 0; i < p->sizep; ++i)
+            {
+                if (self(self, p->p[i], op))
+                    return true;
+            }
+            return false;
+        };
+
+        auto checkStackLanesOom = [&](const char* chunkName,
+                                      const char* src,
+                                      int optLevel,
+                                      bool vconst,
+                                      LuauOpcode requiredOp,
+                                      int expectedLine,
+                                      auto&& setupEnv,
+                                      auto&& warmup,
+                                      auto&& pushCallArgs)
+        {
+            std::string bc = compileNanTagScript(src, optLevel, vconst);
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+                setupEnv(L);
+
+                loadNanTagBytecode(L, chunkName, bc, /*enableCodegen=*/false);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // fn on top of L
+                REQUIRE(hasOpcode(hasOpcode, clvalue(L->top - 1)->l.p, requiredOp));
+
+                warmup(L);
+
+                lua_State* co = lua_newthread(L);
+                REQUIRE((co->stacklanes == nullptr));
+
+                InterpSavedPcCtx errCtx{&st, -1, false};
+                makeErrHandler(co, errCtx); // co[1] = errfunc
+                lua_pushvalue(L, -2);       // L has [fn, co]; copy fn
+                lua_xmove(L, co, 1);        // co[2] = fn
+                int nargs = pushCallArgs(L, co, pushArmClosure, st);
+
+                REQUIRE((co->stacklanes == nullptr));
+                int status = lua_pcall(co, nargs, 1, 1);
+                st.active = false;
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                CHECK(!errCtx.wasNative);
+                CHECK_EQ(errCtx.line, expectedLine);
+                CHECK((co->stacklanes == nullptr));
+                lua_settop(L, 0);
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        };
+
+        struct ContainerArmState
+        {
+            OomAllocState* st = nullptr;
+            lua_State* L = nullptr;
+            size_t drainSize = 0;
+            std::vector<void*> held;
+        };
+
+        auto pushContainerArmClosure = [](lua_State* targetL, ContainerArmState& cas)
+        {
+            lua_pushlightuserdata(targetL, &cas);
+            lua_pushcclosure(
+                targetL,
+                [](lua_State* L1) -> int
+                {
+                    ContainerArmState* c = static_cast<ContainerArmState*>(lua_touserdata(L1, lua_upvalueindex(1)));
+                    c->st->allocCalls = 0;
+                    c->st->failAt = 1;
+                    c->st->triggered = false;
+                    c->st->active = true;
+                    // Drain any remaining free blocks in the target small-page sizeclass so the next luaM_trynew_ hits frealloc.
+                    while (void* blk = luaM_trynew_(c->L, c->drainSize, 0))
+                        c->held.push_back(blk);
+                    c->st->allocCalls = 0;
+                    c->st->failAt = 1;
+                    c->st->triggered = false;
+                    c->st->active = true;
+                    return 0;
+                },
+                "armContainerOom",
+                1
+            );
+        };
+
+        auto checkContainerOom = [&](const char* chunkName,
+                                     const char* src,
+                                     int optLevel,
+                                     LuauOpcode requiredOp,
+                                     int expectedLine,
+                                     size_t drainSize,
+                                     auto&& setupAndWarm,
+                                     auto&& pushCallArgs)
+        {
+            std::string bc = compileNanTagScript(src, optLevel, /*vectorConstFolder=*/false);
+            OomAllocState st;
+            {
+                LuauStatePtr state = makeTestState(true, oomAlloc, &st);
+                lua_State* L = state.get();
+                REQUIRE(L != nullptr);
+
+                loadNanTagBytecode(L, chunkName, bc, /*enableCodegen=*/false);
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // L[1] = fn
+                REQUIRE(hasOpcode(hasOpcode, clvalue(L->top - 1)->l.p, requiredOp));
+
+                setupAndWarm(L);
+
+                InterpSavedPcCtx errCtx{&st, -1, false};
+                makeErrHandler(L, errCtx); // errfunc
+                int errIdx = lua_gettop(L);
+                lua_pushvalue(L, 1); // fn copy
+                ContainerArmState cas{&st, L, drainSize, {}};
+                int nargs = pushCallArgs(L, pushContainerArmClosure, cas);
+                REQUIRE((L->stacklanes != nullptr));
+
+                int status = lua_pcall(L, nargs, 0, errIdx);
+                st.active = false;
+                for (void* blk : cas.held)
+                    luaM_free_(L, blk, drainSize, 0);
+                cas.held.clear();
+
+                CHECK_EQ(status, LUA_ERRMEM);
+                CHECK(st.triggered);
+                CHECK(!errCtx.wasNative);
+                CHECK_EQ(errCtx.line, expectedLine);
+                lua_settop(L, 0);
+                luaC_validate(L);
+            }
+            CHECK_EQ(st.liveBytes, 0u);
+        };
+
+        // 5a. Fresh coroutine OOM on LOP_LOADK
+        checkStackLanesOom(
+            "=InterpSavedPcLoadK",
+            "return function(arm)\n"
+            "    arm()\n"
+            "    local x = 1\n"
+            "    return vector.create(1, 2, 3), x\n"
+            "end\n",
+            2,
+            true,
+            LOP_LOADK,
+            4,
+            [](lua_State*) {},
+            [](lua_State*) {},
+            [](lua_State*, lua_State* co, auto& pushArm, OomAllocState& st)
+            {
+                pushArm(co, st);
+                return 1;
+            }
+        );
+
+        // 5b. Fresh coroutine OOM on LOP_GETGLOBAL (warmed cache, safeenv disabled via optLevel=0)
+        checkStackLanesOom(
+            "=InterpSavedPcGetGlobal",
+            "return function(arm)\n"
+            "    if arm then\n"
+            "        arm()\n"
+            "    end\n"
+            "    local v = testGlobalVec\n"
+            "    return v\n"
+            "end\n",
+            0,
+            false,
+            LOP_GETGLOBAL,
+            5,
+            [](lua_State* L)
+            {
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                lua_setglobal(L, "testGlobalVec");
+            },
+            [](lua_State* L)
+            {
+                lua_pushvalue(L, -1);
+                lua_pushnil(L);
+                REQUIRE(lua_pcall(L, 1, 1, 0) == 0);
+                lua_pop(L, 1);
+            },
+            [](lua_State*, lua_State* co, auto& pushArm, OomAllocState& st)
+            {
+                pushArm(co, st);
+                return 1;
+            }
+        );
+
+        // 5c. Fresh coroutine OOM on LOP_GETTABLEKS (warmed slot cache)
+        checkStackLanesOom(
+            "=InterpSavedPcGetTableKS",
+            "return function(tbl, arm)\n"
+            "    if arm then\n"
+            "        arm()\n"
+            "    end\n"
+            "    local v = tbl.pos\n"
+            "    return v\n"
+            "end\n",
+            2,
+            false,
+            LOP_GETTABLEKS,
+            5,
+            [](lua_State* L)
+            {
+                lua_createtable(L, 0, 1);
+                lua_pushvector3(L, 4.0, 5.0, 6.0);
+                lua_setfield(L, -2, "pos");
+                lua_setglobal(L, "cachedObj");
+            },
+            [](lua_State* L)
+            {
+                lua_pushvalue(L, -1);
+                lua_getglobal(L, "cachedObj");
+                lua_pushnil(L);
+                REQUIRE(lua_pcall(L, 2, 1, 0) == 0);
+                lua_pop(L, 1);
+            },
+            [](lua_State* L, lua_State* co, auto& pushArm, OomAllocState& st)
+            {
+                lua_getglobal(L, "cachedObj");
+                lua_xmove(L, co, 1);
+                pushArm(co, st);
+                return 2;
+            }
+        );
+
+        // 5d. Fresh coroutine OOM on LOP_GETUPVAL (closed upvalue holding double vector)
+        checkStackLanesOom(
+            "=InterpSavedPcGetUpval",
+            "return function(initVec)\n"
+            "    local uv = initVec\n"
+            "    return function(arm)\n"
+            "        arm()\n"
+            "        local x = 1\n"
+            "        local v = uv\n"
+            "        return v\n"
+            "    end\n"
+            "end\n",
+            2,
+            false,
+            LOP_GETUPVAL,
+            6,
+            [](lua_State*) {},
+            [](lua_State* L)
+            {
+                lua_pushvector3(L, 7.0, 8.0, 9.0);
+                REQUIRE(lua_pcall(L, 1, 1, 0) == 0); // replaces factory on L stack with inner closure
+            },
+            [](lua_State*, lua_State* co, auto& pushArm, OomAllocState& st)
+            {
+                pushArm(co, st);
+                return 1;
+            }
+        );
+
+        // 5e. Fresh coroutine OOM on LOP_FORGLOOP hash table iteration with double-vector key
+        checkStackLanesOom(
+            "=InterpSavedPcForGLoopVecKey",
+            "return function(tbl, arm)\n"
+            "    arm()\n"
+            "    local s = 0\n"
+            "    s += 1\n"
+            "    for k, v in tbl do\n"
+            "        s += v\n"
+            "    end\n"
+            "    return s\n"
+            "end\n",
+            2,
+            false,
+            LOP_FORGLOOP,
+            5,
+            [](lua_State* L)
+            {
+                lua_createtable(L, 0, 1);
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                lua_pushinteger(L, 42);
+                lua_settable(L, -3);
+                lua_setglobal(L, "vecKeyTbl");
+            },
+            [](lua_State*) {},
+            [](lua_State* L, lua_State* co, auto& pushArm, OomAllocState& st)
+            {
+                lua_getglobal(L, "vecKeyTbl");
+                lua_xmove(L, co, 1);
+                pushArm(co, st);
+                return 2;
+            }
+        );
+
+        // 5f. Active thread OOM on LOP_SETGLOBAL (warmed non-vector hash slot)
+        checkContainerOom(
+            "=InterpSavedPcSetGlobal",
+            "return function(v, arm)\n"
+            "    if arm then\n"
+            "        arm()\n"
+            "    end\n"
+            "    gSlot = v\n"
+            "end\n",
+            0,
+            LOP_SETGLOBAL,
+            5,
+            sizeof(TableLanes),
+            [](lua_State* L)
+            {
+                lua_pushinteger(L, 0);
+                lua_setglobal(L, "gSlot");
+                lua_pushvalue(L, 1);
+                lua_pushinteger(L, 1);
+                lua_pushnil(L);
+                REQUIRE(lua_pcall(L, 2, 0, 0) == 0);
+            },
+            [](lua_State* L, auto& pushArm, ContainerArmState& cas)
+            {
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                pushArm(L, cas);
+                return 2;
+            }
+        );
+
+        // 5g. Active thread OOM on LOP_SETTABLE (existing array slot holding non-vector)
+        checkContainerOom(
+            "=InterpSavedPcSetTable",
+            "return function(tbl, idx, v, arm)\n"
+            "    arm()\n"
+            "    local x = idx\n"
+            "    tbl[x] = v\n"
+            "end\n",
+            2,
+            LOP_SETTABLE,
+            4,
+            sizeof(TableLanes),
+            [](lua_State* L)
+            {
+                lua_createtable(L, 1, 0);
+                lua_pushinteger(L, 0);
+                lua_rawseti(L, -2, 1);
+                lua_setglobal(L, "arrTbl");
+            },
+            [](lua_State* L, auto& pushArm, ContainerArmState& cas)
+            {
+                lua_getglobal(L, "arrTbl");
+                lua_pushinteger(L, 1);
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                pushArm(L, cas);
+                return 4;
+            }
+        );
+
+        // 5h. Active thread OOM on LOP_SETTABLEKS (warmed non-vector hash slot)
+        checkContainerOom(
+            "=InterpSavedPcSetTableKS",
+            "return function(tbl, v, arm)\n"
+            "    if arm then\n"
+            "        arm()\n"
+            "    end\n"
+            "    tbl.pos = v\n"
+            "end\n",
+            2,
+            LOP_SETTABLEKS,
+            5,
+            sizeof(TableLanes),
+            [](lua_State* L)
+            {
+                lua_createtable(L, 0, 1);
+                lua_pushinteger(L, 0);
+                lua_setfield(L, -2, "pos");
+                lua_setglobal(L, "objTbl");
+                lua_pushvalue(L, 1);
+                lua_getglobal(L, "objTbl");
+                lua_pushinteger(L, 0);
+                lua_pushnil(L);
+                REQUIRE(lua_pcall(L, 3, 0, 0) == 0);
+            },
+            [](lua_State* L, auto& pushArm, ContainerArmState& cas)
+            {
+                lua_getglobal(L, "objTbl");
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                pushArm(L, cas);
+                return 3;
+            }
+        );
+
+        // 5i. Active thread OOM on LOP_SETTABLEN (existing array slot holding non-vector)
+        checkContainerOom(
+            "=InterpSavedPcSetTableN",
+            "return function(tbl, v, arm)\n"
+            "    arm()\n"
+            "    local x = 1\n"
+            "    tbl[1] = v\n"
+            "end\n",
+            2,
+            LOP_SETTABLEN,
+            4,
+            sizeof(TableLanes),
+            [](lua_State* L)
+            {
+                lua_createtable(L, 1, 0);
+                lua_pushinteger(L, 0);
+                lua_rawseti(L, -2, 1);
+                lua_setglobal(L, "arrTblN");
+            },
+            [](lua_State* L, auto& pushArm, ContainerArmState& cas)
+            {
+                lua_getglobal(L, "arrTblN");
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                pushArm(L, cas);
+                return 3;
+            }
+        );
+
+        // 5j. Active thread OOM on LOP_SETUPVAL (closed non-vector upvalue)
+        checkContainerOom(
+            "=InterpSavedPcSetUpval",
+            "return function()\n"
+            "    local uv: any = 0\n"
+            "    return function(v, arm)\n"
+            "        arm()\n"
+            "        local x = 1\n"
+            "        uv = v\n"
+            "    end\n"
+            "end\n",
+            2,
+            LOP_SETUPVAL,
+            6,
+            sizeof(DoubleVectorLanes),
+            [](lua_State* L)
+            {
+                REQUIRE(lua_pcall(L, 0, 1, 0) == 0); // L[1] = inner closure with closed uv
+            },
+            [](lua_State* L, auto& pushArm, ContainerArmState& cas)
+            {
+                lua_pushvector3(L, 1.0, 2.0, 3.0);
+                pushArm(L, cas);
+                return 2;
+            }
+        );
+    }
+
+    // 6. lua_replace(L, LUA_REGISTRYINDEX) accepts a table and ignores double vectors in Release
+    {
+        LuauStatePtr state = makeTestState(/*openLibs=*/false);
+        lua_State* L = state.get();
+        REQUIRE(L != nullptr);
+
+        lua_newtable(L);
+        lua_pushinteger(L, 42);
+        lua_setfield(L, -2, "ok");
+        lua_replace(L, LUA_REGISTRYINDEX);
+        CHECK_EQ(lua_gettop(L), 0);
+        lua_getfield(L, LUA_REGISTRYINDEX, "ok");
+        CHECK_EQ(lua_tointeger(L, -1), 42);
+        lua_pop(L, 1);
+        luaC_validate(L);
+
+#ifndef LUAU_ASSERTENABLED
+        lua_pushvector3(L, 1.0, 2.0, 3.0);
+        lua_replace(L, LUA_REGISTRYINDEX);
+        CHECK_EQ(lua_gettop(L), 0);
+        CHECK(ttistable(registry(L)));
+        lua_getfield(L, LUA_REGISTRYINDEX, "ok");
+        CHECK_EQ(lua_tointeger(L, -1), 42);
+        lua_pop(L, 1);
+        luaC_validate(L);
+#endif
+    }
 }
 #endif
 
@@ -4312,6 +7330,329 @@ TEST_CASE("NaNTagDeadFatHandleDecodesToDeadKey")
         CHECK(tag.bits < LUA_NANTAG_COLLECTABLE_MIN);
     }
 }
+
+#if LUA_VECTOR_DOUBLE == 1
+TEST_CASE("OwnerLocalDoublesLatchBypassViaVectorZeroMru")
+{
+    // Non-sandboxed fresh VM: luaopen_vector populates vector.zero/vector.one while hasdoublevectors == 0.
+    // A native write `vector[1] = vector.zero` must NOT hit a pre-populated MRU table slot without setting
+    // hasdoublevectors = 1, and subsequent interpreter reads via GETTABLEN/GETTABLE/FORGLOOP must latch safely.
+    std::unique_ptr<lua_State, void (*)(lua_State*)> globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+    luaL_openlibs(L);
+
+    CHECK(L->global->hasdoublevectors == 0);
+    CHECK(L->global->lastlanetable[0] == nullptr);
+    CHECK(L->global->lastlanetable[1] == nullptr);
+
+    // Unfreeze `vector` to exercise direct native writes into the same table populated by luaopen_vector.
+    lua_getglobal(L, "vector");
+    lua_setreadonly(L, -1, 0);
+    lua_pop(L, 1);
+
+    const bool codegen = Luau::CodeGen::isSupported();
+    if (codegen)
+        Luau::CodeGen::create(L);
+
+    const char* nativeWriteSrc = R"(
+vector[1] = 0
+local function copyIntoVectorArr(t)
+    t[1] = t.zero
+end
+copyIntoVectorArr(vector)
+return 1
+)";
+    runNanTagScript(L, "=LatchNativeWrite", nativeWriteSrc, codegen, 2, true, false, false);
+    CHECK(L->global->hasdoublevectors == 1);
+
+    const char* interpReadSrc = R"(
+local a = vector[1]
+local idx = 1
+local b = vector[idx]
+local c = nil
+for i, v in ipairs(vector) do
+    if i == 1 then
+        c = v
+    end
+end
+assert(a == vector.zero and b == vector.zero and c == vector.zero)
+return 1
+)";
+    runNanTagScript(L, "=LatchInterpRead", interpReadSrc, false, 2, true, false, false);
+}
+
+TEST_CASE("OwnerLocalDoublesHardening")
+{
+    auto runReturn = [](lua_State* L, const char* name, const char* src, int nresults = 1)
+    {
+        Luau::CompileOptions opts;
+        opts.optimizationLevel = 2;
+        opts.vectorPrecision = LUA_VECTOR_DOUBLE;
+        std::string bc = Luau::compile(src, opts);
+        REQUIRE(luau_load(L, name, bc.data(), bc.size(), 0) == 0);
+        if (codegen && Luau::CodeGen::isSupported())
+        {
+            if (L->global->ecb.context == nullptr)
+                Luau::CodeGen::create(L);
+            Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+            Luau::CodeGen::CompilationResult cr = Luau::CodeGen::compile(L, -1, nativeOptions);
+            CHECK(cr.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+            CHECK(!cr.hasErrors());
+        }
+        int status = lua_pcall(L, 0, nresults, 0);
+        std::string err = status != 0 && lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+        REQUIRE_MESSAGE(status == 0, err);
+    };
+
+    // 1. O(1) cross-coroutine open-upvalue double-vector writes via stack-prefix owner + UpVal::stackidx
+    //    across stack reallocations (non-stacklanes and stacklanes-active), plus closed-upval lane reuse & GC cleanup.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* src = R"(
+local setter, getter
+local function growStack(n)
+    if n <= 0 then
+        coroutine.yield()
+        return 0
+    end
+    local a, b, c, d = n, n + 1, n + 2, n + 3
+    return growStack(n - 1) + a - b + c - d
+end
+
+local coA = coroutine.create(function()
+    local x = nil
+    setter = function(v) x = v end
+    getter = function() return x end
+    -- Grow coA's stack before stacklanes exists, yield, receive vector writes from coB, then grow again with stacklanes active.
+    growStack(48)
+    assert(x == vector.create(7, 8, 9))
+    growStack(96)
+    assert(x == vector.create(11, 12, 13))
+    return x
+end)
+assert(coroutine.resume(coA))
+
+local coB = coroutine.create(function()
+    setter(vector.create(1, 2, 3))
+    assert(getter() == vector.create(1, 2, 3))
+    setter(vector.create(4, 5, 6))
+    assert(getter() == vector.create(4, 5, 6))
+    setter(nil)
+    assert(getter() == nil)
+    setter(vector.create(7, 8, 9))
+    assert(getter() == vector.create(7, 8, 9))
+end)
+assert(coroutine.resume(coB))
+
+assert(coroutine.resume(coA))
+setter(vector.create(11, 12, 13))
+assert(getter() == vector.create(11, 12, 13))
+
+local ok, res = coroutine.resume(coA)
+assert(ok and res == vector.create(11, 12, 13))
+assert(getter() == vector.create(11, 12, 13))
+
+-- Closed upvalue: vector -> scalar -> vector reuses owned lane block and releases cleanly on GC
+setter(42)
+assert(getter() == 42)
+setter(vector.create(14, 15, 16))
+assert(getter() == vector.create(14, 15, 16))
+setter("done")
+assert(getter() == "done")
+
+-- Abandoned coroutine with live open upvalue collected by GC
+do
+    local coDead = coroutine.create(function()
+        local y = vector.create(10, 20, 30)
+        local f = function() return y end
+        coroutine.yield(f)
+    end)
+    local ok2, f = coroutine.resume(coDead)
+    assert(ok2 and f() == vector.create(10, 20, 30))
+end
+return 1
+)";
+        runNanTagScript(L, "=CrossCoroutineOpenUpval", src, codegen, 2, true, false, false);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+        luaC_validate(L);
+    }
+
+    // 2. table.clear immediately releases TableLanes; weak-table GC sweeps/releases TableLanes.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* src = R"(
+local t = {}
+for i = 1, 200 do
+    t["k" .. i] = vector.create(i, i + 1, i + 2)
+end
+return t
+)";
+        runReturn(L, "=TableClearRelease", src);
+        REQUIRE(lua_istable(L, -1));
+        LuaTable* t = hvalue(L->top - 1);
+        REQUIRE((t->marked & MARK_VEC_TABLE_LANES) != 0);
+        REQUIRE(luaV_tablelanebytes(L->global, t) > 0);
+
+        lua_cleartable(L, -1);
+        CHECK_EQ((t->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK_EQ(luaV_tablelanebytes(L->global, t), 0u);
+        lua_pop(L, 1);
+
+        // Also exercise table.clear fastcall path in Luau
+        const char* fastClearSrc = R"(
+local t = {}
+for i = 1, 200 do
+    t["k" .. i] = vector.create(i, i + 1, i + 2)
+end
+table.clear(t)
+return t
+)";
+        runReturn(L, "=TableClearFastcall", fastClearSrc);
+        LuaTable* t2 = hvalue(L->top - 1);
+        CHECK_EQ((t2->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK_EQ(luaV_tablelanebytes(L->global, t2), 0u);
+        lua_pop(L, 1);
+
+        // Weak-key table with double-vector values: full and partial collection reclaim TableLanes.
+        const char* weakSrc = R"(
+local wt = setmetatable({}, { __mode = "k" })
+local keep = {}
+local k1, k2 = {}, {}
+wt[k1] = vector.create(11, 22, 33)
+wt[k2] = vector.create(44, 55, 66)
+keep[1], keep[2] = k1, k2
+for i = 1, 200 do
+    wt[{}] = vector.create(i, i * 2, i * 3)
+end
+return wt, keep
+)";
+        runReturn(L, "=WeakTableLanes", weakSrc, 2);
+        LuaTable* wt = hvalue(L->top - 2);
+        size_t beforeBytes = luaV_tablelanebytes(L->global, wt);
+        REQUIRE(beforeBytes > 4096);
+
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        size_t afterPartial = luaV_tablelanebytes(L->global, wt);
+        CHECK(afterPartial < beforeBytes);
+        CHECK(afterPartial > 0);
+
+        // Drop kept keys and collect -> TableLanes freed down to 0 bytes.
+        lua_pop(L, 1); // pop keep
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        CHECK_EQ((wt->marked & MARK_VEC_TABLE_LANES), 0u);
+        CHECK_EQ(luaV_tablelanebytes(L->global, wt), 0u);
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 3. Clamped TableLanes sweep threshold on large scalar table + >64-chunk heapsort sweep.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* toggleSrc = R"(
+local t = {}
+for i = 1, 9000 do
+    t["s" .. i] = i
+end
+for i = 1, 6000 do
+    t.v = nil
+    t.v = vector.create(i, i + 1, i + 2)
+end
+assert(t.v == vector.create(6000, 6001, 6002))
+return t
+)";
+        runReturn(L, "=ScalarTableVecToggle", toggleSrc);
+        LuaTable* t = hvalue(L->top - 1);
+        size_t bytes = luaV_tablelanebytes(L->global, t);
+        // Clamped threshold caps dead slots well below 4096 * 32 (~131 KB) instead of 2 * sizenode * 32 (~1 MB).
+        CHECK(bytes <= 4096u * sizeof(DoubleVectorLanes) + 8192u);
+        lua_pop(L, 1);
+
+        // >64 chunks (>4096 slots) to exercise heapspans + O(n log n) heapsort sweep.
+        const char* heapSortSrc = R"(
+local t = {}
+for i = 1, 5000 do
+    t["k" .. i] = vector.create(i, i * 2, i * 3)
+end
+for i = 1, 4500 do
+    t["k" .. i] = nil
+end
+for i = 5001, 7000 do
+    t["k" .. i] = vector.create(i, i * 2, i * 3)
+end
+for i = 4501, 7000 do
+    local v = t["k" .. i]
+    assert(v == vector.create(i, i * 2, i * 3))
+end
+return t
+)";
+        runReturn(L, "=HeapsortSweepChunks", heapSortSrc);
+        LuaTable* big = hvalue(L->top - 1);
+        CHECK(luaV_tablelanebytes(L->global, big) < 4000u * sizeof(DoubleVectorLanes));
+        lua_pop(L, 1);
+        luaC_validate(L);
+    }
+
+    // 4. ObjLaneMap shrinks after burst allocation + GC collection.
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* burstSrc = R"(
+local holder = {}
+for i = 1, 200 do
+    holder[i] = { v = vector.create(i, i + 1, i + 2) }
+end
+return holder
+)";
+        runReturn(L, "=ObjLaneMapBurst", burstSrc);
+        CHECK(L->global->objlanes.capacity >= 256u);
+        lua_pop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        CHECK(L->global->objlanes.capacity <= 16u);
+        luaC_validate(L);
+    }
+
+    // 5. UpValLaneReserve trims when GC collects dead open upvalues (luaF_freeupval).
+    {
+        LuauStatePtr state = makeTestState();
+        lua_State* L = state.get();
+
+        const char* uvSrc = R"(
+local dead = {}
+for i = 1, 100 do
+    local co = coroutine.create(function()
+        local a = vector.create(i, 0, 0)
+        local b = i + 1
+        local f = function()
+            a = vector.create(i + 1, 0, 0)
+            b += 1
+            return a, b
+        end
+        coroutine.yield(f)
+    end)
+    local ok, f = coroutine.resume(co)
+    assert(ok)
+    dead[i] = { co, f }
+end
+return dead
+)";
+        runReturn(L, "=UpValReserveGcTrim", uvSrc);
+        CHECK(L->global->upvallanereserve.reserved >= 100u);
+        lua_pop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        CHECK_EQ(L->global->upvallanereserve.reserved, 0u);
+        CHECK(L->global->upvallanereserve.freecount <= UPVAL_LANE_KEEP_FREE);
+        luaC_validate(L);
+    }
+}
+#endif
 
 #if LUA_VECTOR_DOUBLE == 0 && LUA_VECTOR_SIZE == 3
 TEST_CASE("NaNTagFloat3Lane3ZeroInvariant")
