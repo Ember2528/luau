@@ -31,12 +31,24 @@ inline constexpr int32_t encodeTagImm(uint8_t tag)
 #endif
 
 #if LUA_NANTAG_INLINE_VEC
-// Shared constant-w inline float vector predicate used by IrUtils, OptimizeConstProp, and IrVerify.
-inline bool isSafeInlineVectorW(float w)
+inline uint32_t inlineVectorBits(float w)
 {
     uint32_t bits;
+    static_assert(sizeof(bits) == sizeof(w), "Expected float32");
     memcpy(&bits, &w, sizeof(bits));
-    return bits < LUA_NANTAG_BASE;
+    return bits;
+}
+
+// Sign changes and quieting cannot turn a clean lane into a reserved tag.
+inline bool isCleanInlineLane(float lane)
+{
+    constexpr uint32_t mask = LUA_NANTAG_BASE & 0x7fbfffffu;
+    return (inlineVectorBits(lane) & mask) != mask;
+}
+
+inline bool isSafeInlineVectorW(float w)
+{
+    return inlineVectorBits(w) < LUA_NANTAG_BASE;
 }
 #endif
 

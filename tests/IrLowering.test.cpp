@@ -9490,6 +9490,7 @@ TEST_CASE_FIXTURE(LoweringFixture, "NaNTagBuildVecFusionAndTagVector")
     CHECK(countVectorOperations(asm3, "BUILD_VEC", ", 0") > 0);
     CHECK(countVectorOperations(asm3, "STORE_TVALUE", "") == 3);
     CHECK(countVectorOperations(asm3, "STORE_TAG", "tvector") == 0);
+    CHECK(countVectorOperations(asm3, "TAG_VECTOR", "") == 0);
 
     std::string asm2 = getCodegenAssembly("local function make2(a: number, b: number) return vector.create(a, b) end\n");
     CHECK(countVectorOperations(asm2, "BUILD_VEC", ", 0, 0") > 0);
@@ -9497,6 +9498,63 @@ TEST_CASE_FIXTURE(LoweringFixture, "NaNTagBuildVecFusionAndTagVector")
     CHECK(countVectorOperations(asm2, "TAG_VECTOR", "") == 0);
 
 #if LUA_VECTOR_SIZE == 4
+    std::string asm4 = getCodegenAssembly(
+        "local v = vector.create(1, 2, 3, 4)\n"
+        "local function run(n: number) local x = v; for i = 1, n do x = vector.create(x.y, x.z, x.w, x.x) + v end return x.x + x.w end\n"
+    );
+    CHECK(asm4.find("BUILD_VEC") != std::string::npos);
+    CHECK(countVectorOperations(asm4, "STORE_TVALUE", "") == 3);
+    // All four lanes exclude tag-related payloads throughout the loop, eliding TAG_VECTOR and CHECK_TAG
+    CHECK(countVectorOperations(asm4, "TAG_VECTOR", "") == 0);
+    CHECK(countVectorOperations(asm4, "CHECK_TAG", "tvector") == 0);
+
+    // Loop-carried SIMD recurrence (W = 0 and W != 0) elides both TAG_VECTOR and loop-header CHECK_TAG
+    std::string asmRec3 = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3); local d = vector.create(0.125, 0.25, 0.5); "
+        "for _ = 1, n do v = (v + d) * 0.99999 end return v.x + v.y + v.z end\n"
+    );
+    CHECK(asmRec3.find("TAG_VECTOR") == std::string::npos);
+    CHECK(countVectorOperations(asmRec3, "CHECK_TAG", "tvector") == 0);
+
+    std::string asmRec4 = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3, 4); local d = vector.create(0.125, 0.25, 0.5, 0.75); "
+        "for _ = 1, n do v = (v + d) * 0.99999 end return v.x + v.y + v.z + v.w end\n"
+    );
+    CHECK(asmRec4.find("TAG_VECTOR") == std::string::npos);
+    CHECK(countVectorOperations(asmRec4, "CHECK_TAG", "tvector") == 0);
+
+    // Invalid FP operations with clean inputs can generate default NaNs, which never need a clamp.
+    std::string asmSubSelf = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3, 4); "
+        "for _ = 1, n do v = (v * 2) - (v * 0.5) end return v.w end\n"
+    );
+    CHECK(asmSubSelf.find("TAG_VECTOR") == std::string::npos);
+
+    std::string asmMulZero = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3, 4); local d = vector.create(1, 2, 3, 4); "
+        "for _ = 1, n do v = (v + d) * 0 end return v.w end\n"
+    );
+    CHECK(asmMulZero.find("TAG_VECTOR") == std::string::npos);
+
+    std::string asmMulSubnormal = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3, 4); local d = vector.create(1, 2, 3, 4); "
+        "for _ = 1, n do v = (v + d) * 1e-40 end return v.w end\n"
+    );
+    CHECK(asmMulSubnormal.find("TAG_VECTOR") == std::string::npos);
+
+    // Arbitrary vectors can carry NaNs that quiet or change sign into a reserved payload.
+    std::string asmCaptured = getCodegenAssembly(
+        "local function run(n: number) local v = vector.create(1, 2, 3, 4); local d = vector.create(1, 2, 3, 4); "
+        "local function mutate(x) v = x end; for _ = 1, n do v = (v + d) * 0.5 end return v.w, mutate end\n"
+    );
+    CHECK(asmCaptured.find("TAG_VECTOR") != std::string::npos);
+
+    std::string asmBranchParam = getCodegenAssembly(
+        "local function run(n: number, p: vector) local v = vector.create(1, 2, 3, 4); local d = vector.create(1, 2, 3, 4); "
+        "for i = 1, n do if i == 2 then v = p end v = (v + d) * 0.5 end return v.w end\n"
+    );
+    CHECK(asmBranchParam.find("TAG_VECTOR") != std::string::npos);
+
     std::string asmCreate4 = getCodegenAssembly("local function run(w: number) return vector.create(1, 2, 3, w) end\n");
     CHECK(asmCreate4.find("BUILD_VEC") != std::string::npos);
     CHECK(asmCreate4.find("TAG_VECTOR") != std::string::npos);
