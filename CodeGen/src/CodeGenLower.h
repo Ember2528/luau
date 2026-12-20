@@ -22,6 +22,7 @@
 #include "lstate.h"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 LUAU_FASTFLAG(DebugCodegenOptSize)
@@ -33,6 +34,54 @@ namespace Luau
 {
 namespace CodeGen
 {
+
+template<typename Fn>
+struct VmRegDefVisitor
+{
+    int regCount;
+    Fn onDef;
+
+    void killReg(int r)
+    {
+        if (unsigned(r) < unsigned(regCount))
+            onDef(r);
+    }
+
+    void def(IrOp op, int offset = 0)
+    {
+        killReg(vmRegOp(op) + offset);
+    }
+    void use(IrOp, int = 0) {}
+    void maybeDef(IrOp op)
+    {
+        if (op.kind == IrOpKind::VmReg)
+            killReg(vmRegOp(op));
+    }
+    void maybeUse(IrOp) {}
+    void defVarargs(uint8_t start)
+    {
+        for (int r = int(start); r < regCount; ++r)
+            onDef(r);
+    }
+    void useVarargs(uint8_t) {}
+    void defRange(int start, int count)
+    {
+        int end = count < 0 ? regCount : std::min(start + count, regCount);
+        for (int r = std::max(0, start); r < end; ++r)
+            onDef(r);
+    }
+    void useRange(int, int) {}
+    void capture(int reg)
+    {
+        killReg(reg);
+    }
+};
+
+template<typename Fn>
+VmRegDefVisitor<Fn> makeVmRegDefVisitor(int regCount, Fn&& onDef)
+{
+    return VmRegDefVisitor<Fn>{regCount, std::forward<Fn>(onDef)};
+}
 
 inline void gatherFunctionsHelper(
     std::vector<Proto*>& results,
@@ -83,6 +132,37 @@ inline unsigned getInstructionCount(const std::vector<IrInst>& instructions, IrC
     ));
 }
 
+#if LUA_NANTAG
+template<typename Visitor>
+inline void invalidateCallClobberedVmRegs(Visitor& visitor, const IrInst& inst)
+{
+    switch (inst.cmd)
+    {
+    case IrCmd::CALL:
+    case IrCmd::INVOKE_FASTPCALL:
+        if (HAS_OP_A(inst) && inst.ops[0].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[0]), -1);
+        break;
+    case IrCmd::INVOKE_NAMECALL:
+    case IrCmd::FASTCALL:
+    case IrCmd::INVOKE_FASTCALL:
+        if (HAS_OP_B(inst) && inst.ops[1].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[1]), -1);
+        break;
+    case IrCmd::FORGLOOP:
+    case IrCmd::FORGLOOP_FALLBACK:
+        if (HAS_OP_A(inst) && inst.ops[0].kind == IrOpKind::VmReg)
+            visitor.defRange(vmRegOp(inst.ops[0]) + 2, -1);
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
+#if LUA_NANTAG_INLINE_VEC
+void optimizeInlineVectorTags(IrFunction& function);
+#endif
 #if LUA_NANTAG
 bool verifyTValueSafety(IrFunction& function, const std::vector<uint32_t>& sortedBlocks);
 #endif
@@ -442,6 +522,10 @@ inline bool lowerFunction(
             stats->blockLinearizationStats.constPropInstructionCount += constPropInstructionCount;
         }
     }
+
+#if LUA_NANTAG_INLINE_VEC
+    optimizeInlineVectorTags(ir.function);
+#endif
 
     markDeadStoresInBlockChains(ir);
 

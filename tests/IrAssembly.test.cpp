@@ -3,6 +3,7 @@
 #include "Luau/IrAnalysis.h"
 #include "Luau/IrBuilder.h"
 #include "Luau/IrDump.h"
+#include "Luau/IrUtils.h"
 #include "luaconf.h"
 
 #include "doctest.h"
@@ -1409,6 +1410,20 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
             b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
         }
     );
+    // A related positive NaN is not clean. Flipping its sign would produce a reserved tag.
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            uint32_t bits = 0x7fffff80u;
+            float w;
+            memcpy(&w, &bits, sizeof(w));
+            IrOp zero = b.constDouble(0);
+            IrOp vector = b.inst(IrCmd::BUILD_VEC, zero, zero, zero, b.constDouble(w));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(0), b.inst(IrCmd::UNM_VEC, vector));
+            b.inst(IrCmd::RETURN, b.vmReg(0), b.constInt(1));
+        }
+    );
     // Untagged colliding quiet-NaN float payload via BUILD_VEC and STORE_VECTOR
     float badFloat = 0.0f;
     uint32_t badBits = 0xffffffc5u;
@@ -1446,6 +1461,23 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
             b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
         }
     );
+    // tryGetOperandTag must match local safety: never over-claim dynamic-w / colliding BUILD_VEC or 4-lane BUFFER_READVECTOR.
+    {
+        IrBuilder b(hooks, {});
+        b.beginBlock(b.block(IrBlockKind::Internal));
+        IrOp buf = b.inst(IrCmd::LOAD_POINTER, b.vmReg(0));
+        IrOp dynW = b.inst(IrCmd::LOAD_DOUBLE, b.vmReg(1));
+        IrOp read3 = b.inst(IrCmd::BUFFER_READVECTOR, buf, b.constInt(0), b.constTag(tbuffer), b.constInt(3));
+        IrOp read4 = b.inst(IrCmd::BUFFER_READVECTOR, buf, b.constInt(0), b.constTag(tbuffer), b.constInt(4));
+        IrOp safeVec = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(4.0));
+        IrOp badConstVec = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(double(badFloat)));
+        IrOp dynVec = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), dynW);
+        CHECK(tryGetOperandTag(b.function, read3) == tvector);
+        CHECK(!tryGetOperandTag(b.function, read4).has_value());
+        CHECK(tryGetOperandTag(b.function, safeVec) == tvector);
+        CHECK(!tryGetOperandTag(b.function, badConstVec).has_value());
+        CHECK(!tryGetOperandTag(b.function, dynVec).has_value());
+    }
     // Inline vector tag cannot be written independently via STORE_SPLIT_TVALUE tvector
     expectReject(
         [&](IrBuilder& b)
@@ -1473,6 +1505,63 @@ TEST_CASE_FIXTURE(IrAssemblyFixture, "NaNTagVerifierRejectsUnsafeTValue")
         );
         INFO(asmOut);
         CHECK(asmOut.find("STORE_SPLIT_TVALUE R0, tvector") == std::string::npos);
+    }
+    // Call and iterator clobbers must invalidate safe inline-vector state in caller tail slots
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            b.beginBlock(b.block(IrBlockKind::Internal));
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(1),
+                b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+            );
+            b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+            IrOp rhs = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(2), b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(1)), rhs));
+            b.inst(IrCmd::RETURN, b.vmReg(2), b.constInt(1));
+        }
+    );
+    expectReject(
+        [&](IrBuilder& b)
+        {
+            IrOp entry = b.block(IrBlockKind::Internal);
+            IrOp body = b.block(IrBlockKind::Internal);
+            IrOp exit = b.block(IrBlockKind::Internal);
+            b.beginBlock(entry);
+            b.inst(
+                IrCmd::STORE_TVALUE,
+                b.vmReg(4),
+                b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+            );
+            b.inst(IrCmd::FORGLOOP, b.vmReg(0), b.constInt(1), body, exit);
+            b.beginBlock(body);
+            IrOp rhs = b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0));
+            b.inst(IrCmd::STORE_TVALUE, b.vmReg(5), b.inst(IrCmd::ADD_VEC, b.inst(IrCmd::LOAD_TVALUE, b.vmReg(4)), rhs));
+            b.inst(IrCmd::JUMP, exit);
+            b.beginBlock(exit);
+            b.inst(IrCmd::RETURN, b.vmReg(5), b.constInt(1));
+        }
+    );
+    for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})
+    {
+        std::string asmOut = lowerForTarget(
+            target,
+            [&](IrBuilder& b)
+            {
+                b.beginBlock(b.block(IrBlockKind::Internal));
+                b.inst(
+                    IrCmd::STORE_TVALUE,
+                    b.vmReg(1),
+                    b.inst(IrCmd::BUILD_VEC, b.constDouble(1.0), b.constDouble(2.0), b.constDouble(3.0), b.constDouble(0.0))
+                );
+                b.inst(IrCmd::CALL, b.vmReg(0), b.constInt(2), b.constInt(0));
+                b.loadAndCheckTag(b.vmReg(1), tvector, b.vmExit(0));
+                b.inst(IrCmd::RETURN, b.vmReg(1), b.constInt(1));
+            }
+        );
+        INFO(asmOut);
+        CHECK(asmOut.find("CHECK_TAG") != std::string::npos);
     }
     // Safe producers (ABS_VEC, BUFFER_READVECTOR(3), BUILD_VEC w=0) pass without TAG_VECTOR
     for (AssemblyOptions::Target target : {AssemblyOptions::X64_SystemV, AssemblyOptions::A64})

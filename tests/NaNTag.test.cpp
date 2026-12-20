@@ -603,6 +603,29 @@ end
         CHECK_EQ(tv->tt.bits, 0u);
     }
     lua_pop(L, 4);
+
+    if (Luau::CodeGen::isSupported())
+    {
+        LuauStatePtr cgState = makeTestState();
+        lua_State* cgL = cgState.get();
+        Luau::CodeGen::create(cgL);
+        REQUIRE(luau_load(cgL, "=NaNTagFloat3Lane3SafeCg", bytecode.data(), bytecode.size(), 0) == 0);
+        Luau::CodeGen::CompilationOptions nativeOptions{Luau::CodeGen::CodeGen_ColdFunctions};
+        Luau::CodeGen::CompilationResult compileResult = Luau::CodeGen::compile(cgL, -1, nativeOptions);
+        CHECK(compileResult.result == Luau::CodeGen::CodeGenCompilationResult::Success);
+        REQUIRE(lua_pcall(cgL, 0, 1, 0) == 0);
+        lua_pushvector(cgL, 1.0f, 2.0f, 3.0f);
+        lua_pushvector(cgL, 0.0f, 0.0f, 0.0f);
+        lua_pushvector(cgL, 2.0f, 4.0f, 6.0f);
+        REQUIRE(lua_pcall(cgL, 3, 4, 0) == 0);
+        for (int i = 0; i < 4; ++i)
+        {
+            const TValue* tv = cgL->top - 4 + i;
+            REQUIRE(ttisvector(tv));
+            CHECK(tv->tt.bits < LUA_NANTAG_BASE);
+        }
+        lua_pop(cgL, 4);
+    }
 }
 #endif
 #endif
