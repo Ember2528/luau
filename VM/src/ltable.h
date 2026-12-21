@@ -7,7 +7,9 @@
 #define gnode(t, i) (&(t)->node[i])
 #define gkey(n) (&(n)->key)
 #define gval(n) (&(n)->val)
+#if !LUA_NANTAG
 #define gnext(n) ((n)->key.next)
+#endif
 
 #define gval2slot(t, v) int(cast_to(LuaNode*, static_cast<const TValue*>(v)) - t->node)
 
@@ -20,6 +22,9 @@ LUAI_FUNC const TValue* luaH_getstr(LuaTable* t, TString* key);
 LUAI_FUNC TValue* luaH_setstr(lua_State* L, LuaTable* t, TString* key);
 LUAI_FUNC const TValue* luaH_getp(LuaTable* t, void* key, int tag);
 LUAI_FUNC TValue* luaH_setp(lua_State* L, LuaTable* t, void* key, int tag);
+#if LUA_NANTAG_INLINE_VEC
+LUAI_FUNC const TValue* luaH_getvectorinline(const LuaTable* t, const float* v);
+#endif
 LUAI_FUNC const TValue* luaH_get(LuaTable* t, const TValue* key);
 LUAI_FUNC TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key);
 LUAI_FUNC TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key);
@@ -37,4 +42,15 @@ LUAI_FUNC int luaH_getreadonly(LuaTable* t);
 
 #define luaH_setslot(L, t, slot, key) (invalidateTMcache(t), (slot == luaO_nilobject ? luaH_newkey(L, t, key) : cast_to(TValue*, slot)))
 
+#if LUA_NANTAG
+struct LuaDummyNodeBlock
+{
+    LuaNode node;
+    uint8_t next[8];
+};
+
+extern const LuaDummyNodeBlock luaH_dummynodeblock;
+#define luaH_dummynode (luaH_dummynodeblock.node)
+#else
 extern const LuaNode luaH_dummynode;
+#endif
