@@ -803,20 +803,31 @@ reentry:
                 VM_CASE_STKID rb = VM_REG(LUAU_INSN_B(insn));
                 VM_CASE_STKID rc = VM_REG(LUAU_INSN_C(insn));
 
-                // fast-path: array lookup
-                if (ttistable(rb) && ttisnumber(rc))
+                // fast-path: array lookup (and inline vector hash lookup under NaN-tag)
+                if (ttistable(rb))
                 {
                     LuaTable* h = hvalue(rb);
 
-                    double indexd = nvalue(rc);
-                    int index = int(indexd);
-
-                    // index has to be an exact integer and in-bounds for the array portion
-                    if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && double(index) == indexd))
+                    if (ttisnumber(rc))
                     {
-                        setobj2s(L, ra, &h->array[unsigned(index - 1)]);
+                        double indexd = nvalue(rc);
+                        int index = int(indexd);
+
+                        // index has to be an exact integer and in-bounds for the array portion
+                        if (LUAU_LIKELY(unsigned(index) - 1 < unsigned(h->sizearray) && !h->metatable && double(index) == indexd))
+                        {
+                            setobj2s(L, ra, &h->array[unsigned(index - 1)]);
+                            VM_NEXT();
+                        }
+                    }
+#if LUA_NANTAG_INLINE_VEC
+                    else if (ttisvector(rc) && !h->metatable)
+                    {
+                        const TValue* res = luaH_getvectorinline(h, vvalue(rc));
+                        setobj2s(L, ra, res);
                         VM_NEXT();
                     }
+#endif
 
                     // fall through to slow path
                 }
@@ -971,7 +982,8 @@ reentry:
                     LuaTable* h = hvalue(rb);
                     // note: we can't use nodemask8 here because we need to query the main position of the table, and 8-bit nodemask8 only works
                     // for predictive lookups
-                    LuaNode* n = &h->node[tsvalue(kv)->hash & (sizenode(h) - 1)];
+                    int idx = tsvalue(kv)->hash & (sizenode(h) - 1);
+                    LuaNode* n = &h->node[idx];
 
                     const TValue* mt = 0;
                     const LuaNode* mtn = 0;
@@ -984,9 +996,17 @@ reentry:
                         setobj2s(L, ra, gval(n));
                     }
                     // fast-path: key is absent from the base, table has an __index table, and it has the result in the expected slot
+#if LUA_NANTAG
+                    else if (
+                        luai_getnodenext(h, idx) == 0 && (mt = fasttm(L, hvalue(rb)->metatable, TM_INDEX)) && ttistable(mt) &&
+                        (mtn = &hvalue(mt)->node[LUAU_INSN_C(insn) & hvalue(mt)->nodemask8]) && ttisstring(gkey(mtn)) &&
+                        tsvalue(gkey(mtn)) == tsvalue(kv) && !ttisnil(gval(mtn))
+                    )
+#else
                     else if (gnext(n) == 0 && (mt = fasttm(L, hvalue(rb)->metatable, TM_INDEX)) && ttistable(mt) &&
                              (mtn = &hvalue(mt)->node[LUAU_INSN_C(insn) & hvalue(mt)->nodemask8]) && ttisstring(gkey(mtn)) &&
                              tsvalue(gkey(mtn)) == tsvalue(kv) && !ttisnil(gval(mtn)))
+#endif
                     {
                         // note: order of copies allows rb to alias ra+1 or ra
                         setobj2s(L, ra + 1, rb);

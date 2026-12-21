@@ -68,6 +68,8 @@ typedef union
 #define LUA_NANTAG_COLLECTABLE_MIN LUA_NANTAG_GC_BASE
 #define LUA_NANTAG_DECODE_BITS 4
 #define LUA_NANTAG_DECODE_MASK 0x0fu
+// Non-GC dead-key NaNTag used only inside LuaNode::key for cleared weak/deleted GC keys (never in live TValues).
+#define LUA_NANTAG_DEADKEY (LUA_NANTAG_BASE | uint32_t(LUA_TDEADKEY))
 
 #if LUA_NANTAG_INLINE_VEC
 static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR < LUA_TSTRING, "NaN-tag layout assumes <= 16 base tags and LUA_TVECTOR < LUA_TSTRING");
@@ -78,9 +80,9 @@ static_assert(LUA_T_ALL <= 16 && LUA_TVECTOR >= LUA_TSTRING, "NaN-tag double vec
 constexpr uint32_t luai_encodenantag(int tag)
 {
 #if LUA_NANTAG_INLINE_VEC
-    return tag == LUA_TVECTOR ? 0u : ((tag >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag));
+    return tag == LUA_TVECTOR ? 0u : (((tag >= LUA_TSTRING && tag != LUA_TDEADKEY) ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag));
 #else
-    return (tag >= LUA_TSTRING ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag);
+    return ((tag >= LUA_TSTRING && tag != LUA_TDEADKEY) ? LUA_NANTAG_GC_BASE : LUA_NANTAG_BASE) | uint32_t(tag);
 #endif
 }
 
@@ -234,12 +236,10 @@ inline bool luai_sameexacttag(const TValue* a, const TValue* b)
 #define pvalue(o) check_exp(ttislightuserdata(o), (o)->value.p)
 #define nvalue(o) check_exp(ttisnumber(o), (o)->value.n)
 #if LUA_NANTAG
-struct TKey;
 inline bool luai_iscollectable(const TValue* o)
 {
     return o->tt.bits >= LUA_NANTAG_COLLECTABLE_MIN;
 }
-inline bool luai_iscollectable(const TKey* k);
 template<typename T>
 inline bool luai_iscollectable(const T* o)
 {
@@ -249,7 +249,6 @@ inline bool luai_iscollectable(const T* o)
 #if LUA_NANTAG_INLINE_VEC
 inline float* luai_vectorptr(TValue* o);
 inline const float* luai_vectorptr(const TValue* o);
-inline const float* luai_vectorptr(const TKey* k);
 #define vvalue(o) check_exp(ttisvector(o), luai_vectorptr(o))
 #else
 #define vvalue(o) check_exp(ttisvector(o), condvectordouble((o)->value.gc->vec.v, (o)->value.v))
@@ -735,6 +734,80 @@ typedef struct Closure
 ** Tables
 */
 
+#if LUA_NANTAG
+// Hash nodes store a full 16-byte TValue key directly (zero key sidecar on all vector configs).
+// Trailing adaptive coalesced-chaining next[] offsets sit immediately after t->node[sizenode - 1]:
+//   sizenode <= 256   : uint8_t[sizenode]  (1 B/slot)
+//   sizenode <= 65536 : uint16_t[sizenode] (2 B/slot)
+//   sizenode > 65536  : uint32_t[sizenode] (4 B/slot)
+// Each entry stores the unsigned wrap-around delta (target - cur) & (sizenode - 1), with 0 meaning end-of-chain.
+typedef TValue TKey;
+
+typedef struct LuaNode
+{
+    TValue val;
+    TKey key;
+} LuaNode;
+
+static_assert(sizeof(TKey) == 16 && sizeof(LuaNode) == 32, "NaN-tagged TKey must remain 16 bytes and LuaNode must remain 32 bytes");
+
+inline bool luai_isdeadkey(const TKey* k)
+{
+    return k->tt.bits == LUA_NANTAG_DEADKEY;
+}
+
+inline size_t luai_nodenextstride(size_t count)
+{
+    if (count <= 256)
+        return 1;
+    if (count <= 65536)
+        return 2;
+    return 4;
+}
+
+inline size_t luai_nodenextbytes(size_t count)
+{
+    return count * luai_nodenextstride(count);
+}
+
+inline void* luai_nodenextptr(LuaNode* node, size_t count)
+{
+    return node + count;
+}
+
+inline const void* luai_nodenextptr(const LuaNode* node, size_t count)
+{
+    return node + count;
+}
+
+inline size_t luai_nodestoragebytes(size_t count)
+{
+    return count * (sizeof(LuaNode) + luai_nodenextstride(count));
+}
+
+#if LUA_NANTAG_INLINE_VEC
+inline float* luai_vectorptr(TValue* o)
+{
+    return reinterpret_cast<float*>(o);
+}
+inline const float* luai_vectorptr(const TValue* o)
+{
+    return reinterpret_cast<const float*>(o);
+}
+#endif
+
+// copy a value into a key
+#define setnodekey(L, node, obj) \
+    { \
+        LuaNode* n_ = (node); \
+        const TValue* i_o = (obj); \
+        n_->key = *i_o; \
+        checkliveness(L->global, i_o); \
+    }
+
+// copy a value from a key
+#define getnodekey(L, obj, node) setobj2s((L), (obj), &(node)->key)
+#else
 typedef struct TKey
 {
     ::Value value;
@@ -749,29 +822,10 @@ typedef struct LuaNode
     TKey key;
 } LuaNode;
 
-#if LUA_NANTAG
-static_assert(sizeof(TKey) == 16 && sizeof(LuaNode) == 32, "NaN-tagged LuaNode must remain 32 bytes");
-
-inline bool luai_iscollectable(const TKey* k)
+inline size_t luai_nodestoragebytes(size_t count)
 {
-    return k->tt >= LUA_TSTRING;
+    return count * sizeof(LuaNode);
 }
-#endif
-
-#if LUA_NANTAG_INLINE_VEC
-inline float* luai_vectorptr(TValue* o)
-{
-    return reinterpret_cast<float*>(o);
-}
-inline const float* luai_vectorptr(const TValue* o)
-{
-    return reinterpret_cast<const float*>(o);
-}
-inline const float* luai_vectorptr(const TKey* k)
-{
-    return static_cast<const float*>(k->value.p);
-}
-#endif
 
 // copy a value into a key
 #define setnodekey(L, node, obj) \
@@ -794,6 +848,7 @@ inline const float* luai_vectorptr(const TKey* k)
         i_o->tt = n_->key.tt; \
         checkliveness(L->global, i_o); \
     }
+#endif
 
 // clang-format off
 typedef struct LuaTable
@@ -819,6 +874,31 @@ typedef struct LuaTable
     GCObject* gclist;
 } LuaTable;
 // clang-format on
+
+#if LUA_NANTAG
+inline uint32_t luai_getnodenext(const LuaTable* t, int idx)
+{
+    int ls = t->lsizenode;
+    const void* p = t->node + (size_t(1) << ls);
+    if (LUAU_LIKELY(ls <= 8))
+        return static_cast<const uint8_t*>(p)[idx];
+    if (LUAU_LIKELY(ls <= 16))
+        return static_cast<const uint16_t*>(p)[idx];
+    return static_cast<const uint32_t*>(p)[idx];
+}
+
+inline void luai_setnodenext(LuaTable* t, int idx, uint32_t delta)
+{
+    int ls = t->lsizenode;
+    void* p = t->node + (size_t(1) << ls);
+    if (LUAU_LIKELY(ls <= 8))
+        static_cast<uint8_t*>(p)[idx] = uint8_t(delta);
+    else if (LUAU_LIKELY(ls <= 16))
+        static_cast<uint16_t*>(p)[idx] = uint16_t(delta);
+    else
+        static_cast<uint32_t*>(p)[idx] = delta;
+}
+#endif
 
 typedef struct LuauClass
 {
@@ -918,7 +998,14 @@ LUAI_DATA const TValue luaO_nilobject_;
 
 LUAI_FUNC int luaO_log2(unsigned int x);
 LUAI_FUNC int luaO_rawequalObj(const TValue* t1, const TValue* t2);
+#if LUA_NANTAG
+inline int luaO_rawequalKey(const TKey* t1, const TValue* t2)
+{
+    return luaO_rawequalObj(t1, t2);
+}
+#else
 LUAI_FUNC int luaO_rawequalKey(const TKey* t1, const TValue* t2);
+#endif
 LUAI_FUNC int luaO_str2d(const char* s, double* result);
 LUAI_FUNC const char* luaO_pushvfstring(lua_State* L, const char* fmt, va_list argp);
 LUAI_FUNC const char* luaO_pushfstring(lua_State* L, const char* fmt, ...);

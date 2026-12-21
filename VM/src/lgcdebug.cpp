@@ -51,8 +51,19 @@ static void validatetable(global_State* g, LuaTable* h)
     {
         LuaNode* n = &h->node[i];
 
+#if LUA_NANTAG
+        uint32_t nextdelta = luai_getnodenext(h, i);
+        LUAU_ASSERT(nextdelta < uint32_t(sizenode));
+        LUAU_ASSERT(!luai_isdeadkey(gkey(n)) || ttisnil(gval(n)));
+        if (ttisnil(gkey(n)))
+        {
+            LUAU_ASSERT(ttisnil(gval(n)));
+            LUAU_ASSERT(nextdelta == 0);
+        }
+#else
         LUAU_ASSERT(ttype(gkey(n)) != LUA_TDEADKEY || ttisnil(gval(n)));
         LUAU_ASSERT(i + gnext(n) >= 0 && i + gnext(n) < sizenode);
+#endif
 
         if (!ttisnil(gval(n)))
         {
@@ -372,7 +383,7 @@ static void dumpstring(FILE* f, TString* ts)
 
 static void dumptable(FILE* f, LuaTable* h)
 {
-    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : sizenode(h) * sizeof(LuaNode)) + h->sizearray * sizeof(TValue);
+    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + h->sizearray * sizeof(TValue);
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);
@@ -802,7 +813,7 @@ static void enumstring(EnumContext* ctx, TString* ts)
 
 static void enumtable(EnumContext* ctx, LuaTable* h)
 {
-    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : sizenode(h) * sizeof(LuaNode)) + h->sizearray * sizeof(TValue);
+    size_t size = sizeof(LuaTable) + (h->node == &luaH_dummynode ? 0 : luai_nodestoragebytes(sizenode(h))) + h->sizearray * sizeof(TValue);
 
     if (hasmetacache(h))
         size += TM_N * sizeof(TValue);

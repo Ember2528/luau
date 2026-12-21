@@ -25,6 +25,9 @@ static_assert(luai_encodenantag(LUA_TSTRING) >= LUA_NANTAG_COLLECTABLE_MIN, "Col
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TNUMBER)) == LUA_TNUMBER, "Non-collectable NaNTag must round-trip");
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TSTRING)) == LUA_TSTRING, "Collectable NaNTag must round-trip");
 static_assert(luai_decodenantag(luai_encodenantag(LUA_TUPVAL)) == LUA_TUPVAL, "Internal GC NaNTag must round-trip");
+static_assert(luai_encodenantag(LUA_TDEADKEY) == LUA_NANTAG_DEADKEY, "Dead-key NaNTag must be non-collectable");
+static_assert(LUA_NANTAG_DEADKEY < LUA_NANTAG_COLLECTABLE_MIN, "Dead-key NaNTag must sit below LUA_NANTAG_COLLECTABLE_MIN");
+static_assert(luai_decodenantag(LUA_NANTAG_DEADKEY) == LUA_TDEADKEY, "Dead-key NaNTag must round-trip");
 #if LUA_VECTOR_DOUBLE == 1
 static_assert(
     luai_encodenantag(LUA_TVECTOR) == (LUA_NANTAG_GC_BASE | uint32_t(LUA_TVECTOR)),
@@ -88,6 +91,7 @@ int luaO_rawequalObj(const TValue* t1, const TValue* t2)
         }
 }
 
+#if !LUA_NANTAG
 int luaO_rawequalKey(const TKey* t1, const TValue* t2)
 {
     if (ttype(t1) != ttype(t2))
@@ -110,6 +114,7 @@ int luaO_rawequalKey(const TKey* t1, const TValue* t2)
             return gcvalue(t1) == gcvalue(t2);
         }
 }
+#endif
 
 int luaO_str2d(const char* s, double* result)
 {
